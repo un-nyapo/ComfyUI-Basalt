@@ -1,6 +1,6 @@
 # B-1 サーバー管理基盤
 
-状態は **B-1実装完了・設計レビューおよびGentoo実機受入待ち**。製品ノードの登録件数は0件。基準は `b02dd1d576aefd6a96bee7f63458772173ea72a3`。受入条件は [ロードマップ](roadmap.md#b-1-実装対象と境界) に従う。
+状態は **B-1実装完了・レビュー指摘R01/R02対応・Gentoo実機受入待ち**。製品ノードの登録件数は0件。基準は `b02dd1d576aefd6a96bee7f63458772173ea72a3`。受入条件は [ロードマップ](roadmap.md#b-1-実装対象と境界) に従う。
 
 ## 実装と設定
 
@@ -42,6 +42,7 @@ External の設定例。鍵が不要なサーバーでは `external_key_file` �
 ## 起動、状態、終了
 
 - Basalt のルート、`bin/basalt`、専用 Python、モデル実体を検証する。専用 Python の実行パスでは venv の symlink を保持する。子だけの cwd と環境を作り、親側の Python 検索パスや venv の PATH エントリーを外す。CUDA、GPU 可視性、ライブラリ探索の環境は継承する。
+- 新規の Managed 起動要求では、同じ cwd・子環境で専用 Python を `-I -B -c` で実行する。上限3秒（起動期限内）、標準出力上限16 KiBで、`sys.prefix` と `sys.exec_prefix` の実ディレクトリの device/inode をホストと照合する。基底実行ファイルを共有する独立 venv は利用できる。実行失敗・同じ環境は `config`、期限超過は `deadline`、形式不正・出力超過は `invalid_response` として Basalt 起動前に返す。インポート、読取照会、稼働中の同一構成の再利用ではこの検証プロセスを起動しない。auto の候補選び直しでは同じ起動要求の検証結果を使う。
 - 起動 JSON v2 は `ModelSpec` から生成する。モデルは1件、エイリアスを明示し、Vision は `off`、totals の永続化を無効にする。任意指定は `gpu`（単一カードの番号）、`max_context`、`kv` のみ。配布 JSON を使う場合はこの3項目を確認して必要な値を転記する。エイリアスは英数字で始まる128文字以内の英数字・ドット・アンダースコア・ハイフン。既定の起動は以下の引数列で、shell を使わない。
 
   ```text
@@ -52,7 +53,7 @@ External の設定例。鍵が不要なサーバーでは `external_key_file` �
 - Managed の最小遷移は `Stopped → Starting → Ready → Stopping → Stopped`。接続先の Basalt 識別、無認証・誤キーでの401、正しいキーでの保護 API 応答、登録結果、選択したモデルが `Unloaded` で `loaded=false` かつ `loading=false` を確認する。 `startup.state=ready` と `startup.failed` の照合を行う。途中の503、途中の200および接続待ちを起動期限内で繰り返す。
 - External は `Disconnected → Connecting → Ready`。Ready は読取経路が使える状態を表す。全体の `external_sleep` はモデルの `Asleep` と独立した観測値。応答を確認できない場合や必須項目が矛盾する場合は `Unknown` または分類付きの `Error`。観測時刻は単調時計で、準備・再利用・状態取得で必要な現在の応答を調べる。停止・子の消失・観測失敗後の結果に古い能力や Ready は含めない。
 - 同一実効構成の重複要求は1件の確認結果を共有する。再利用時にも生存と認証を確認する。構成の比較にはモデル実体の device/inode、サイズと時刻、生成 JSON、実行ファイル・専用 Python と環境を使う。変更時は明示停止を求める。起動中の停止では世代を失効させ、待機者は `cancelled` となる。
-- 所有する直接の子に pidfd で SIGTERM を送り、15秒以内の wait 後、必要な場合は SIGKILL と3秒の wait を行う。Linux のセッションと試験ポートに残留がないことを最大3秒確認する。セッション番号やプロセスグループでの一括シグナル送信は行わない。確認できない場合はハンドルを保持し失敗を返す。回収成功後に接続を失効させ、一時ディレクトリを削除する。
+- 所有する直接の子に pidfd で SIGTERM を送り、15秒以内の wait 後、必要な場合は SIGKILL と3秒の wait を行う。回収後、同じ Linux セッションの生存プロセスと、起動中に照合したリスナーの inode の残留を最大3秒確認する。同じポートを別のリスナーが使う場合は、セッション外の生存プロセスの fd と inode を照合する。PID の開始時刻とセッションを前後で比較し、待受一覧も再確認する。元の inode が残る場合や管理外だと確認できない場合は停止エラーとしてハンドルを保持する。管理外と確認できた待受は維持し、固定ポートでは次回の起動時に競合を返す。セッション番号やプロセスグループでの一括シグナル送信は行わない。回収成功後に接続を失効させ、一時ディレクトリを削除する。
 - Runtime の明示停止と Python の `atexit` は同じ停止処理を使う。ComfyUI のシグナルハンドラーやイベントループは変更しない。SIGTERM の結果は端末、ラッパー、systemd 等の起動形態に依存し、SIGKILL 時はホストの終了処理を実行できない。 `stop_on_exit=false` を明示した場合、次のホストプロセスから前回の子は管理できない。
 - Runtime ログはモード、段階、世代、PID、ポート、モデル状態、失敗分類と回復の手掛かりを記録する。Basalt の stdout/stderr は `DEVNULL` に接続する。パイプを詰まらせず、上流の未検査の本文や鍵が通常ログに入る経路を避ける。調査版のエンジンログはモデルメタデータの識別子による `~/.cache/basalt/<id>/engine.log` に追記され得る。同一ユーザー・同一モデルを複数の Basalt で使う場合はログやキャッシュの重複を避ける運用で試験し、既存キャッシュを削除しない。
 
@@ -113,7 +114,7 @@ cd "$B1_ROOT"
 
 ## Gentoo 実機受入
 
-G01–G10 は未実施。PRE の既存 Basalt と ComfyUI を使用し、使用する版を実際のソース SHA と実行環境から記録する。以下の例は実機用の変数 `BASALT_ROOT`、`BASALT_PY`、`COMFY_ROOT`、`HOST_PY`、`MODEL`、`B1_ROOT` が設定済みとする。
+G01–G10 は実機受入まで未判定。PRE の既存 Basalt と ComfyUI を使用し、使用する版を実際のソース SHA と実行環境から記録する。以下の例は実機用の変数 `BASALT_ROOT`、`BASALT_PY`、`COMFY_ROOT`、`HOST_PY`、`MODEL`、`B1_ROOT` が設定済みとする。
 
 ```sh
 git -C "$B1_ROOT" rev-parse HEAD
@@ -135,7 +136,7 @@ stat -Lc 'model=%n size=%s mtime=%Y device=%d inode=%i' -- "$MODEL"
 
 ソース管理外のインストールでは判明している配布版と情報源を記録し、分からない SHA は未確認とする。Frontend を起動フラグで指定している場合は実際に使った版も記録する。普段の ComfyUI 起動コマンド、起動形態、テストに使った起動コマンド、モデルの配布リビジョン、参照した配布 JSON のファイル名と転記した項目を記録する。JSON のハッシュは必要に応じて取得できる。モデル全量のハッシュ取得は任意。 `nvcc` が PATH にない場合は実際の Toolkit のパス・版を確認する。
 
-起動前、Ready、停止後ごとに以下を記録する。ComfyUI の PID、Ready に含まれる Basalt の PID・ポート、同じセッションのプロセス・リスナーをそれぞれ追跡する。秘密情報を含み得る全環境や全コマンドラインを採取せず、共有用証跡から不要な個人パスと管理外プロセスの行を省く。
+起動前、Ready、停止後ごとに以下を記録する。ComfyUI の PID、Ready に含まれる Basalt の PID・ポート、同じセッションのプロセス・リスナーをそれぞれ追跡する。同じポートに別の待受が現れた場合は、観測できる範囲で PID と socket inode を照合する（例は `ss -H -ltnep`）。秘密情報を含み得る全環境や全コマンドラインを採取せず、共有用証跡から不要な個人パスと管理外プロセスの行を省く。
 
 ```sh
 date -Is
@@ -153,14 +154,14 @@ awk '/^MemAvailable:/ {print}' /proc/meminfo
 | --- | --- |
 | G01 | 試験ソケット変数を外した ComfyUI を起動し、 `curl --noproxy '*' -fsS "http://127.0.0.1:$COMFY_PORT/object_info" >/dev/null` を実行。読み込みと一覧が成功し、前後で Basalt の新規子・試験用 UNIX ソケット・Basalt リスナーは0。 |
 | G02 | 試験モードの ComfyUI で最初に `send status` が `Stopped`、次に `send start` を2回。PID、世代、ポートが一致し、 `Ready`、対象 ID、 `Unloaded`、 `loaded=false`、 `loading=false`。 `ss` は127.0.0.1の単一 TCP ポート。 `curl --noproxy '*' -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$BASALT_PORT/v1/status"` は401。鍵付きの成功は同じ Runtime の Ready で確認する。VRAM と MemAvailable を前・Ready・後で記録する。 |
-| G03 | 隔離した試験用ポートで別サービスを起動する。例は空の専用ディレクトリで `"$HOST_PY" -m http.server "$OCCUPIED_PORT" --bind 127.0.0.1 --directory "$TRIAL_DIR/occupant"` を別端末で実行。管理設定をその固定ポートにしてホストを起動し、 `start` が `port` で失敗することを確認。 `auto` に変更してホストを再起動し、別ポートで Ready になるか競合理由が返ることを確認。どちらの前後でも別サービスの PID と HTTP 応答を確認する。候補取得後の競合の再現は C08 の実子テストで補う。 |
-| G04 | ComfyUI で `send start` 後に `send stop`。ComfyUI は応答を維持し、Runtime が `Stopped` に達し、子・同セッションの稼働中の子孫・Basalt 試験 TCP リスナー・一時ファイルが消える。ソケット操作はホスト生存中のため引き続き利用できる。別の試行で、登録中の `start` に別端末から `send stop` を発行し、古い要求が Ready にならないことを確認する。登録が先に終わった場合はその試行結果を記録する。 |
+| G03 | 隔離した試験用ポートで別サービスを起動する。例は空の専用ディレクトリで `"$HOST_PY" -m http.server "$OCCUPIED_PORT" --bind 127.0.0.1 --directory "$TRIAL_DIR/occupant"` を別端末で実行。管理設定をその固定ポートにしてホストを起動し、 `start` が `port` で失敗することを確認。 `auto` に変更してホストを再起動し、別ポートで Ready になるか競合理由が返ることを確認。どちらの前後でも別サービスの PID と HTTP 応答を確認する。候補取得後の競合と、正常回収直後の同一ポート再利用は C08 / C12 の実子テストで補う。 |
+| G04 | ComfyUI で `send start` 後に `send stop`。ComfyUI は応答を維持し、Runtime が `Stopped` に達し、子・同セッションの稼働中の子孫・Basalt が所有した試験 TCP リスナー・一時ファイルが消える。同じポートを管理外サービスが再利用した場合はそのサービスの待受と応答を維持する。ソケット操作はホスト生存中のため引き続き利用できる。別の試行で、登録中の `start` に別端末から `send stop` を発行し、古い要求が Ready にならないことを確認する。登録が先に終わった場合はその試行結果を記録する。 |
 | G05 | `printf 'start\n' \| "$HOST_PY" -B -m basalt_bridge.testing standalone` を実行。 `Ready` の後、EOF による通常終了で `Stopping` と `Stopped` が記録される。子・子孫・リスナー・一時ファイルの終了を確認する。 |
 | G06 | Gentoo の実際の ComfyUI の試験モードで Ready にしてから、採用した通常終了操作を行う。前景の CLI では Ctrl+C を使う。Runtime の停止ログ、ComfyUI の終了、子・子孫・TCP と試験用 UNIX リスナーの終了を確認する。 |
 | G07 | 新しい隔離 ComfyUI を普段の起動形態に合わせて起動して Ready にする。端末系では別端末から記録した ComfyUI PID へ `kill -TERM "$COMFY_PID"`、systemd では試験専用ユニットに対し `systemctl --user stop "$TRIAL_UNIT"` 等、実際の停止操作を使用する。G06 と同じ終了確認を行い、Runtime とサービス管理者のどちらが子を終了したか、停止契機・終了コード・残留を記録する。 |
 | G08 | 他の作業から隔離した専用試験 ComfyUI を Ready にしてから、記録したその ComfyUI PID のみに `kill -KILL "$COMFY_PID"` を実行。子・子孫・ポート・ソケットパス・一時ディレクトリの残留を観測。新しい試験ディレクトリで起動し、旧子への停止操作が発生しないことを確認。残留を以下の手順で復旧する。 |
 | G09 | 既設の試験 Basalt に対して External モードで `start` と `status`。有効認証では Ready、無効認証では `authentication`、待受のない試験ポートでは `unreachable`。各設定変更後にホストを再起動。 `stop` は `permission`。既存サーバーの PID、公開 API の応答と対象モデルの状態を前後で比較する。 |
-| G10 | `basalt_python` を存在しない絶対パスにし、 `start` が `config` となり子・鍵がないことを確認。ホストを有効設定で再起動し、今度は試験モデルに無効なパスを指定して同じ判定を確認。有効な試験モデルに直して `start` が Ready、停止後に残留がないことを確認する。 |
+| G10 | `basalt_python` を存在しない絶対パスと ComfyUI 自身の Python（`HOST_PY`）に順に指定する。各試行でホストを起動し直し、`start` が `config` となって Basalt の子・鍵が生成されないことを確認。ホストを有効設定で再起動し、今度は試験モデルに無効なパスを指定して同じ判定を確認。有効な試験モデルに直して `start` が Ready、停止後に残留がないことを確認する。 |
 
 ### 終了で残留したとき
 
@@ -175,7 +176,7 @@ awk '/^MemAvailable:/ {print}' /proc/meminfo
 python -B -m unittest discover -v
 ```
 
-2026-12-16 JST の Cloud Linux 検証では CPython 3.12.14 と 3.13.5 でそれぞれ36件成功、失敗0、skip 0。
+2026-12-16 JST の Cloud Linux 検証では、R01/R02 反映後に CPython 3.12.14 と 3.13.5 でそれぞれ40件成功、失敗0、skip 0。
 
 テストには模擬 HTTP、プロセス操作のダブル、通常終了と競合・回収を検査する Linux の実子プロセスを使用する。GPU、実モデル、ComfyUI、Basalt のインストールはテストに不要。CI は Linux の Python 3.10、3.12、3.13 で同じコマンドを実行する。
 
@@ -183,9 +184,9 @@ python -B -m unittest discover -v
 | --- | --- |
 | C01 / C17 | `test_entry` の通常インポート、ComfyUI 型の独立ホストでのソケットの有効化、固定操作、設定境界。 |
 | C02 / C03 | `test_runtime` の明示起動、現時点の再照会、並行結果の共有、モデル実体とロード設定の変更検出。 |
-| C04 / C05 / C06 | 起動中の503と200、登録失敗、専用 Python・venv・引数・子の環境、欠落設定、空・不正 JSON。 |
+| C04 / C05 / C06 | 起動中の503と200、登録失敗。R02 は実 venv、ホストと同一の環境、共有基底の別 venv、欠落・非 Python、検証期限・異常応答、Basalt の未起動と親環境の保持。C02/C03 で読取および再利用時の検証呼出し回数を確認。空・不正 JSON と起動引数も従来どおり検証。 |
 | C07 / C08 / C09 / C10 | 早期終了と期限、回収後の再試行、固定・autoの競合、別 HTTP、認証無視と誤キー、所有ハンドル喪失と非干渉。 |
-| C11 / C12 / C13 / C14 | 欠損と矛盾、補助照会、穏当・強制停止、残留子孫、停止と起動の競合、単体 Python の通常終了。 |
+| C11 / C12 / C13 / C14 | 欠損と矛盾、補助照会、穏当・強制停止、残留子孫、停止と起動の競合、単体 Python の通常終了。R01 は回収直後の同一ポート取得、別サービスの非干渉、固定・auto の次回起動、既知 inode 残留と待受再観測での変化を検証。 |
 | C15 / C16 | External 正常・401・到達不能・非対応、OS 操作と POST の不在、ファイル権限、秘密情報の非露出と清掃。 |
 | C18 | `.github/workflows/b-1-tests.yml` の GPU 不要 CI。公開 HEAD のチェック結果は PR に記録する。 |
 | HTTP 回帰 | `test_http` のリダイレクト、プロキシと環境の無効化、過大・不正応答、ヘッダー／本文の部分送信、DNS 期限。 |

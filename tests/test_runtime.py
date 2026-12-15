@@ -8,13 +8,15 @@ import tempfile
 import threading
 import time
 import unittest
+import venv
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, call, patch
+from urllib.request import ProxyHandler, build_opener
 
-from basalt_bridge.integration.process import OwnedProcess, ProcessManager, _session_active
+from basalt_bridge.integration.process import OwnedProcess, ProcessManager, _listening_sockets, _session_active
 from basalt_bridge.runtime import Runtime
 from basalt_bridge.types import BasaltError, ErrorCode, ModelPhase, Phase
 
@@ -47,10 +49,15 @@ class ManagedTests(unittest.TestCase):
 
     def test_c02_start_then_c03_reuse_current_observation(self):
         runtime = self.runtime()
-        self.assertIs(runtime.status().phase, Phase.STOPPED)
-        self.assertEqual(self.install.starts(), [])
-        ready = runtime.ensure_ready(self.install.model)
-        again = runtime.ensure_ready(self.install.model)
+        manager = runtime._processes
+        with patch.object(manager, "validate_python", wraps=manager.validate_python) as validate:
+            self.assertIs(runtime.status().phase, Phase.STOPPED)
+            self.assertEqual(self.install.starts(), [])
+            validate.assert_not_called()
+            ready = runtime.ensure_ready(self.install.model)
+            again = runtime.ensure_ready(self.install.model)
+            self.assertIs(runtime.status().phase, Phase.READY)
+            validate.assert_called_once()
         self.assertIs(ready.phase, Phase.READY)
         self.assertEqual(ready.models[0].phase, ModelPhase.UNLOADED)
         self.assertEqual((ready.models[0].loaded, ready.models[0].loading), (False, False))
@@ -139,6 +146,8 @@ class ManagedTests(unittest.TestCase):
 
     def test_c05_venv_path_arguments_cwd_and_environment_are_local(self):
         runtime = self.runtime()
+        self.assertTrue(self.install.python.is_symlink())
+        self.assertTrue(self.install.python.samefile(sys._base_executable))
         host_env = {"PYTHONHOME": "/contaminated", "PYTHONPATH": "/previous/path", "VIRTUAL_ENV": "/previous",
                     "CUDA_VISIBLE_DEVICES": "3", "LD_LIBRARY_PATH": "/retained"}
         cwd = Path.cwd()
@@ -162,6 +171,43 @@ class ManagedTests(unittest.TestCase):
             "models": [{"alias": "sample", "model": str(self.install.model_file), "vision": "off",
                         "gpu": "0", "max-context": 8192, "kv": "int8"}],
         })
+
+    def test_r02_rejects_the_host_environment_even_through_a_directory_alias(self):
+        alias = self.install.root / "host-prefix"
+        alias.symlink_to(sys.prefix, target_is_directory=True)
+        for python in (sys.executable, alias / os.path.relpath(sys.executable, sys.prefix)):
+            with self.subTest(python=python):
+                config = replace(self.install.config(), basalt_python=str(python))
+                runtime = self.runtime(config)
+                self.expect_error(ErrorCode.CONFIG, runtime.ensure_ready, self.install.model)
+                self.assertIsNone(runtime.status().pid)
+        self.assertEqual(self.install.starts(), [])
+
+    def test_r02_classifies_probe_failures_without_starting_basalt_or_changing_parent(self):
+        config = replace(self.install.config(), basalt_python=str(self.install.root / "incorrect-python"))
+        executable = Path(config.basalt_python)
+        runtime = self.runtime(config)
+        env, cwd = os.environ.copy(), Path.cwd()
+        cases = (
+            ("exit 17", ErrorCode.CONFIG),
+            ("printf 'not JSON'", ErrorCode.RESPONSE),
+            ("printf '%s' '[\"/\"]'", ErrorCode.RESPONSE),
+            ("exec head -c 32768 /dev/zero", ErrorCode.RESPONSE),
+            ("exec sleep 30", ErrorCode.DEADLINE),
+        )
+        for script, category in cases:
+            with self.subTest(script=script):
+                executable.write_text(f"#!/bin/sh\n{script}\n")
+                executable.chmod(0o700)
+                with patch("basalt_bridge.integration.process._PYTHON_PROBE_TIMEOUT", 0.25), patch.object(
+                    runtime._processes, "spawn", wraps=runtime._processes.spawn,
+                ) as spawn:
+                    self.expect_error(category, runtime.ensure_ready, self.install.model)
+                    spawn.assert_not_called()
+                self.assertIsNone(runtime.status().pid)
+                self.assertEqual(os.environ.copy(), env)
+                self.assertEqual(Path.cwd(), cwd)
+        self.assertEqual(self.install.starts(), [])
 
     def test_c06_rejects_missing_python_model_and_invalid_values_without_spawn(self):
         runtime = self.runtime(replace(self.install.config(), basalt_python=str(self.install.root / "missing")))
@@ -283,6 +329,82 @@ class ManagedTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     socket.create_connection(("127.0.0.1", ready.port), 0.25)
 
+    def test_r01_stop_allows_port_reuse_and_next_start_respects_port_policy(self):
+        self.install.behavior("exit_on_term")
+        manager = ProcessManager(self.install.config())
+        for fixed in (True, False):
+            with self.subTest(fixed=fixed), ExitStack() as stack:
+                port = manager.port_candidate("auto") if fixed else "auto"
+                runtime = self.runtime(self.install.config(port))
+                ready = runtime.ensure_ready(self.install.model)
+                child = runtime._child
+                wait = child.process.wait
+                holder = []
+                request_log = self.install.root / f"foreign-{fixed}.log"
+
+                def start_replacement(*args, **kwargs):
+                    code = wait(*args, **kwargs)
+                    self.assertEqual(code, 0)
+                    with request_log.open("wb") as log:
+                        replacement = subprocess.Popen(
+                            [sys.executable, "-B", "-m", "http.server", str(ready.port), "--bind", "127.0.0.1"],
+                            cwd=self.install.root, start_new_session=True, stdout=log, stderr=log,
+                        )
+
+                    def close_replacement():
+                        replacement.terminate()
+                        replacement.wait(timeout=3)
+
+                    stack.callback(close_replacement)
+                    wait_until(lambda: replacement.poll() is not None or bool(list(_listening_sockets(ready.port))))
+                    self.assertIsNone(replacement.poll())
+                    holder.append((replacement, set(_listening_sockets(ready.port))))
+                    return code
+
+                owned_fd = child.pidfd
+                with patch.object(child.process, "wait", side_effect=start_replacement), patch(
+                    "signal.pidfd_send_signal", wraps=signal.pidfd_send_signal
+                ) as send, patch("os.kill", wraps=os.kill) as kill, patch("os.killpg", wraps=os.killpg) as killpg:
+                    self.assertIs(runtime.stop().phase, Phase.STOPPED)
+                    send.assert_called_once_with(owned_fd, signal.SIGTERM)
+                    kill.assert_not_called()
+                    killpg.assert_not_called()
+                replacement, listeners = holder[0]
+                self.assertNotEqual(replacement.pid, ready.pid)
+                self.assertFalse(child.directory.exists())
+                self.assertIsNone(child.pidfd)
+                if fixed:
+                    self.expect_error(ErrorCode.PORT, runtime.ensure_ready, self.install.model)
+                else:
+                    restarted = runtime.ensure_ready(self.install.model)
+                    self.assertIs(restarted.phase, Phase.READY)
+                    self.assertNotEqual(restarted.port, ready.port)
+                    runtime.stop()
+                self.assertIsNone(replacement.poll())
+                self.assertEqual(set(_listening_sockets(ready.port)), listeners)
+                self.assertEqual(request_log.read_bytes(), b"")
+                opener = build_opener(ProxyHandler({}))
+                with opener.open(f"http://127.0.0.1:{ready.port}/a.basalt", timeout=2) as response:
+                    self.assertEqual(response.read(), b"fake fixture")
+
+    def test_r01_observed_owned_inode_and_unstable_port_are_not_cleared(self):
+        process = Mock(spec=subprocess.Popen, pid=123, **{"poll.return_value": 0})
+        child = OwnedProcess(process, None, self.install.root, 10001, "test-key")
+        owned = ("1234", "tcp", "0100007F", child.port)
+        replacement = ("4321", *owned[1:])
+        child._listener_inodes.add(owned[0])
+        prefix = "basalt_bridge.integration.process."
+        with patch(prefix + "_session_active", return_value=False), patch(
+            prefix + "_confirmed_foreign", return_value=True
+        ) as belongs_elsewhere:
+            with patch(prefix + "_listening_sockets", return_value=[owned]):
+                self.expect_error(ErrorCode.STOP, child.stop, 0, 0, 0)
+            belongs_elsewhere.assert_not_called()
+            with patch(prefix + "_listening_sockets", side_effect=([replacement], [owned])):
+                self.expect_error(ErrorCode.STOP, child.stop, 0, 0, 0)
+            belongs_elsewhere.assert_called_once_with({replacement[0]}, child.pid)
+        self.assertTrue(child.directory.is_dir())
+
     def test_c12_residual_real_descendant_prevents_success_until_it_exits(self):
         self.install.behavior("descendant")
         runtime = self.runtime()
@@ -354,7 +476,11 @@ class ManagedTests(unittest.TestCase):
         self.assertIs(runtime.status().phase, Phase.STOPPED)
 
     def test_c14_standalone_normal_eof_calls_shared_stop(self):
-        host = subprocess.Popen([sys.executable, "-B", "-m", "basalt_bridge.testing", "standalone"],
+        host_environment = self.install.root / "host-venv"
+        venv.EnvBuilder(symlinks=True).create(host_environment)
+        host_python = host_environment / "bin" / "python"
+        self.assertTrue(host_python.samefile(self.install.python))
+        host = subprocess.Popen([str(host_python), "-B", "-m", "basalt_bridge.testing", "standalone"],
                                 cwd=ROOT, env=self.install.cli_env(), text=True,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = host.communicate("start\n", timeout=15)

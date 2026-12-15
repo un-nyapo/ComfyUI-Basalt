@@ -231,6 +231,7 @@ class Runtime:
             if not request.may_start:
                 raise BasaltError(ErrorCode.EXITED, "The owned Basalt child exited. Request a new start.")
         deadline = time.monotonic() + self._timing.startup
+        self._processes.validate_python(request.plan, deadline)
         attempts = self._timing.auto_attempts if request.plan.port == "auto" else 1
         for attempt in range(attempts):
             with self._lock:
@@ -259,7 +260,6 @@ class Runtime:
         if not child.verify_listener():
             if not child.alive():
                 if not child.listener_seen and self._processes.occupied(child.port):
-                    child.port_collision = True
                     raise BasaltError(ErrorCode.PORT, "Another service bound the managed candidate port.")
                 raise BasaltError(ErrorCode.EXITED, "Basalt exited before the read completed. Check its dedicated environment.")
             return None

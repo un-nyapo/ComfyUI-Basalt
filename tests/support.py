@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import threading
+import venv
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,9 +28,7 @@ class Installation:
         self.binary = root / "bin" / "basalt"
         self.binary.parent.mkdir()
         self.python = root / "basalt-venv" / "bin" / "python"
-        self.python.parent.mkdir(parents=True)
-        self.python.symlink_to(sys.executable)
-        (self.python.parent.parent / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).parent}\n")
+        venv.EnvBuilder(symlinks=True).create(self.python.parent.parent)
         fixture = ROOT / "tests" / "fake_basalt.py"
         self.binary.write_text(
             f"#!{sys.executable}\n"

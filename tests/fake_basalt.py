@@ -71,6 +71,8 @@ def main():
         time.sleep(0.3)
     if behavior == "ignore_term":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if behavior == "exit_on_term":
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if behavior == "descendant":
         # Deliberately leave a real same-session descendant which exits by itself.
         descendant = """

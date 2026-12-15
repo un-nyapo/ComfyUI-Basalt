@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import socket
@@ -17,10 +18,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..config import ServerConfig, absolute_path
+from ..config import ServerConfig, absolute_path, strict_json
 from ..types import BasaltError, ErrorCode, Mode, ModelSpec
 
 LOOPBACK = "127.0.0.1"
+_PYTHON_PROBE_TIMEOUT = 3.0
+_PYTHON_PROBE_LIMIT = 16 * 1024
+_PYTHON_PROBE = "import json, sys; print(json.dumps([sys.prefix, sys.exec_prefix]))"
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,41 @@ def _write_private(path: Path, value: str):
         file.write(value)
 
 
+def _probe_python(plan: LaunchPlan, deadline: float) -> bytes:
+    deadline = min(deadline, time.monotonic() + _PYTHON_PROBE_TIMEOUT)
+    with subprocess.Popen(
+        [str(plan.python), "-I", "-B", "-c", _PYTHON_PROBE], cwd=plan.root, env=dict(plan.environment),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            output = bytearray()
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise BasaltError(ErrorCode.DEADLINE, "The dedicated Python verification timed out.")
+                    chunk = os.read(process.stdout.fileno(), _PYTHON_PROBE_LIMIT + 1 - len(output))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > _PYTHON_PROBE_LIMIT:
+                        raise BasaltError(ErrorCode.RESPONSE, "The dedicated Python verification returned too much data.")
+            if process.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+                raise BasaltError(ErrorCode.CONFIG, "The dedicated Python failed to execute the verification.")
+            return bytes(output)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def _prefix_identity(value: str) -> tuple[int, int]:
+    info = absolute_path(value, "Python environment prefix").stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Python prefix is not a directory")
+    return info.st_dev, info.st_ino
+
+
 def _listening_sockets(port: int | None = None):
     """Socket inodes and addresses in the current network namespace."""
     for name in ("tcp", "tcp6"):
@@ -92,6 +131,23 @@ def _listening_sockets(port: int | None = None):
                 raise
 
 
+def _process_stat(entry: Path):
+    tail = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+    return tail[0], int(tail[3]), int(tail[19])  # state, session, start time
+
+
+def _socket_inodes(process: Path) -> set[str]:
+    inodes = set()
+    for fd in (process / "fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if target.startswith("socket:["):
+            inodes.add(target[8:-1])
+    return inodes
+
+
 def _session_active(leader: int) -> bool:
     # A private session lets us observe descendants even after reparenting.
     # Session IDs are never used as signal targets.
@@ -99,11 +155,34 @@ def _session_active(leader: int) -> bool:
         if not entry.name.isdecimal():
             continue
         try:
-            tail = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            state, session, _ = _process_stat(entry)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if session == leader and state not in (b"Z", b"X"):
+            return True
+    return False
+
+
+def _confirmed_foreign(inodes: set[str], session: int) -> bool:
+    """Find a live holder outside the managed session for every candidate socket."""
+    pending = inodes.copy()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            state, sid, started = _process_stat(entry)
+            if sid == session or state in (b"Z", b"X"):
+                continue
+            matches = _socket_inodes(entry) & pending
+            if not matches:
+                continue
+            state_after, sid_after, started_after = _process_stat(entry)
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
-        if int(tail[3]) == leader and tail[0] not in (b"Z", b"X"):
-            return True
+        if (sid_after, started_after) == (sid, started) and state_after not in (b"Z", b"X"):
+            pending.difference_update(matches)
+            if not pending:
+                return True
     return False
 
 
@@ -115,7 +194,7 @@ class OwnedProcess:
     port: int
     key: str = field(repr=False)
     listener_seen: bool = False
-    port_collision: bool = False
+    _listener_inodes: set[str] = field(default_factory=set, init=False, repr=False)
 
     @property
     def pid(self):
@@ -135,14 +214,7 @@ class OwnedProcess:
             candidates = [item for item in sockets if item[3] == self.port]
             if not candidates:
                 return False
-            inodes = set()
-            for fd in (Path("/proc") / str(self.pid) / "fd").iterdir():
-                try:
-                    target = os.readlink(fd)
-                except FileNotFoundError:
-                    continue
-                if target.startswith("socket:["):
-                    inodes.add(target[8:-1])
+            inodes = _socket_inodes(Path("/proc") / str(self.pid))
             owned = [item for item in sockets if item[0] in inodes]
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             # A launcher transitioning through exec/exit can briefly hide its
@@ -155,13 +227,28 @@ class OwnedProcess:
         address = ipaddress.IPv4Address(LOOPBACK).packed
         expected_address = f"{int.from_bytes(address, sys.byteorder):08X}"
         if owned:
+            if not self.alive():
+                return False
+            self._listener_inodes.update(item[0] for item in owned)
             self.listener_seen = any(item[3] == self.port for item in owned) or self.listener_seen
             if len(owned) != 1 or owned[0][1:] != ("tcp", expected_address, self.port):
                 raise BasaltError(ErrorCode.OWNERSHIP, "Basalt did not create the expected single loopback listener.")
         if candidates and candidates != owned:
-            self.port_collision = not self.listener_seen and not owned
             raise BasaltError(ErrorCode.PORT, "The managed port is held by another listener.")
         return bool(owned) and self.alive()
+
+    def _released(self) -> bool:
+        sockets = set(_listening_sockets())
+        if _session_active(self.pid) or self._listener_inodes.intersection(item[0] for item in sockets):
+            return False
+        candidates = {item for item in sockets if item[3] == self.port}
+        if not candidates:
+            return True
+        # A different inode alone does not identify its holder. Require a live
+        # foreign holder and recheck the port so a concurrent rebind is retried.
+        return (_confirmed_foreign({item[0] for item in candidates}, self.pid)
+                and candidates == set(_listening_sockets(self.port))
+                and not _session_active(self.pid))
 
     def _send(self, sig):
         try:
@@ -187,10 +274,10 @@ class OwnedProcess:
 
         deadline = time.monotonic() + release_timeout
         try:
-            while _session_active(self.pid) or (not self.port_collision and any(_listening_sockets(self.port))):
+            while not self._released():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise BasaltError(ErrorCode.STOP, "The trial listener or a live descendant remains. Inspect the process tree.")
+                    raise BasaltError(ErrorCode.STOP, "A managed descendant or listener remains, or its release could not be verified.")
                 time.sleep(min(0.05, remaining))
             try:
                 shutil.rmtree(self.directory)
@@ -286,6 +373,25 @@ class ProcessManager:
                 return True
             raise
         return False
+
+    def validate_python(self, plan: LaunchPlan, deadline: float):
+        self._require_managed()
+        try:
+            output = _probe_python(plan, deadline)
+        except subprocess.TimeoutExpired:
+            raise BasaltError(ErrorCode.DEADLINE, "The dedicated Python verification timed out.") from None
+        except (OSError, ValueError):
+            raise BasaltError(ErrorCode.CONFIG, "Cannot execute the dedicated Basalt Python.") from None
+        try:
+            prefixes = strict_json(output)
+            if not isinstance(prefixes, list) or len(prefixes) != 2 or not all(isinstance(p, str) for p in prefixes):
+                raise ValueError
+            child = {_prefix_identity(p) for p in prefixes}
+            host = {_prefix_identity(p) for p in (sys.prefix, sys.exec_prefix)}
+        except (BasaltError, OSError, ValueError, RecursionError):
+            raise BasaltError(ErrorCode.RESPONSE, "The dedicated Python returned invalid environment information.") from None
+        if child & host:
+            raise BasaltError(ErrorCode.CONFIG, "Basalt requires a Python environment separate from the host Python.")
 
     def spawn(self, plan: LaunchPlan, port: int) -> OwnedProcess:
         self._require_managed()
