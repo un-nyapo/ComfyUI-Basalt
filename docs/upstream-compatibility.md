@@ -264,3 +264,12 @@ python -B -m unittest -q \
 [basalt-efforts]: https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/service_prompt.py#L25-L67
 [basalt-review-diff]: https://github.com/jesdga95/basalt/compare/325143ece2bd30998eb539c5e37cb3c8bd491f49...bb70ebecd4fa0a0413aceaa42922f36b3fe810b7
 [basalt-built-test]: https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/tests/test_startup.py#L353-L360
+
+## B-1での追加確認
+
+調査日 **2026-12-16 JST（2026-12-15 UTC）**。上記の Basalt `bb70ebecd4fa0a0413aceaa42922f36b3fe810b7`、ComfyUI `48fda4d98b8af6057f294cc2e41f2d1750149455` を個別に取得した。ComfyUI の実機版・Frontend 版の確認は Gentoo 受入で行う。
+
+- **ソース確認。** Linux の Basalt ランチャーは専用 Python を exec する。登録では `Registry.status()` が `done` を `ready` として返し、失敗一覧を別に持つ。登録中は `/health` の503に加え、保護された一覧・状態に途中の200があり得る。Basalt 本体の SIGTERM は通常停止に進み、HTTP 停止とエンジンの close、lifeline の回収を行う。Linux lifeline は専用アンカースレッドから子を作り、別プロセスグループと親スレッド消滅時の SIGKILL を設定する。B-1 側は直接の子だけをシグナル対象にし、同じセッションの残留を観測する。[ランチャー][basalt-launch] · [Registry][basalt-registry] · [終了][basalt-sigterm] · [lifeline](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/engine/lifeline.py)
+- **ソース確認。** エンジンログのパスはモデルメタデータのハッシュで決まり、同じユーザー・同じモデルで重なり得る。上流は engine.log を追記で開く。ComfyUI のローダーは `__init__.py` を読み、空の `NODE_CLASS_MAPPINGS` も扱う。CLI の Ctrl+C 経路は `KeyboardInterrupt` を処理し、V3 拡張の終了専用フックは確認できなかった。[キャッシュとログ][basalt-model-cache] · [engine/process.py](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/engine/process.py#L264-L280) · [ComfyUI ローダー][comfy-loader] · [CLI 終了][comfy-exit]
+- **今回の GPU 不要確認。** 調査版の専用依存を一時環境に用意し、CPython 3.13.5 で、B-1 が生成する設定例を `python -B -m serve.config_check FILE --json` に与えて成功。エンジンバイナリを使うフラグ検査は未実行。実際の上流 `serve.server --mock-engine` に B-1 の External Runtime から鍵付き接続し、Ready、Awake、OpenAPI・props の観測と、External の停止拒否を確認した。試験ハーネスによる SIGTERM で上流 Python サーバーの終了コードは0だった。ネイティブの起動・モデル本体・GPUは使っていない。
+- **今回の上流テスト。** `python -B -m unittest -v serve.tests.test_lifeline` の9件が成功。テスト用の実子についてプロセスグループ分離、サーバー強制終了時の子の終了を確認した。上流テストに未クローズのファイルに関する ResourceWarning が出た。実際の Gentoo・ネイティブ Basalt のプロセスツリーは未観測。

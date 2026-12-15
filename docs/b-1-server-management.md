@@ -1,0 +1,197 @@
+# B-1 サーバー管理基盤
+
+状態は **B-1実装完了・設計レビューおよびGentoo実機受入待ち**。製品ノードの登録件数は0件。基準は `b02dd1d576aefd6a96bee7f63458772173ea72a3`。受入条件は [ロードマップ](roadmap.md#b-1-実装対象と境界) に従う。
+
+## 実装と設定
+
+| 層 | ファイルと責務 |
+| --- | --- |
+| ComfyUI パッケージ | `__init__.py` は空のノードマッピングを公開する。通常のインポートで Runtime の生成、設定ファイルの読込、Basalt の起動、試験リスナーの生成を行う経路はない。 |
+| Runtime | `basalt_bridge/runtime.py` は単一サーバーの状態、要求の共有、起動世代、再利用と停止を管理する。 `types.py` に不変のモデル指定と観測型、 `config.py` にバックエンド設定を置く。 |
+| Integration | `integration/process.py` は子の環境、起動 JSON、所有ハンドルと回収を扱う。 `integration/http.py` は指定した接続先への読み取り、 `integration/observation.py` は Basalt 応答の解釈を担当する。 |
+| 試験入口 | `basalt_bridge/testing.py` は単体 Python と ComfyUI 内の固定操作を同じ Runtime に接続する。 |
+
+B-1 のホスト側は CPython 3.10 以上と標準ライブラリ。Managed と ComfyUI 内試験入口の対象は Linux。Managed は `pidfd_open`、`pidfd_send_signal` と自プロセスのネットワーク名前空間の `/proc` を使う。Basalt 専用 Python の要件は実際に使う Basalt の版に従う。調査版は 3.12 以上。
+
+設定ファイルの既定は `${XDG_CONFIG_HOME:-$HOME/.config}/comfyui-basalt/server.json`。絶対パスの `COMFYUI_BASALT_CONFIG` で変更できる。JSON は標準ライブラリで解釈でき、Linux ユーザー単位の設定を ComfyUI のデータ・ワークフロー、公開 Settings API と独立して保護できる。設定ディレクトリを0700、ファイルを0600で作る。設定と鍵は現在の実効 UID が所有する通常ファイルとし、ファイルの symlink は拒否する。既定ファイルがない場合は未設定の Managed として扱い、実行パスの検証は明示起動時に行う。ファイル変更後はホストを起動し直す。試験モデル指定は `start` ごとに読む。
+
+Managed の設定例。ポートは `"auto"` が既定で、整数 1–65535 も指定できる。通常 Python 終了時の停止は `true` が既定。
+
+```json
+{
+  "mode": "managed",
+  "basalt_root": "/opt/basalt",
+  "basalt_python": "/opt/basalt/.venv/bin/python",
+  "managed_port": "auto",
+  "stop_on_exit": true
+}
+```
+
+External の設定例。鍵が不要なサーバーでは `external_key_file` を省略する。ネットワーク越しで認証する場合は HTTPS を使う。基底 URL には通常のパスプレフィックスを指定できる。URL のユーザー情報、クエリ、フラグメントは拒否する。
+
+```json
+{
+  "mode": "external",
+  "external_url": "https://basalt.example.net",
+  "external_key_file": "/home/operator/.config/comfyui-basalt/external.key"
+}
+```
+
+鍵ファイルはトークン1行。保存先と権限を確認して、シェル履歴に残らない方法で入力する。Managed の鍵は起動試行ごとに乱数から生成し、JSON と共に0700の一時ディレクトリ内に0600で作る。CLI に渡すのは鍵ファイルの絶対パス。External には OS 操作を持たせず、ループバックの場合も権限は同じ。
+
+## 起動、状態、終了
+
+- Basalt のルート、`bin/basalt`、専用 Python、モデル実体を検証する。専用 Python の実行パスでは venv の symlink を保持する。子だけの cwd と環境を作り、親側の Python 検索パスや venv の PATH エントリーを外す。CUDA、GPU 可視性、ライブラリ探索の環境は継承する。
+- 起動 JSON v2 は `ModelSpec` から生成する。モデルは1件、エイリアスを明示し、Vision は `off`、totals の永続化を無効にする。任意指定は `gpu`（単一カードの番号）、`max_context`、`kv` のみ。配布 JSON を使う場合はこの3項目を確認して必要な値を転記する。エイリアスは英数字で始まる128文字以内の英数字・ドット・アンダースコア・ハイフン。既定の起動は以下の引数列で、shell を使わない。
+
+  ```text
+  bin/basalt serve --config <絶対パス> --python <専用Python> --host 127.0.0.1 --port <正のポート> --lazy --api-key-file <保護ファイル>
+  ```
+
+- 空きポートの候補を取得してから bind する間に競合が発生し得る。固定ポートは競合エラー。auto は合計3試行を上限とし、競合した候補に所有子のリスナーが成立していない場合のみ、回収を確認して次のポートを選ぶ。プロセスの生存とリスナーの socket inode を照合してから HTTP 確認を行う。
+- Managed の最小遷移は `Stopped → Starting → Ready → Stopping → Stopped`。接続先の Basalt 識別、無認証・誤キーでの401、正しいキーでの保護 API 応答、登録結果、選択したモデルが `Unloaded` で `loaded=false` かつ `loading=false` を確認する。 `startup.state=ready` と `startup.failed` の照合を行う。途中の503、途中の200および接続待ちを起動期限内で繰り返す。
+- External は `Disconnected → Connecting → Ready`。Ready は読取経路が使える状態を表す。全体の `external_sleep` はモデルの `Asleep` と独立した観測値。応答を確認できない場合や必須項目が矛盾する場合は `Unknown` または分類付きの `Error`。観測時刻は単調時計で、準備・再利用・状態取得で必要な現在の応答を調べる。停止・子の消失・観測失敗後の結果に古い能力や Ready は含めない。
+- 同一実効構成の重複要求は1件の確認結果を共有する。再利用時にも生存と認証を確認する。構成の比較にはモデル実体の device/inode、サイズと時刻、生成 JSON、実行ファイル・専用 Python と環境を使う。変更時は明示停止を求める。起動中の停止では世代を失効させ、待機者は `cancelled` となる。
+- 所有する直接の子に pidfd で SIGTERM を送り、15秒以内の wait 後、必要な場合は SIGKILL と3秒の wait を行う。Linux のセッションと試験ポートに残留がないことを最大3秒確認する。セッション番号やプロセスグループでの一括シグナル送信は行わない。確認できない場合はハンドルを保持し失敗を返す。回収成功後に接続を失効させ、一時ディレクトリを削除する。
+- Runtime の明示停止と Python の `atexit` は同じ停止処理を使う。ComfyUI のシグナルハンドラーやイベントループは変更しない。SIGTERM の結果は端末、ラッパー、systemd 等の起動形態に依存し、SIGKILL 時はホストの終了処理を実行できない。 `stop_on_exit=false` を明示した場合、次のホストプロセスから前回の子は管理できない。
+- Runtime ログはモード、段階、世代、PID、ポート、モデル状態、失敗分類と回復の手掛かりを記録する。Basalt の stdout/stderr は `DEVNULL` に接続する。パイプを詰まらせず、上流の未検査の本文や鍵が通常ログに入る経路を避ける。調査版のエンジンログはモデルメタデータの識別子による `~/.cache/basalt/<id>/engine.log` に追記され得る。同一ユーザー・同一モデルを複数の Basalt で使う場合はログやキャッシュの重複を避ける運用で試験し、既存キャッシュを削除しない。
+
+HTTP は接続2秒、読み取りの無通信2秒、1要求全体4秒、本文2 MiB、起動全体120秒を既定とする。状態照会の予算は12秒。DNS の待機時間と並列数も制限する。TLS の証明書とホスト名を検証し、HTTP リダイレクト、環境のプロキシおよび URL 上書きは使わない。補助照会は1経路最大0.5秒。
+
+| 上流の経路 | B-1 の用途 |
+| --- | --- |
+| `GET /health` | Basalt 識別、起動中か、Managed での認証とロード状態の補助確認。 |
+| `GET /v1/status` | 認証、登録進行・失敗、選択モデルとロード状態、全体 Sleep。 |
+| `GET /v1/models` | 登録 ID、モデル状態、入力モダリティ、Reasoning effort の観測。 |
+| `GET /openapi.json` / `GET /props` | 広告されるルート・能力の観測。欠落や期限超過は不明として保持する。広告だけで動作や制御権限を認定しない。 |
+
+## 試験入口
+
+以下は Bash の例。 `B1_ROOT` はチェックアウトの絶対パス、`HOST_PY` は試験する ComfyUI 用または単体用 Python の絶対パス。ComfyUI に読み込ませる場合は、チェックアウトを対象 ComfyUI の `custom_nodes/ComfyUI-Basalt` として配置する。既存チェックアウトや既存ノードを上書きする前に、試験用の独立した ComfyUI 配置を選ぶ。
+
+```sh
+umask 077
+TRIAL_DIR=$(mktemp -d /tmp/basalt-b1.XXXXXX)
+export COMFYUI_BASALT_CONFIG="$TRIAL_DIR/server.json"
+export COMFYUI_BASALT_TEST_CONFIG="$TRIAL_DIR/model.json"
+export COMFYUI_BASALT_TEST_SOCKET_DIR="$TRIAL_DIR/ipc"
+mkdir -m 700 "$COMFYUI_BASALT_TEST_SOCKET_DIR" "$TRIAL_DIR/occupant"
+```
+
+`server.json` を上の例から作り、Managed では次の内容を `model.json` に保存する。両方を0600にする。External ではモデル指定を使用しない。
+
+```json
+{
+  "model_id": "unbound",
+  "path": "/models/actual-file.basalt",
+  "gpu": 0,
+  "max_context": 8192,
+  "kv": "int8"
+}
+```
+
+単体 Python の対話入口。
+
+```sh
+cd "$B1_ROOT"
+"$HOST_PY" -B -m basalt_bridge.testing standalone
+```
+
+標準入力に `status`、`start`、`status`、`stop` を1行ずつ入力し、JSON の結果を確認する。EOF（端末では通常 Ctrl+D）で通常終了。 `status` は Readiness の照会だけを行い、未起動の子は生成しない。
+
+実際の ComfyUI では試験用の環境変数を渡して通常の起動コマンドでホストを起動する。起動後に別端末から同じ試験用ディレクトリを指定して操作する。
+
+```sh
+cd "$B1_ROOT"
+"$HOST_PY" -B -m basalt_bridge.testing send status
+"$HOST_PY" -B -m basalt_bridge.testing send start
+"$HOST_PY" -B -m basalt_bridge.testing send status
+"$HOST_PY" -B -m basalt_bridge.testing send stop
+```
+
+`COMFYUI_BASALT_TEST_SOCKET_DIR` が設定された場合に限り、所有者専用ディレクトリに UNIX ドメインソケットを開く。既存のソケットパスは上書きしない。ソケットは0600とし、接続 UID を検証する。許可するメッセージは引数なしの3操作のみ。起動パス・モデル・URL・認証は事前設定から取得する。試験用 HTTP、ComfyUI API、製品 UI やノードは追加しない。通常起動に戻す際は試験用変数を環境から外す。
+
+## Gentoo 実機受入
+
+G01–G10 は未実施。PRE の既存 Basalt と ComfyUI を使用し、使用する版を実際のソース SHA と実行環境から記録する。以下の例は実機用の変数 `BASALT_ROOT`、`BASALT_PY`、`COMFY_ROOT`、`HOST_PY`、`MODEL`、`B1_ROOT` が設定済みとする。
+
+```sh
+git -C "$B1_ROOT" rev-parse HEAD
+git -C "$BASALT_ROOT" rev-parse HEAD
+git -C "$COMFY_ROOT" rev-parse HEAD
+"$BASALT_ROOT/bin/basalt" --version
+ls -l "$BASALT_ROOT/bin/basalt" "$BASALT_PY" "$HOST_PY"
+"$BASALT_PY" -VV
+"$HOST_PY" -VV
+"$HOST_PY" -c 'import torch; print("PyTorch", torch.__version__, "CUDA", torch.version.cuda)'
+"$HOST_PY" -c 'import importlib.metadata as m; print("Frontend", m.version("comfyui-frontend-package"))'
+cat "$COMFY_ROOT/comfyui_version.py"
+cat /etc/gentoo-release
+uname -sr
+nvidia-smi --query-gpu=index,name,driver_version,memory.total,memory.used --format=csv
+nvcc --version
+stat -Lc 'model=%n size=%s mtime=%Y device=%d inode=%i' -- "$MODEL"
+```
+
+ソース管理外のインストールでは判明している配布版と情報源を記録し、分からない SHA は未確認とする。Frontend を起動フラグで指定している場合は実際に使った版も記録する。普段の ComfyUI 起動コマンド、起動形態、テストに使った起動コマンド、モデルの配布リビジョン、参照した配布 JSON のファイル名と転記した項目を記録する。JSON のハッシュは必要に応じて取得できる。モデル全量のハッシュ取得は任意。 `nvcc` が PATH にない場合は実際の Toolkit のパス・版を確認する。
+
+起動前、Ready、停止後ごとに以下を記録する。ComfyUI の PID、Ready に含まれる Basalt の PID・ポート、同じセッションのプロセス・リスナーをそれぞれ追跡する。秘密情報を含み得る全環境や全コマンドラインを採取せず、共有用証跡から不要な個人パスと管理外プロセスの行を省く。
+
+```sh
+date -Is
+ps -eo user,pid,ppid,pgid,sid,stat,comm --forest
+ss -H -ltnp
+ss -H -lxnp
+nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv
+nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv
+awk '/^MemAvailable:/ {print}' /proc/meminfo
+```
+
+単体・ComfyUI の各回では新しい試験ホストを起動し、もともと存在する Basalt とリスナーを記録しておく。ComfyUI は試験専用のポート・配置を使い、下の操作は同じ試験用ディレクトリに対して実行する。 `start` の結果は JSON と Runtime ログを保存し、API キーや保護ファイルの内容は証跡に含めない。
+
+| ID | 操作と判定 |
+| --- | --- |
+| G01 | 試験ソケット変数を外した ComfyUI を起動し、 `curl --noproxy '*' -fsS "http://127.0.0.1:$COMFY_PORT/object_info" >/dev/null` を実行。読み込みと一覧が成功し、前後で Basalt の新規子・試験用 UNIX ソケット・Basalt リスナーは0。 |
+| G02 | 試験モードの ComfyUI で最初に `send status` が `Stopped`、次に `send start` を2回。PID、世代、ポートが一致し、 `Ready`、対象 ID、 `Unloaded`、 `loaded=false`、 `loading=false`。 `ss` は127.0.0.1の単一 TCP ポート。 `curl --noproxy '*' -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$BASALT_PORT/v1/status"` は401。鍵付きの成功は同じ Runtime の Ready で確認する。VRAM と MemAvailable を前・Ready・後で記録する。 |
+| G03 | 隔離した試験用ポートで別サービスを起動する。例は空の専用ディレクトリで `"$HOST_PY" -m http.server "$OCCUPIED_PORT" --bind 127.0.0.1 --directory "$TRIAL_DIR/occupant"` を別端末で実行。管理設定をその固定ポートにしてホストを起動し、 `start` が `port` で失敗することを確認。 `auto` に変更してホストを再起動し、別ポートで Ready になるか競合理由が返ることを確認。どちらの前後でも別サービスの PID と HTTP 応答を確認する。候補取得後の競合の再現は C08 の実子テストで補う。 |
+| G04 | ComfyUI で `send start` 後に `send stop`。ComfyUI は応答を維持し、Runtime が `Stopped` に達し、子・同セッションの稼働中の子孫・Basalt 試験 TCP リスナー・一時ファイルが消える。ソケット操作はホスト生存中のため引き続き利用できる。別の試行で、登録中の `start` に別端末から `send stop` を発行し、古い要求が Ready にならないことを確認する。登録が先に終わった場合はその試行結果を記録する。 |
+| G05 | `printf 'start\n' \| "$HOST_PY" -B -m basalt_bridge.testing standalone` を実行。 `Ready` の後、EOF による通常終了で `Stopping` と `Stopped` が記録される。子・子孫・リスナー・一時ファイルの終了を確認する。 |
+| G06 | Gentoo の実際の ComfyUI の試験モードで Ready にしてから、採用した通常終了操作を行う。前景の CLI では Ctrl+C を使う。Runtime の停止ログ、ComfyUI の終了、子・子孫・TCP と試験用 UNIX リスナーの終了を確認する。 |
+| G07 | 新しい隔離 ComfyUI を普段の起動形態に合わせて起動して Ready にする。端末系では別端末から記録した ComfyUI PID へ `kill -TERM "$COMFY_PID"`、systemd では試験専用ユニットに対し `systemctl --user stop "$TRIAL_UNIT"` 等、実際の停止操作を使用する。G06 と同じ終了確認を行い、Runtime とサービス管理者のどちらが子を終了したか、停止契機・終了コード・残留を記録する。 |
+| G08 | 他の作業から隔離した専用試験 ComfyUI を Ready にしてから、記録したその ComfyUI PID のみに `kill -KILL "$COMFY_PID"` を実行。子・子孫・ポート・ソケットパス・一時ディレクトリの残留を観測。新しい試験ディレクトリで起動し、旧子への停止操作が発生しないことを確認。残留を以下の手順で復旧する。 |
+| G09 | 既設の試験 Basalt に対して External モードで `start` と `status`。有効認証では Ready、無効認証では `authentication`、待受のない試験ポートでは `unreachable`。各設定変更後にホストを再起動。 `stop` は `permission`。既存サーバーの PID、公開 API の応答と対象モデルの状態を前後で比較する。 |
+| G10 | `basalt_python` を存在しない絶対パスにし、 `start` が `config` となり子・鍵がないことを確認。ホストを有効設定で再起動し、今度は試験モデルに無効なパスを指定して同じ判定を確認。有効な試験モデルに直して `start` が Ready、停止後に残留がないことを確認する。 |
+
+### 終了で残留したとき
+
+- ComfyUI と切り離して、起動前に記録した管理外サービス、Ready 時の PID・親子関係・セッション、 `ss` の待受、有効 UID、プロセスの開始時刻と実行ファイルを照合する。名前やポートだけで対象を選ばない。強制終了の試験前に `ps -p "$BASALT_PID" -o pid,ppid,sid,lstart,comm` と `readlink "/proc/$BASALT_PID/exe"` の結果を保存しておく。
+- 試験専用の systemd ユニットが所有している場合はそのユニットの停止・回収を使う。手動の場合は、照合できた試験 Basalt 本体に限り停止を要求し、子孫とリスナーを再確認する。PID 再利用を避けるため、長い間隔を空けて記録済み PID にシグナルを送らない。特定できない場合は稼働サービスの管理者に確認する。 `pkill` やプロセスグループ全体へのシグナルは使わない。
+- 残留ルートとリスナーが終了したら、専用試験ソケットパスと、その起動のものと確認した `/tmp/comfyui-basalt-*` の個別ディレクトリだけを片付ける。Runtime から停止を再試行できる場合は先に `stop` を使う。鍵を表示せず、既存の Basalt キャッシュをそのまま使う。
+- G07 で既存の起動経路による停止連動を確認できない場合は保留する。systemd の専用サービス cgroup でホストと Basalt をまとめる運用は残留を抑えられるが、シグナル順序や `TimeoutStopSec` を実測する必要がある。ホストに通常終了を要求するラッパーや監督プロセスは、Runtime の穏当な停止を先に通せる代わりに起動方法の変更が必要。採用方式と影響は実機の結果を基に決定する。
+
+## GPU不要の検証と限界
+
+```sh
+python -B -m unittest discover -v
+```
+
+2026-12-16 JST の Cloud Linux 検証では CPython 3.12.14 と 3.13.5 でそれぞれ36件成功、失敗0、skip 0。
+
+テストには模擬 HTTP、プロセス操作のダブル、通常終了と競合・回収を検査する Linux の実子プロセスを使用する。GPU、実モデル、ComfyUI、Basalt のインストールはテストに不要。CI は Linux の Python 3.10、3.12、3.13 で同じコマンドを実行する。
+
+| 条件 | 検証箇所 |
+| --- | --- |
+| C01 / C17 | `test_entry` の通常インポート、ComfyUI 型の独立ホストでのソケットの有効化、固定操作、設定境界。 |
+| C02 / C03 | `test_runtime` の明示起動、現時点の再照会、並行結果の共有、モデル実体とロード設定の変更検出。 |
+| C04 / C05 / C06 | 起動中の503と200、登録失敗、専用 Python・venv・引数・子の環境、欠落設定、空・不正 JSON。 |
+| C07 / C08 / C09 / C10 | 早期終了と期限、回収後の再試行、固定・autoの競合、別 HTTP、認証無視と誤キー、所有ハンドル喪失と非干渉。 |
+| C11 / C12 / C13 / C14 | 欠損と矛盾、補助照会、穏当・強制停止、残留子孫、停止と起動の競合、単体 Python の通常終了。 |
+| C15 / C16 | External 正常・401・到達不能・非対応、OS 操作と POST の不在、ファイル権限、秘密情報の非露出と清掃。 |
+| C18 | `.github/workflows/b-1-tests.yml` の GPU 不要 CI。公開 HEAD のチェック結果は PR に記録する。 |
+| HTTP 回帰 | `test_http` のリダイレクト、プロキシと環境の無効化、過大・不正応答、ヘッダー／本文の部分送信、DNS 期限。 |
+
+調査した上流ソースと今回追加で実行した確認は [上流調査のB-1追記](upstream-compatibility.md#b-1での追加確認) を参照。実機ではネイティブ Basalt のプロセスツリー、ライブラリ探索、登録時の GPU と RAM、ComfyUI の通常終了と採用方式の停止を確認する。特に G06 と G07 は Gentoo 上の実際の ComfyUI で検証するまで未判定。
+
+## B-2 から使う入口
+
+`basalt_bridge.runtime.get_runtime()` でホストプロセスに共通の Runtime を取得し、現在の読み取り状態は `status()`、明示的な Managed 起動・再利用は `ensure_ready(ModelSpec(...))`、External 接続は `ensure_ready()` を呼ぶ。停止は Managed の `stop()`。B-1 の返り値は起動世代付きの `RuntimeState`。B-2 のモデル探索、ロード、切替、生成操作は B-1 の範囲外。
