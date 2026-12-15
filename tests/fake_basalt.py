@@ -73,8 +73,16 @@ def main():
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if behavior == "descendant":
         # Deliberately leave a real same-session descendant which exits by itself.
-        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2.0)"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        descendant = """
+import time
+from pathlib import Path
+for _ in range(300):
+    if Path("release_descendant").exists():
+        break
+    time.sleep(0.05)
+"""
+        subprocess.Popen([sys.executable, "-c", descendant], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     print(token, flush=True)
     if behavior == "flood":

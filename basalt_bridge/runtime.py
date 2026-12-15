@@ -256,12 +256,12 @@ class Runtime:
     def _probe_child(self, request, child, deadline):
         with self._lock:
             self._check_current(request)
-        if not child.alive():
-            if not child.listener_seen and self._processes.occupied(child.port):
-                child.port_collision = True
-                raise BasaltError(ErrorCode.PORT, "Another service bound the managed candidate port.")
-            raise BasaltError(ErrorCode.EXITED, "Basalt exited before the read completed. Check its dedicated environment.")
         if not child.verify_listener():
+            if not child.alive():
+                if not child.listener_seen and self._processes.occupied(child.port):
+                    child.port_collision = True
+                    raise BasaltError(ErrorCode.PORT, "Another service bound the managed candidate port.")
+                raise BasaltError(ErrorCode.EXITED, "Basalt exited before the read completed. Check its dedicated environment.")
             return None
         client = BasaltClient(f"http://{LOOPBACK}:{child.port}", child.key, self._timing.http,
                               verify_peer=child.verify_listener)

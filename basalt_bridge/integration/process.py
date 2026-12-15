@@ -126,11 +126,15 @@ class OwnedProcess:
 
     def verify_listener(self) -> bool:
         """True only while the live child holds the expected listening socket."""
+        if not self.alive():
+            return False
         if self.pidfd is None:
             raise BasaltError(ErrorCode.OWNERSHIP, "The managed process handle is unavailable.")
-        if not self.alive():
-            raise BasaltError(ErrorCode.EXITED, "Basalt exited while checking its listener.")
         try:
+            sockets = list(_listening_sockets())
+            candidates = [item for item in sockets if item[3] == self.port]
+            if not candidates:
+                return False
             inodes = set()
             for fd in (Path("/proc") / str(self.pid) / "fd").iterdir():
                 try:
@@ -139,12 +143,12 @@ class OwnedProcess:
                     continue
                 if target.startswith("socket:["):
                     inodes.add(target[8:-1])
-            sockets = list(_listening_sockets())
-            candidates = [item for item in sockets if item[3] == self.port]
             owned = [item for item in sockets if item[0] in inodes]
-        except FileNotFoundError:
-            if not self.alive():
-                raise BasaltError(ErrorCode.EXITED, "Basalt exited while checking its listener.") from None
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            # A launcher transitioning through exec/exit can briefly hide its
+            # file descriptors. No HTTP follows until ownership can be checked.
+            if not self.alive() or not self.listener_seen:
+                return False
             raise BasaltError(ErrorCode.OWNERSHIP, "Cannot inspect Basalt's listener.") from None
         except OSError:
             raise BasaltError(ErrorCode.OWNERSHIP, "Cannot inspect Basalt's listener.") from None

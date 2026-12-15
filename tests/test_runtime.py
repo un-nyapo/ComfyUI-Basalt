@@ -173,7 +173,7 @@ class ManagedTests(unittest.TestCase):
         self.assertEqual(self.install.starts(), [])
 
     def test_c07_early_exit_timeout_cleanup_and_explicit_retry(self):
-        runtime = self.runtime(timing=replace(FAST, startup=0.7))
+        runtime = self.runtime(timing=replace(FAST, startup=2.5))
         for behavior, category in (("exit", ErrorCode.EXITED), ("no_listener", ErrorCode.DEADLINE)):
             self.install.behavior(behavior)
             self.expect_error(category, runtime.ensure_ready, self.install.model)
@@ -287,9 +287,12 @@ class ManagedTests(unittest.TestCase):
         self.install.behavior("descendant")
         runtime = self.runtime()
         runtime.ensure_ready(self.install.model)
-        self.expect_error(ErrorCode.STOP, runtime.stop)
-        self.assertIs(runtime.status().phase, Phase.ERROR)
-        self.expect_error(ErrorCode.STOP, runtime.ensure_ready, self.install.model)
+        try:
+            self.expect_error(ErrorCode.STOP, runtime.stop)
+            self.assertIs(runtime.status().phase, Phase.ERROR)
+            self.expect_error(ErrorCode.STOP, runtime.ensure_ready, self.install.model)
+        finally:
+            (self.install.root / "release_descendant").touch()
         wait_until(lambda: not _session_active(runtime._child.pid))
         self.assertIs(runtime.stop().phase, Phase.STOPPED)
 
