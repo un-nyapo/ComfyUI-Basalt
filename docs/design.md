@@ -43,7 +43,7 @@ ThinkingはAuto / Off / On。結果の本文とreasoningを別の `STRING` と�
 ### バッチと会話
 
 - **Individual（初期値）** では画像バッチの各画像を独立して推論する。**Together** では同じリクエストで複数画像を処理する。Togetherを要求したモデルまたはサーバーが非対応の場合は明示エラーを返す。
-- `num_generations` の初期値は1。同じ入力で指定数の回答を得る。Greedyなどでは同じ結果になり得る。バッチ全体でGPUの確保と解放を一度ずつ行う。
+- `num_generations` の初期値は1。同じ入力で指定数の回答を得る。Greedyなどでは同じ結果になり得る。Managed Autoでは、画像バッチと複数回答を含むGenerate全体でGPUの確保と解放を一度ずつ行う。
 - 基本出力は `text`、`reasoning`、`messages`、`statistics`。画像順、生成順、および対応する出力の整合を維持する。`BASALT_MESSAGES` と `BASALT_STATS` は独自型の仮称。Individualと複数回答を併用したときの具体的な並び、Seed展開とComfyUIリストの接続規則はB-2/B-3で定義する。
 - 履歴はMessagesと前のGenerateの出力を使い、ユーザーが接続で明示する。System Prompt・履歴・新規Prompt・画像の合成規則をB-3の実装前に文書化する。
 - 統計はprompt/completion tokens、prefill/decode速度、finish reason、推論・ロード・Sleep・Wakeの所要時間、VRAM/RAMなど。API値、クライアントの経過時間、OS計測を区別し、取得できない値は欠損として伝える。
@@ -67,17 +67,17 @@ Managedの初期範囲は管理サーバー1つ、同時に常駐するロード
 
 | LoaderのMemory Policy | Generate終了時の方針 |
 | --- | --- |
-| Auto（初期値） | GPUを後続に返す必要がある場合にSleepを優先。安全に退避できない場合はUnloadを検討し、必要なら所有するサーバーを停止する。 |
+| Auto（初期値） | 初期のManagedでは、後続ノードのGPU使用状況にかかわらず、Generate完了時に原則としてBasaltが使用したGPUメモリを解放する。全体Sleepを優先し、安全にSleepできない場合はUnload等を選ぶ。サーバー停止が必要な場合は所有するプロセスに限る。 |
 | Keep | BasaltのGPU常駐を維持する。後続GPU処理と競合し得ることを示す。 |
 | Sleep | Sleepを明示指定する。失敗を伝え、別操作には自動で置き換えない。 |
 | Unload | Unloadを明示指定する。失敗を伝え、別操作には自動で置き換えない。 |
 
-Managedでは排他下で必要なメモリを確認し、必要に応じてComfyUI管理モデルを解放してからLoad / Wake / Reuseを行う。推論とバッチ後処理をまとめ、GPU返却が必要な方針では確認後に結果を後続へ渡す。返却を確認できない場合はエラーとする。明示操作の候補 `model`、`passthrough`、`action` はグラフ依存で実行順を表し、ShutdownはMemory Controlなどから実行する。キャッシュとの整合はB-4の実装条件とする。
+Managedでは排他下で必要なメモリを確認し、必要に応じてComfyUI管理モデルを解放してからLoad / Wake / Reuseを行う。AutoなどGPUを返却する方針では、解放を確認してから結果を後続へ渡す。確認できない場合は結果を渡さず、理由付きエラーで実行を終了する。明示操作の候補 `model`、`passthrough`、`action` はグラフ依存で実行順を表し、ShutdownはMemory Controlなどから実行する。キャッシュとの整合はB-4の実装条件とする。
 
 Externalの場合は非干渉を優先する。共有GPUを解放できるとの表示は管理権限と確認結果を要する。RAMへの退避が後続処理に与える影響と異常時の扱いは[内部アーキテクチャ](architecture.md#実行とメモリの受け渡し)を参照する。
 
 ## 将来候補と初期対象外
 
-必要性が確認できた段階で、Profile管理UI、Externalの権限付与UI、Compatible / Dedicated相当の選択や互換構成の再利用、複数モデル常駐、Elastic VRAM、連続Basaltノードの最適化、ComfyUIとの深い統合、Windows実機対応を検討する。
+後続ノードのGPU使用状況に基づく解放省略、連続Basaltノードの最適化、Elastic VRAMは将来候補とする。必要性が確認できた段階で、Profile管理UI、Externalの権限付与UI、Compatible / Dedicated相当の選択や互換構成の再利用、複数モデル常駐、ComfyUIとの深い統合、Windows実機対応も検討する。
 
 Basaltの自動導入・更新、量子化・形式変換、推論エンジンやチャットアプリの自作、モデルダウンロード管理、複数サーバーの負荷分散、グラフ全体の最適スケジューリングは初期対象外とする。
