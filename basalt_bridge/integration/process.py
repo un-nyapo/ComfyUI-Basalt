@@ -330,9 +330,10 @@ class ProcessManager:
         self._require_managed()
         if sys.platform != "linux" or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
             raise BasaltError(ErrorCode.UNSUPPORTED, "Managed requires Linux with pidfd support.")
-        if not isinstance(model, ModelSpec) or not isinstance(model.model_id, str) or not re.fullmatch(
+        if (not isinstance(model, ModelSpec) or model.mode is not Mode.MANAGED
+                or not isinstance(model.model_id, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", model.model_id
-        ):
+        )):
             raise BasaltError(ErrorCode.CONFIG, "Supply a local model and a valid model_id.")
         try:
             root = absolute_path(self._config.basalt_root, "basalt_root").resolve(strict=True)
@@ -345,13 +346,15 @@ class ProcessManager:
             raise BasaltError(ErrorCode.CONFIG, "Check that the Basalt root and model path exist.") from None
         if not root.is_dir():
             raise BasaltError(ErrorCode.CONFIG, "basalt_root must be an installation directory.")
-        if requested_model.suffix != ".basalt" or path.suffix != ".basalt":
+        if requested_model.suffix.lower() != ".basalt" or path.suffix.lower() != ".basalt":
             raise BasaltError(ErrorCode.CONFIG, "The model must be a .basalt file.")
         files = [
             _file_identity(executable, "bin/basalt", execute=True),
             _file_identity(python, "the dedicated Basalt Python", execute=True),
             _file_identity(path, "the Basalt model"),
         ]
+        if model.identity is not None and model.identity != files[-1]:
+            raise BasaltError(ErrorCode.CONFLICT, "The selected model changed. Re-evaluate the Loader.")
         if not files[-1][2]:
             raise BasaltError(ErrorCode.CONFIG, "The Basalt model is empty.")
         for venv in (python.parent / "pyvenv.cfg", python.parent.parent / "pyvenv.cfg"):

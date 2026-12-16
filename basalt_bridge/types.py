@@ -1,6 +1,6 @@
 """Configuration-independent Runtime contracts."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 
@@ -61,10 +61,14 @@ class ModelSpec:
     """Trusted local input. The integration layer validates and normalizes it."""
 
     model_id: str
-    path: str
+    path: str | None
     gpu: int | None = None
     max_context: int | None = None
     kv: str | None = None
+    mode: Mode = Mode.MANAGED
+    identity: tuple[int, int, int, int, int] | None = None
+    selection: tuple[str, str, int, str] | None = field(default=None, repr=False)
+    profile_digest: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
