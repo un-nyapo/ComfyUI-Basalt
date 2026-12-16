@@ -38,28 +38,30 @@ class BasaltModelLoader(io.ComfyNode):
             ])
         return io.Schema(
             node_id="BasaltModelLoader", display_name="Basalt Model Loader", category="Basalt",
-            inputs=inputs, outputs=[BasaltModel.Output(display_name="model")],
+            inputs=inputs, outputs=[BasaltModel.Output(display_name="model")], accept_all_inputs=True,
         )
 
     @classmethod
-    def execute(cls, model, profile="default", context_length=0, kv_cache="auto"):
+    def execute(cls, model, profile="default", context_length=0, kv_cache="auto", **unsupported):
+        if unsupported:
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Model Loader received a load setting outside B-2.")
         config = load_server_config()
         return io.NodeOutput(model_spec(folder_paths, config, model, profile, context_length, kv_cache))
 
 
     @classmethod
-    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto"):
+    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto", **unsupported):
         from .integration.process import ProcessManager
         from .runtime import cache_available
 
         try:
             config = load_server_config()
-            if config.mode is Mode.EXTERNAL or not cache_available(config):
+            if unsupported or config.mode is Mode.EXTERNAL or not cache_available(config):
                 return float("nan")
             spec = model_spec(folder_paths, config, model, profile, context_length, kv_cache, report=False)
             plan = ProcessManager(config).prepare(spec)
             inputs = (plan.root, plan.executable, plan.python, plan.port, config.stop_on_exit,
-                      plan.config_json, plan.files, plan.environment, spec.profile_digest)
+                      plan.config_json, plan.files, plan.environment, spec.profile_digest, spec.profile_identity)
             return hashlib.sha256(repr(inputs).encode("utf-8", errors="backslashreplace")).hexdigest()
         except (BasaltError, OSError):
             # Missing or linked selectors cannot authorize an older cached value.
@@ -93,14 +95,17 @@ class BasaltGenerate(io.ComfyNode):
                 io.Int.Input("seed", default=0, min=0, max=MAX_SEED, control_after_generate=io.ControlAfterGenerate.fixed),
             ],
             outputs=[io.String.Output(display_name="text"), io.String.Output(display_name="reasoning")],
+            accept_all_inputs=True,
         )
 
     @classmethod
-    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed):
+    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, **extra):
         from comfy.model_management import throw_exception_if_processing_interrupted
 
         from .runtime import get_runtime
 
+        if extra.keys() - {"sampling_mode." + key for key in SAMPLING_DEFAULTS}:
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Generate received an input outside basic text generation.")
         if not isinstance(model, ModelSpec) or (model.mode is Mode.MANAGED and model.selection is None):
             raise BasaltError(ErrorCode.CONFIG, "Connect a Basalt Model Loader output.")
         payload = chat_payload(model, system_prompt, prompt, max_tokens, sampling_mode, seed)

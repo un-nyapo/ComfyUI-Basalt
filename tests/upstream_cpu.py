@@ -1,6 +1,7 @@
 """Exercise real ComfyUI prompt validation and caching with a supervised Basalt fixture."""
 
 import argparse
+import json
 import os
 import signal
 import subprocess
@@ -142,25 +143,43 @@ def run(comfy, directory):
         assert entry["status"]["status_str"] == "success"
         assert chat_count() == 1
         assert api.enqueue(call, api.graph("test.basalt", profile="test.json", seed=True))[0] == 400
+        for node, field, value in (("1", "memory_policy", "keep"), ("2", "n", 2)):
+            unsupported = api.graph("test.basalt", profile="test.json")
+            unsupported[node]["inputs"][field] = value
+            _, job = api.enqueue(call, unsupported)
+            assert not api.result(api.history(call, job, time.monotonic() + 15))["success"]
         assert chat_count() == 1
         assert "2" not in submit(api.graph("test.basalt", profile="test.json", seed=1))["cached_nodes"]
         assert "2" not in submit(api.graph("test.basalt", profile="test.json", sampling="custom"))["cached_nodes"]
-        assert chat_count() == 3
+        with_stale_widget = api.graph("test.basalt", profile="test.json", seed=2)
+        with_stale_widget["2"]["inputs"]["sampling_mode.temperature"] = 1.2
+        assert "2" not in submit(with_stale_widget)["cached_nodes"]
+        recorded = [json.loads(line) for line in (install_dir / "operations").read_text().splitlines()]
+        last_chat = [payload for route, payload in recorded if route == "/v1/chat/completions"][-1]
+        assert "temperature" not in last_chat
+        assert chat_count() == 4
         profile.write_text(profile.read_text() + "\n")
         assert "2" not in submit(workflow)["cached_nodes"]
-        assert chat_count() == 4 and len(installation.starts()) == 1
+        assert chat_count() == 5 and len(installation.starts()) == 1
+        replacement_profile = models / "replacement.json"
+        profile_bytes = profile.read_bytes()
+        replacement_profile.write_bytes(profile_bytes)
+        replacement_profile.replace(profile)
+        assert profile.read_bytes() == profile_bytes
+        assert "2" not in submit(workflow)["cached_nodes"]
+        assert chat_count() == 6 and len(installation.starts()) == 1
         subprocess.run([sys.executable, "-B", "-m", "basalt_bridge.testing", "send", "stop"], cwd=ROOT, env=env,
                        check=True, stdout=subprocess.DEVNULL, timeout=15)
         assert "2" in submit(workflow)["cached_nodes"]
-        assert chat_count() == 4 and len(installation.starts()) == 1
+        assert chat_count() == 6 and len(installation.starts()) == 1
         replacement = install_dir / "replacement.basalt"
         replacement.write_bytes(b"new test model")
         replacement.replace(installation.model_file)
         assert "2" not in submit(workflow)["cached_nodes"]
-        assert chat_count() == 5 and len(installation.starts()) == 2
+        assert chat_count() == 7 and len(installation.starts()) == 2
         model.unlink()
         assert api.enqueue(call, workflow)[0] == 400
-        assert chat_count() == 5
+        assert chat_count() == 7
         print("V3 schemas, raw API seed validation, linked cache ancestry and invalidation passed")
     except Exception:
         print(log.read_text()[-12000:], file=sys.stderr)

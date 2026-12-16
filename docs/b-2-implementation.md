@@ -19,7 +19,7 @@ Basalt 0.7.3 と 0.8.0 の固定点は指示の `7bfd9828d1e3884098b591988b09e1d
 ## 実装の要点
 
 - `basalt` の既存ルートを維持し、標準 `models/basalt` を追加する。Profile は `basalt_profiles` の追加ルートに続けてモデルルートを探索する。JSON の配置場所を基点に選択モデルと同じ実体を解決し、1 MiB、重複キー、値の範囲を検査する。選択時と生成前後の再解決・実体の照合を行う。巨大ファイルを全読込しないため、通常の編集や置換を対象とする。ファイルを同時に悪意を持って差し替える環境での排他的なファイル固定は保証しない。
-- Profile 名やメタデータは LaunchPlan から除き、実効ロード構成が一致した管理子を再利用する。標準キャッシュでは Profile 内容・モデル実体・LaunchPlan の情報を使う。インストールの実行ファイル、Python、仮想環境設定、`serve/` の Python/テンプレートのファイル情報を観測する。外部共有ライブラリなどの全依存は網羅しない。サーバー設定の切替には ComfyUI 再起動が必要。ComfyUI のキャッシュは無効な Dynamic Combo の枝も入力シグネチャに含め得る。送信には選択中の枝だけを使う。
+- Profile 名やメタデータは LaunchPlan から除き、実効ロード構成が一致した管理子を再利用する。標準キャッシュでは Profile 内容とファイル識別情報・モデル実体・LaunchPlan の情報を使う。インストールの実行ファイル、Python、仮想環境設定、`serve/` の Python/テンプレートのファイル情報を観測する。外部共有ライブラリなどの全依存は網羅しない。サーバー設定の切替には ComfyUI 再起動が必要。ComfyUI のキャッシュは無効な Dynamic Combo の枝も入力シグネチャに含め得る。送信には選択中の枝だけを使う。
 - External Combo を維持した。1.61.13 と 1.61.21 の `loadSerialisedNode.ts` は通常の再読込で既存値を保持し、無効値リセット時に先頭値へ戻す経路を持つ。先頭は送信不能な案内値にしたため、この経路で別の実モデルへ切り替わらない。スキーマの一覧取得は最大 0.75 秒、推論直前に登録 ID を再確認する。信頼できるモデルリビジョンがないので Loader fingerprint で再評価を要求する。
 - ComfyUI 2版の `execution.py:validate_inputs` は標準 INT/FLOAT/STRING をカスタム検証前に変換する。公式サーバーの prompt handler で Basalt ノードの生リテラルを検査し、誤型を標準検証で拒否させる。リンク値はノードの実行境界で型を調べる。
 - 両 Basalt 固定点の `serve/config.py:SAMPLING_KEYS`、`serve/api/openapi.py`、`serve/service_think.py`、`src/program/serve/request_prefill.cpp` と `src/models/qwen4exp/decode/verify/sampling.cpp` を参照。Greedy は両方の temperature を 0 とし、サーバーが thinking 用温度を公開スキーマで示すことを確認する。Seed 0 はそのまま送る。構造化本文と reasoning を保持し、上限到達をログに記録する。空の user 文字列は user メッセージとして渡し、モデル固有の拒否は HTTP エラーとして扱う。

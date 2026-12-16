@@ -130,7 +130,7 @@ def _profile(folders, name, target, *, report):
     if report and ignored:
         _LOG.warning("Basalt Profile skipped settings outside the B-2 load allowlist: %s.",
                      ", ".join(sorted(set(ignored))))
-    return common | entry, hashlib.sha256(data).hexdigest()
+    return common | entry, hashlib.sha256(data).hexdigest(), (str(actual), identity)
 
 
 def _integer(value, name, low, high):
@@ -155,7 +155,9 @@ def model_spec(folders, config: ServerConfig, model, profile="default", context_
         valid_external_id(model)
         return ModelSpec(model, None, mode=Mode.EXTERNAL)
     _, path, identity = _resolve(folders, MODEL_FOLDER, model, ".basalt")
-    settings, digest = ({}, None) if profile == "default" else _profile(folders, profile, path, report=report)
+    settings, digest, profile_identity = (
+        ({}, None, None) if profile == "default" else _profile(folders, profile, path, report=report)
+    )
     gpu = _gpu(settings["gpu"]) if "gpu" in settings else None
     inherited_context = _integer(settings["max-context"], "Profile max-context", 1, MAX_CONTEXT) if "max-context" in settings else None
     inherited_kv = settings.get("kv")
@@ -164,7 +166,8 @@ def model_spec(folders, config: ServerConfig, model, profile="default", context_
     internal_id = "basalt-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:32]
     return ModelSpec(internal_id, str(path), gpu, context or inherited_context,
                      inherited_kv if kv_cache == "auto" else kv_cache,
-                     identity=identity, selection=(model, profile, context, kv_cache), profile_digest=digest)
+                     identity=identity, selection=(model, profile, context, kv_cache),
+                     profile_digest=digest, profile_identity=profile_identity)
 
 
 def valid_external_id(model):
