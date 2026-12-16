@@ -1,0 +1,198 @@
+"""Bounded, direct HTTP GETs to the configured Basalt origin."""
+
+import http.client
+import ipaddress
+import queue
+import socket
+import ssl
+import threading
+import time
+from dataclasses import dataclass
+from enum import Enum
+
+from ..config import parse_base_url, strict_json, validate_token
+from ..types import BasaltError, ErrorCode
+
+_DNS_SLOTS = threading.BoundedSemaphore(4)
+
+
+class ReadRoute(str, Enum):
+    HEALTH = "/health"
+    STATUS = "/v1/status"
+    MODELS = "/v1/models"
+    OPENAPI = "/openapi.json"
+    PROPS = "/props"
+
+
+@dataclass(frozen=True)
+class HTTPPolicy:
+    connect_timeout: float = 2.0
+    read_timeout: float = 2.0
+    request_timeout: float = 4.0
+    max_body: int = 2 * 1024 * 1024
+
+
+def _remaining(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
+def _addresses(host, port, deadline):
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None:
+        return [(socket.AF_INET6 if address.version == 6 else socket.AF_INET,
+                 socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (host, port))]
+
+    # libc name resolution has no per-call timeout. Bound both the caller's wait
+    # and the number of pending system lookups, including after caller timeout.
+    if not _DNS_SLOTS.acquire(timeout=_remaining(deadline)):
+        raise TimeoutError
+    result = queue.Queue(maxsize=1)
+
+    def resolve():
+        try:
+            result.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except OSError:
+            result.put(None)
+        finally:
+            _DNS_SLOTS.release()
+
+    worker = threading.Thread(target=resolve, daemon=True, name="basalt-dns")
+    try:
+        worker.start()
+    except RuntimeError:
+        _DNS_SLOTS.release()
+        raise OSError from None
+    try:
+        addresses = result.get(timeout=_remaining(deadline))
+    except queue.Empty:
+        raise TimeoutError from None
+    if not addresses:
+        raise OSError("name resolution failed")
+    return addresses
+
+
+def _contains_key(value, key):
+    if isinstance(value, dict):
+        return any(_contains_key(name, key) or _contains_key(item, key) for name, item in value.items())
+    if isinstance(value, list):
+        return any(_contains_key(item, key) for item in value)
+    return isinstance(value, str) and (value == key or (len(key) >= 16 and key in value))
+
+
+class BasaltClient:
+    def __init__(self, base_url: str, key: str | None, policy: HTTPPolicy = HTTPPolicy(), *, verify_peer=None):
+        self._url = parse_base_url(base_url)
+        if key is not None:
+            validate_token(key)
+        self._key = key
+        self._policy = policy
+        self._verify_peer = verify_peer
+        self._tls = None
+        if self._url.scheme == "https":
+            # Create the context without enabling SSLKEYLOGFILE.
+            self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            self._tls.load_default_certs()
+
+    def _dial(self, deadline):
+        host = self._url.hostname
+        port = self._url.port or (443 if self._tls else 80)
+        for family, kind, proto, _, address in _addresses(host, port, deadline):
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(_remaining(deadline))
+                sock.connect(address)
+                if self._tls:
+                    sock.settimeout(_remaining(deadline))
+                    sock = self._tls.wrap_socket(sock, server_hostname=host)
+            except (TimeoutError, ssl.SSLError):
+                sock.close()
+                raise
+            except OSError:
+                sock.close()
+                continue
+            return sock
+        raise OSError("connection failed")
+
+    def get(self, route: ReadRoute, deadline: float, *, authenticated=True, challenge=None, status_only=False) -> tuple[int, dict | None]:
+        if not isinstance(route, ReadRoute):
+            raise ValueError("Expected a Basalt read route")
+        deadline = min(deadline, time.monotonic() + self._policy.request_timeout)
+        connection = http.client.HTTPConnection(self._url.hostname, self._url.port)
+        key = challenge if challenge is not None else self._key if authenticated else None
+        headers = {"Host": self._url.netloc, "Accept": "application/json", "Connection": "close"}
+        if key:
+            headers["Authorization"] = "Bearer " + key
+
+        try:
+            sock = self._dial(min(deadline, time.monotonic() + self._policy.connect_timeout))
+        except TimeoutError:
+            raise BasaltError(ErrorCode.DEADLINE, f"Connection to {route.value} exceeded its deadline.") from None
+        except ssl.SSLError:
+            raise BasaltError(ErrorCode.UNREACHABLE, "TLS verification failed. Check the External server certificate.") from None
+        except OSError:
+            raise BasaltError(ErrorCode.UNREACHABLE, f"Cannot connect to {route.value}. Check the server and URL.") from None
+
+        def interrupt_read():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        # Socket timeouts bound idle reads. The watchdog also ends a response
+        # that continually drips bytes during header or chunk parsing.
+        watchdog = None
+        try:
+            if self._verify_peer is not None and not self._verify_peer():
+                raise BasaltError(ErrorCode.OWNERSHIP, "The managed listener disappeared before the read.")
+            remaining = _remaining(deadline)
+            sock.settimeout(min(remaining, self._policy.read_timeout))
+            connection.sock = sock
+            connection.auto_open = False
+            watchdog = threading.Timer(remaining, interrupt_read)
+            watchdog.daemon = True
+            watchdog.start()
+            connection.request("GET", self._url.path.rstrip("/") + route.value, headers=headers)
+            with connection.getresponse() as response:
+                _remaining(deadline)
+                if 300 <= response.status < 400:
+                    raise BasaltError(ErrorCode.UNSUPPORTED, f"Redirect rejected for {route.value}.")
+                if status_only or response.status not in (200, 503):
+                    return response.status, None
+                if response.getheader("Content-Encoding", "identity").lower() != "identity":
+                    raise BasaltError(ErrorCode.RESPONSE, f"Unsupported content encoding for {route.value}.")
+                length = response.getheader("Content-Length")
+                if length is not None and (not length.isascii() or not length.isdecimal()
+                                           or len(length) > 12 or int(length) > self._policy.max_body):
+                    raise BasaltError(ErrorCode.RESPONSE, f"Invalid or excessive response size for {route.value}.")
+                payload = response.read(self._policy.max_body + 1)
+                _remaining(deadline)
+                if length is not None and not response.chunked and len(payload) != int(length):
+                    raise BasaltError(ErrorCode.RESPONSE, f"Incomplete response from {route.value}.")
+                if len(payload) > self._policy.max_body:
+                    raise BasaltError(ErrorCode.RESPONSE, f"Response too large for {route.value}.")
+                data = strict_json(payload)
+                if not isinstance(data, dict):
+                    raise ValueError
+                if self._key is not None and _contains_key(data, self._key):
+                    raise BasaltError(ErrorCode.RESPONSE, f"Credential echoed by {route.value}. Check the server.")
+                _remaining(deadline)
+                return response.status, data
+        except TimeoutError:
+            raise BasaltError(ErrorCode.DEADLINE, f"Read of {route.value} exceeded its deadline.") from None
+        except (http.client.HTTPException, ConnectionResetError, BrokenPipeError, ValueError, RecursionError):
+            if time.monotonic() >= deadline:
+                raise BasaltError(ErrorCode.DEADLINE, f"Read of {route.value} exceeded its deadline.") from None
+            raise BasaltError(ErrorCode.RESPONSE, f"Invalid HTTP or JSON from {route.value}.") from None
+        except OSError:
+            raise BasaltError(ErrorCode.UNREACHABLE, f"Connection interrupted while reading {route.value}.") from None
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+            connection.close()
+            sock.close()

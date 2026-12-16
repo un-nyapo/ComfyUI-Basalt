@@ -1,0 +1,100 @@
+"""Configuration-independent Runtime contracts."""
+
+from dataclasses import dataclass
+from enum import Enum
+
+
+class Mode(str, Enum):
+    MANAGED = "managed"
+    EXTERNAL = "external"
+
+
+class Phase(str, Enum):
+    STOPPED = "Stopped"
+    STARTING = "Starting"
+    DISCONNECTED = "Disconnected"
+    CONNECTING = "Connecting"
+    READY = "Ready"
+    STOPPING = "Stopping"
+    UNKNOWN = "Unknown"
+    ERROR = "Error"
+
+
+class ModelPhase(str, Enum):
+    REGISTERING = "Registering"
+    UNLOADED = "Unloaded"
+    LOADING = "Loading"
+    AWAKE = "Awake"
+    ASLEEP = "Asleep"
+    UNKNOWN = "Unknown"
+    ERROR = "Error"
+
+
+class ErrorCode(str, Enum):
+    CONFIG = "config"
+    PERMISSION = "permission"
+    PORT = "port"
+    LAUNCH = "launch"
+    EXITED = "exited"
+    OWNERSHIP = "ownership"
+    AUTH = "authentication"
+    UNREACHABLE = "unreachable"
+    DEADLINE = "deadline"
+    UNSUPPORTED = "unsupported"
+    RESPONSE = "invalid_response"
+    INCONSISTENT = "inconsistent"
+    REGISTRATION = "registration"
+    CONFLICT = "configuration_conflict"
+    CANCELLED = "cancelled"
+    STOP = "stop"
+
+
+class BasaltError(Exception):
+    def __init__(self, code: ErrorCode, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(f"{code.value}: {message}")
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Trusted local input. The integration layer validates and normalizes it."""
+
+    model_id: str
+    path: str
+    gpu: int | None = None
+    max_context: int | None = None
+    kv: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelState:
+    model_id: str
+    phase: ModelPhase
+    loaded: bool | None = None
+    loading: bool | None = None
+    asleep: bool | None = None
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    openapi_routes: tuple[str, ...] | None = None
+    props_features: tuple[str, ...] | None = None
+    input_modalities: tuple[str, ...] | None = None
+    reasoning_efforts: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class RuntimeState:
+    mode: Mode
+    phase: Phase
+    generation: int
+    pid: int | None = None
+    port: int | None = None
+    models: tuple[ModelState, ...] = ()
+    selected: str | None = None
+    external_sleep: bool | None = None
+    capabilities: Capabilities | None = None
+    checked_at: float | None = None  # monotonic clock
+    error: ErrorCode | None = None
+    detail: str | None = None

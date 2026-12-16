@@ -1,0 +1,12 @@
+{
+  "basalt_root": "/opt/basalt",
+  "basalt_python": "/opt/basalt/.venv/bin/python",
+  "comfy_root": "/opt/ComfyUI",
+  "comfy_python": "/opt/ComfyUI/.venv/bin/python",
+  "model": "/models/actual-file.basalt",
+  "model_id": "unbound",
+  "launch_form": "cli",
+  "comfy_port": "auto",
+  "basalt_port": "auto",
+  "min_available_mib": 2048
+}
