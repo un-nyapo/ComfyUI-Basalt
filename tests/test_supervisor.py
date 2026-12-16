@@ -1,6 +1,8 @@
 """R03 process and private IPC regressions. The Basalt fixture needs no GPU."""
 
 import os
+import resource
+import select
 import signal
 import subprocess
 import sys
@@ -9,6 +11,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
@@ -56,7 +59,10 @@ def fault_helper(stage, marker):
                 return original(channel, "other-trial", event, fds=fds, **fields)
             if stage == "pause_offer":
                 Path(marker).write_text(str(os.getpid()))
-                time.sleep(0.35)
+                poller = select.poll()
+                poller.register(channel, select.POLLIN)
+                if not poller.poll(5000):
+                    raise TimeoutError("Waiting for the test host to disconnect")
         result = original(channel, trial, event, fds=fds, **fields)
         if stage == "after_directory" and event == "directory":
             os._exit(64)
@@ -173,6 +179,134 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(self.install.starts(), [])
         self.no_launch_files()
 
+    def _check_stop_during_spawn(self, *, stop_on_exit):
+        runtime = self.runtime(stop_on_exit=stop_on_exit)
+        manager = runtime._processes
+        spawn = manager.spawn
+        stop = manager.stop
+        spawned = threading.Event()
+        release_spawn = threading.Event()
+        cleaning = threading.Event()
+        release_cleanup = threading.Event()
+        handles = []
+
+        def pause_spawn(*args):
+            handle = spawn(*args)
+            handles.append(handle)
+            spawned.set()
+            self.assertTrue(release_spawn.wait(4))
+            return handle
+
+        def pause_cleanup(handle, *args):
+            self.assertIs(handle, handles[0])
+            cleaning.set()
+            self.assertTrue(release_cleanup.wait(4))
+            return stop(handle, *args)
+
+        with (patch.object(manager, "spawn", side_effect=pause_spawn),
+              patch.object(manager, "stop", side_effect=pause_cleanup),
+              patch.object(supervised.SupervisedProcess, "activate", autospec=True,
+                           side_effect=supervised.SupervisedProcess.activate) as activate,
+              patch.object(supervised.tempfile, "gettempdir", return_value=str(self.tmp)),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            start = pool.submit(runtime.ensure_ready, self.install.model)
+            try:
+                self.assertTrue(spawned.wait(4))
+                stopping = pool.submit(runtime.stop)
+                wait_until(lambda: runtime.status().phase is Phase.STOPPING)
+                observed = runtime.status()
+                release_spawn.set()
+                self.assertTrue(cleaning.wait(4))
+                state = runtime.status()
+                self.assertIs(state.phase, Phase.STOPPING)
+                self.assertEqual(state, observed)
+                self.assertFalse(stopping.done())
+                activate.assert_not_called()
+                if stop_on_exit:
+                    self.assertEqual(self.install.starts(), [])
+            finally:
+                release_spawn.set()
+                release_cleanup.set()
+            with self.assertRaises(BasaltError) as failure:
+                start.result(timeout=4)
+            self.assertIs(failure.exception.code, ErrorCode.CANCELLED)
+            state = stopping.result(timeout=4)
+            self.assertIs(state.phase, Phase.STOPPED)
+            self.assertEqual(state.generation, observed.generation)
+        self.assertIsNotNone(handles[0].process.returncode)
+        self.assertIsNone(handles[0].pidfd)
+        self.no_launch_files()
+
+    def test_stop_during_supervisor_spawn_keeps_stopping_generation_and_reaps_handle(self):
+        self._check_stop_during_spawn(stop_on_exit=True)
+
+    def test_stop_during_direct_spawn_keeps_stopping_generation_and_reaps_handle(self):
+        self._check_stop_during_spawn(stop_on_exit=False)
+
+    def test_stop_before_permission_prevents_arm_packet(self):
+        runtime = self.runtime()
+        before_permission = threading.Event()
+        release_permission = threading.Event()
+        launch_thread = None
+        original = supervised.SupervisedProcess.supervision_lost.fget
+
+        def paused_loss_check(handle):
+            lost = original(handle)
+            if (threading.get_ident() == launch_thread and handle._watch_ready.is_set()
+                    and not before_permission.is_set()):
+                before_permission.set()
+                self.assertTrue(release_permission.wait(4))
+            return lost
+
+        def start():
+            nonlocal launch_thread
+            launch_thread = threading.get_ident()
+            return runtime.ensure_ready(self.install.model)
+
+        with (patch.object(supervised.SupervisedProcess, "supervision_lost", property(paused_loss_check)),
+              patch.object(supervised, "send", wraps=supervised.send) as sent,
+              patch.object(supervised.tempfile, "gettempdir", return_value=str(self.tmp)),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            starting = pool.submit(start)
+            try:
+                self.assertTrue(before_permission.wait(4))
+                stopping = pool.submit(runtime.stop)
+                wait_until(lambda: runtime.status().phase is Phase.STOPPING)
+            finally:
+                release_permission.set()
+            with self.assertRaises(BasaltError) as failure:
+                starting.result(timeout=4)
+            self.assertIs(failure.exception.code, ErrorCode.CANCELLED)
+            self.assertIs(stopping.result(timeout=4).phase, Phase.STOPPED)
+            self.assertNotIn("arm", [packet.args[2] for packet in sent.call_args_list])
+        self.assertEqual(self.install.starts(), [])
+        self.no_launch_files()
+
+    def test_high_ipc_descriptors_support_start_readiness_and_stop(self):
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        soft, hard = limits
+        if soft != resource.RLIM_INFINITY and soft < 1150:
+            if hard != resource.RLIM_INFINITY and hard < 1150:
+                self.skipTest("hard descriptor limit prevents exercising FDs above 1023")
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1150, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
+        runtime = self.runtime()
+        with ExitStack() as stack:
+            while stack.enter_context(open(os.devnull, "rb")).fileno() < 1100:
+                pass
+            stack.enter_context(patch.object(supervised.tempfile, "gettempdir", return_value=str(self.tmp)))
+            state = runtime.ensure_ready(self.install.model)
+            handle = runtime._child
+            self.assertGreater(handle._channel.fileno(), 1100)
+            inherited = os.listdir(f"/proc/{handle.process.pid}/fd")
+            self.assertTrue(any(int(fd) > 1100 for fd in inherited))
+            self.assertIs(state.phase, Phase.READY)
+            self.assertIs(runtime.status().phase, Phase.READY)
+            self.assertIs(runtime.stop().phase, Phase.STOPPED)
+            self.assertEqual(handle.process.returncode, 0)
+            self.assertIsNone(handle.pidfd)
+        self.no_launch_files()
+
     def test_lost_supervisor_recovers_only_after_exit_and_late_callback_cannot_change_next_attempt(self):
         runtime = self.runtime()
         with patch.object(supervised.tempfile, "gettempdir", return_value=str(self.tmp)):
@@ -236,6 +370,12 @@ class SupervisorTests(unittest.TestCase):
             create.assert_not_called()
 
     def test_host_sigkill_while_child_waits_for_pidfd_offer(self):
+        self._check_host_exit_at_offer(signal.SIGKILL)
+
+    def test_host_sigterm_while_child_waits_for_pidfd_offer(self):
+        self._check_host_exit_at_offer(signal.SIGTERM)
+
+    def _check_host_exit_at_offer(self, sig):
         with self.helper("pause_offer"):
             bootstrap = supervised._BOOTSTRAP
         entry = ("import sys; from basalt_bridge.integration import supervised; "
@@ -253,8 +393,8 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(process_parent(supervisor), host.pid)
             supervisor_fd = os.pidfd_open(supervisor)
             try:
-                host.send_signal(signal.SIGKILL)
-                self.assertEqual(host.wait(timeout=4), -signal.SIGKILL)
+                host.send_signal(sig)
+                self.assertEqual(host.wait(timeout=4), -sig)
                 self.assertTrue(ready(supervisor_fd, 4000))
             finally:
                 os.close(supervisor_fd)

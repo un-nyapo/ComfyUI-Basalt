@@ -241,8 +241,10 @@ class Runtime:
             port = self._processes.port_candidate(request.plan.port)
             child = self._processes.spawn(request.plan, port)
             with self._lock:
+                # Keep the handle for stop(), even if it cancelled this read during spawn.
                 self._child = child
                 self._plan = request.plan
+                self._check_current(request)
                 self._generation += 1
                 generation = self._generation
                 self._state = self._new_state(Phase.STARTING)
@@ -250,7 +252,13 @@ class Runtime:
             try:
                 activate = getattr(child, "activate", None)
                 if activate is not None:
-                    activate(deadline, request.cancelled, self._timing, self._supervisor_lost)
+                    def permit(arm):
+                        # Serialize only the nonblocking permission send with stop().
+                        with self._lock:
+                            self._check_current(request)
+                            arm()
+
+                    activate(deadline, request.cancelled, self._timing, self._supervisor_lost, permit)
                 snapshot = self._wait_ready(request, child, deadline)
                 return child, generation, snapshot
             except BasaltError as failure:

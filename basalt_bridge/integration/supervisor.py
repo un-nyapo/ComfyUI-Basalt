@@ -2,6 +2,7 @@
 
 import array
 import json
+import math
 import os
 import secrets
 import select
@@ -44,13 +45,23 @@ class Cancelled(ChannelError):
     pass
 
 
-def ready(fd, timeout=0):
+def _read_poller(*fds):
     poller = select.poll()
-    poller.register(fd, select.POLLIN)
-    events = poller.poll(timeout)
+    for fd in fds:
+        poller.register(fd, select.POLLIN)
+    return poller
+
+
+def _poll_readable(poller, milliseconds):
+    events = poller.poll(milliseconds)
     if any(mask & (select.POLLERR | select.POLLNVAL) for _, mask in events):
-        raise ChannelError("Invalid process descriptor")
-    return bool(events)
+        raise ChannelError("Invalid wait descriptor")
+    # A hangup is readable for EOF, including the exec-status pipe.
+    return {fd for fd, mask in events if mask & (select.POLLIN | select.POLLHUP)}
+
+
+def ready(fd, timeout=0):
+    return bool(_poll_readable(_read_poller(fd), timeout))
 
 
 def check_pidfd(fd, expected):
@@ -108,17 +119,21 @@ def receive(channel, trial, count=0):
 
 
 def expect(channel, trial, event, deadline, count=0, *, cancelled=None, host_fd=None):
+    channel_fd = channel.fileno()
+    poller = _read_poller(channel_fd) if host_fd is None else _read_poller(channel_fd, host_fd)
     while True:
         if cancelled is not None and cancelled.is_set():
             raise Cancelled
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError
-        observed = select.select([channel] + ([host_fd] if host_fd is not None else []), [], [],
-                                 min(remaining, 0.05) if cancelled is not None else remaining)[0]
-        if host_fd is not None and host_fd in observed:
+        timeout = min(remaining, 0.05) if cancelled is not None else remaining
+        observed = _poll_readable(poller, math.ceil(timeout * 1000))
+        if host_fd in observed:
             raise EOFError
-        if channel in observed:
+        if cancelled is not None and cancelled.is_set():
+            raise Cancelled
+        if channel_fd in observed:
             value, fds = receive(channel, trial, count)
             if value["event"] != event:
                 for fd in fds:
@@ -313,24 +328,27 @@ def supervise(channel, host_fd, trial, observer):
         armed = True
         os.close(gate)
         gate = None
-        events = select.select([host_fd, channel, exec_status], [], [], max(0, deadline - time.monotonic()))[0]
+        channel_fd = channel.fileno()
+        poller = _read_poller(host_fd, channel_fd, exec_status)
+        events = _poll_readable(poller, math.ceil(max(0, deadline - time.monotonic()) * 1000))
         if host_fd in events or ending:
             raise EOFError
         if exec_status not in events or os.read(exec_status, 1):
             raise ChannelError("Basalt did not exec")
+        poller.unregister(exec_status)
         os.close(exec_status)
         exec_status = None
         send(channel, trial, "armed")
         # Socket EOF and host pidfd readiness can arrive separately during exit.
         # An EOF without host exit is also a stop request.
         while True:
-            events = select.select([host_fd, channel], [], [], 0.2)[0]
+            events = _poll_readable(poller, 200)
             if not events and not child._listener_inodes:
                 capture()
             if host_fd in events or ending:
                 finish("host_exit" if host_fd in events else "supervisor_signal")
                 return 0 if released else 1
-            if channel in events:
+            if channel_fd in events:
                 try:
                     command, _ = receive(channel, trial)
                 except EOFError:

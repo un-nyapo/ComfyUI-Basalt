@@ -102,7 +102,7 @@ class SupervisedProcess(OwnedProcess):
         with self._fds:
             return self.pidfd is not None and not self.supervision_lost and not ready(self.pidfd)
 
-    def activate(self, deadline, cancelled, timing, on_loss):
+    def activate(self, deadline, cancelled, timing, on_loss, permit):
         with self._operations:
             try:
                 if cancelled.is_set():
@@ -162,9 +162,7 @@ class SupervisedProcess(OwnedProcess):
                     raise Cancelled
                 if self.supervision_lost:
                     raise ChannelError("Supervisor became unavailable before permission")
-                # Once the packet may have reached the helper, stop must allow for a live child.
-                self._armed = True
-                send(self._channel, self._trial, "arm")
+                permit(self._arm)
                 expect(self._channel, self._trial, "armed", deadline, cancelled=cancelled)
             except Cancelled:
                 raise BasaltError(ErrorCode.CANCELLED, "Managed startup was cancelled.") from None
@@ -174,6 +172,11 @@ class SupervisedProcess(OwnedProcess):
                 raise BasaltError(ErrorCode.LAUNCH, "Managed supervisor handshake failed.") from None
             finally:
                 self._plan = None
+
+    def _arm(self):
+        # Once the packet may have reached the helper, stop must allow for a live child.
+        self._armed = True
+        send(self._channel, self._trial, "arm")
 
     def _record_listeners(self, inodes):
         with self._fds:

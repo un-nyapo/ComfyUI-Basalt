@@ -19,6 +19,14 @@
 
 `python -B -m unittest discover -v` に R03 の失敗注入・実子テストを追加した。許可前後の監督喪失、ホストの起動途中の SIGKILL、FD の個数・種別・対象・試行の不一致と切断、停止と起動の競合、失効済みの試行からの通知、停止の重複、共有 inode、プロセス・スレッド・FD・保護ファイルの解放、明示停止のみの経路を確認する。模擬 ComfyUI・Basalt で G01〜G10 の入口と証跡を通し、G07・G08 では監督自身の回収と試験ツールによる復旧を個別に記録できることを確認した。模擬試験の GPU 使用状況は観測の置き換えであり、実機の GPU 使用量は回帰受入で測る。
 
+## R05 の修正と検証
+
+基準 HEAD `e76afc52443689e9d7d807df3f4d3aa3bd8f7ca6` に対する追加レビュー。監督あり・直接起動の両経路で、子の生成直後に停止を要求すると `Stopping` が `Starting` に逆戻りし、世代が進むことを再現した。実行許可直前に停止した場合の `arm` 送信と、FD 1100超の IPC を使った起動失敗も再現した。
+
+- 子を取得した後は、状態ロック内でまず停止側が参照する所有ハンドルを保持する。起動要求の取消を再確認してから `Starting` と世代を公開する。取消済みなら停止側が保持したハンドルを回収する。実行許可の非ブロッキング送信も停止要求と直列化する。プロセス生成と IPC 待機は状態ロックの外に置く。
+- 監督 IPC のハンドシェイク、exec の完了確認、監督側のイベント待機に `poll()` を使う。期限、取消、EOF、ホスト pidfd の通知、異常 FD の扱いを維持する。高い FD 番号をホストと監督に割り当て、Ready、状態照会、停止、監督と保護ファイルの回収まで検証する。
+- 回帰テストは同期イベントで生成直後・許可直前の停止を再現する。待機子への pidfd 引渡し前にホストへ SIGTERM を送る試行では、Basalt が実行されず、監督と起動用ファイルが回収されることを GPU 不要の実子テストで確認した。Cloud の CPython 3.12.14 と 3.13.5 で既存65件と追加5件がそれぞれ成功した。
+
 ## 実機回帰受入
 
 公開 HEAD をチェックアウトし、`expected_sha` を使っている場合は更新する。前回の設定を再利用し、事前確認と G01〜G10 を通常ユーザーで実行する。
@@ -32,3 +40,60 @@ python3 -B -m tools.b1_acceptance run "$B1_SETTINGS" --output ./b1-results-r03
 - **G08。** 独立した二つの試行で、表示されたホスト PID に対してそれぞれ `KILL` と入力して承認する。`stop_on_exit=false` の試行では残留・非引継ぎ・試験ツールによる安全な復旧を確認する。既定値の試行では、監督がホストだけの強制終了を検知して自動回収することを確認する。
 - **証跡。** 起動前・Ready・停止後のプロセス構成、RAM、VRAM、リスナーを収集する。監督の RSS、GPU 計算プロセス一覧、GPU デバイス FD を Ready 時に確認する。監督からの停止結果は試験ツールの所有者限定ソケットで、送信プロセスの資格情報と試行 ID を照合して記録する。ツールの救済は別イベントとして保存する。
 - **提出。** 終了時に表示される `run` の `b1-result-*.tar.gz` を添付する。例えば G07・G08 の再試験には `--only G07 G08` を使う。 [既存の実機受入手順書](b-1-server-management.md#受入ツールで実施)
+
+### 起動途中の SIGTERM 補足観測
+
+通常の G07 は Ready からの停止を判定する。下記は別の試験ホストと出力先で登録中の停止を観測する補足試行。事前確認済みの `B1_SETTINGS` を使い、リポジトリのルートで実行する。監督と Basalt の親子関係・待受を照合したうえで、受入ツールの pidfd から試験ホストだけに SIGTERM を送る。Ready が先に成立した場合はタイミング未捕捉として扱う。補足試行の結果は、保存済みの G07 判定と別に扱う。
+
+```sh
+python3 -B - run "$B1_SETTINGS" --only G07 --output ./b1-results-r05-startup <<'PYTHON'
+import signal
+from concurrent.futures import ThreadPoolExecutor
+
+from tools.b1_acceptance import checks, linux
+from tools.b1_acceptance.__main__ import main
+from tools.b1_acceptance.trial import Held, require
+
+
+def observe_startup(run):
+    run.event("supplementary_startup_sigterm")
+    with ThreadPoolExecutor(max_workers=1) as pool, run.trial() as trial:
+        trial.start()
+        pending = pool.submit(trial.ask_raw, "start")
+
+        def registering():
+            if pending.done():
+                raise Held("登録中の SIGTERM は未捕捉")
+            state = trial.ask_raw("status").get("state", {})
+            if (state.get("phase") == "Starting" and state.get("pid") and state.get("port")
+                    and trial.track_child(state["pid"], state["port"])):
+                code, body = checks.http_get(state["port"], "/health", json_limit=65536)
+                if (code == 503 and isinstance(body, dict) and isinstance(body.get("startup"), dict)
+                        and body["startup"].get("state") == "starting"):
+                    return state
+
+        state = linux.wait_for(registering, 120, interval=0.03)
+        if not state or pending.done():
+            raise Held("登録中の SIGTERM は未捕捉")
+        run.event("registration_observed", state=state)
+        trial.snapshot("before_startup_sigterm", memory=False)
+        if pending.done():
+            raise Held("登録中の SIGTERM は未捕捉")
+        require(trial.checked_signal(signal.SIGTERM), "試験ホストへの SIGTERM 送信に失敗")
+        exited = linux.wait_for(trial.host_released, 35)
+        run.event("host_stop", trigger="startup_SIGTERM", exit_code=trial.exit_code())
+        recovered = trial.auto_recovered()
+        trial.snapshot("after_startup_sigterm")
+        if any(row["phase"] == "Ready" for row in trial.logs()["runtime"]):
+            raise Held("Ready が先に成立したため登録中の判定は保留")
+        require(exited and trial.exit_code() == -signal.SIGTERM and recovered,
+                "ホストの終了または監督自身の回収を確認できません")
+        raise Held("補足観測で登録中の SIGTERM と監督の回収を確認。通常の G07 は別試行")
+
+
+checks.CHECKS["G07"] = observe_startup
+raise SystemExit(main())
+PYTHON
+```
+
+成功時も補足観測のため `report.md` は保留、終了コードは2になる。出力されたアーカイブの `G07.json` で、`supplementary_startup_sigterm`、登録中の状態、ホスト終了コード `-15`、`supervisor_recovery` の `cause=host_exit` と `released=true`、停止後の待受・プロセス・保護ファイルの消失を確認する。Ready 先行や PID 照合不能を捕捉成功に含めず、試験ツールの事後救済は回収結果と区別する。Cloud の模擬 ComfyUI・Basalt では、この手順で上記の状態と監督自身の回収、および救済シグナルが送られなかったことを確認した。Gentoo 実機では未実施。
