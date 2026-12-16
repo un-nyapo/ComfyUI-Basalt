@@ -273,3 +273,7 @@ python -B -m unittest -q \
 - **ソース確認。** エンジンログのパスはモデルメタデータのハッシュで決まり、同じユーザー・同じモデルで重なり得る。上流は engine.log を追記で開く。ComfyUI のローダーは `__init__.py` を読み、空の `NODE_CLASS_MAPPINGS` も扱う。CLI の Ctrl+C 経路は `KeyboardInterrupt` を処理し、V3 拡張の終了専用フックは確認できなかった。[キャッシュとログ][basalt-model-cache] · [engine/process.py](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/engine/process.py#L264-L280) · [ComfyUI ローダー][comfy-loader] · [CLI 終了][comfy-exit]
 - **今回の GPU 不要確認。** 調査版の専用依存を一時環境に用意し、CPython 3.13.5 で、B-1 が生成する設定例を `python -B -m serve.config_check FILE --json` に与えて成功。エンジンバイナリを使うフラグ検査は未実行。実際の上流 `serve.server --mock-engine` に B-1 の External Runtime から鍵付き接続し、Ready、Awake、OpenAPI・props の観測と、External の停止拒否を確認した。試験ハーネスによる SIGTERM で上流 Python サーバーの終了コードは0だった。ネイティブの起動・モデル本体・GPUは使っていない。
 - **今回の上流テスト。** `python -B -m unittest -v serve.tests.test_lifeline` の9件が成功。テスト用の実子についてプロセスグループ分離、サーバー強制終了時の子の終了を確認した。上流テストに未クローズのファイルに関する ResourceWarning が出た。実際の Gentoo・ネイティブ Basalt のプロセスツリーは未観測。
+
+### 第1回 Gentoo 実機受入後の R03 調査
+
+2026-12-16 UTC に実機と同じ ComfyUI 0.47.0（`7f20a415bf002e077efb04698fe8e49bf610a01c`）の CLI 終了経路と、Basalt 0.7.3（`7bfd9828d1e3884098b591988b09e1d44c4429a0`）の SIGTERM ハンドラーとエンジン lifeline を確認した。Gentoo では第1回受入の G06・G07 のログを照合した。Cloud では GPU 不要の実子で親スレッド終了通知とプロセス pidfd の通知範囲の差を確認した。該当行と推奨方式は [R03 技術調査](b-1-r03-r04.md#r03sigterm-での終了連動) を参照。
