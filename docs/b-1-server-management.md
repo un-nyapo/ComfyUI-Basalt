@@ -1,6 +1,6 @@
 # B-1 サーバー管理基盤
 
-状態は **Gentoo 実機受入9件 PASS、G07 保留、R04 正式受入**。B-1 全体の正式受入とマージは保留。製品ノードの登録件数は0件。基準は `b02dd1d576aefd6a96bee7f63458772173ea72a3`。受入条件は [ロードマップ](roadmap.md#b-1-実装対象と境界) に従う。
+状態は **Gentoo 実機受入9件 PASS、G07 保留、R04 正式受入**。R03 実装後の回帰受入、B-1 全体の正式受入とマージは保留。製品ノードの登録件数は0件。基準は `b02dd1d576aefd6a96bee7f63458772173ea72a3`。受入条件は [ロードマップ](roadmap.md#b-1-実装対象と境界) に従う。
 
 ## 実装と設定
 
@@ -9,13 +9,14 @@
 | ComfyUI パッケージ | `__init__.py` は空のノードマッピングを公開する。通常のインポートで Runtime の生成、設定ファイルの読込、Basalt の起動、試験リスナーの生成を行う経路はない。 |
 | Runtime | `basalt_bridge/runtime.py` は単一サーバーの状態、要求の共有、起動世代、再利用と停止を管理する。 `types.py` に不変のモデル指定と観測型、 `config.py` にバックエンド設定を置く。 |
 | Integration | `integration/process.py` は子の環境、起動 JSON、所有ハンドルと回収を扱う。 `integration/http.py` は指定した接続先への読み取り、 `integration/observation.py` は Basalt 応答の解釈を担当する。 |
+| 監督 | `integration/supervised.py` は Runtime 側のハンドル、`integration/supervisor.py` は監督・FD転送・子の解放を扱う。 [R03 実装記録](b-1-r03-implementation.md) |
 | 試験入口 | `basalt_bridge/testing.py` は単体 Python と ComfyUI 内の固定操作を同じ Runtime に接続する。 |
 
 B-1 のホスト側は CPython 3.10 以上と標準ライブラリ。Managed と ComfyUI 内試験入口の対象は Linux。Managed は `pidfd_open`、`pidfd_send_signal` と自プロセスのネットワーク名前空間の `/proc` を使う。Basalt 専用 Python の要件は実際に使う Basalt の版に従う。調査版は 3.12 以上。
 
 設定ファイルの既定は `${XDG_CONFIG_HOME:-$HOME/.config}/comfyui-basalt/server.json`。絶対パスの `COMFYUI_BASALT_CONFIG` で変更できる。JSON は標準ライブラリで解釈でき、Linux ユーザー単位の設定を ComfyUI のデータ・ワークフロー、公開 Settings API と独立して保護できる。設定ディレクトリを0700、ファイルを0600で作る。設定と鍵は現在の実効 UID が所有する通常ファイルとし、ファイルの symlink は拒否する。既定ファイルがない場合は未設定の Managed として扱い、実行パスの検証は明示起動時に行う。ファイル変更後はホストを起動し直す。試験モデル指定は `start` ごとに読む。
 
-Managed の設定例。ポートは `"auto"` が既定で、整数 1–65535 も指定できる。通常 Python 終了時の停止は `true` が既定。
+Managed の設定例。ポートは `"auto"` が既定で、整数 1–65535 も指定できる。ホスト終了時の監督による自動停止は `true` が既定。
 
 ```json
 {
@@ -53,8 +54,8 @@ External の設定例。鍵が不要なサーバーでは `external_key_file` �
 - Managed の最小遷移は `Stopped → Starting → Ready → Stopping → Stopped`。接続先の Basalt 識別、無認証・誤キーでの401、正しいキーでの保護 API 応答、登録結果、選択したモデルが `Unloaded` で `loaded=false` かつ `loading=false` を確認する。 `startup.state=ready` と `startup.failed` の照合を行う。途中の503、途中の200および接続待ちを起動期限内で繰り返す。
 - External は `Disconnected → Connecting → Ready`。Ready は読取経路が使える状態を表す。全体の `external_sleep` はモデルの `Asleep` と独立した観測値。応答を確認できない場合や必須項目が矛盾する場合は `Unknown` または分類付きの `Error`。観測時刻は単調時計で、準備・再利用・状態取得で必要な現在の応答を調べる。停止・子の消失・観測失敗後の結果に古い能力や Ready は含めない。
 - 同一実効構成の重複要求は1件の確認結果を共有する。再利用時にも生存と認証を確認する。構成の比較にはモデル実体の device/inode、サイズと時刻、生成 JSON、実行ファイル・専用 Python と環境を使う。変更時は明示停止を求める。起動中の停止では世代を失効させ、待機者は `cancelled` となる。
-- 所有する直接の子に pidfd で SIGTERM を送り、15秒以内の wait 後、必要な場合は SIGKILL と3秒の wait を行う。回収後、同じ Linux セッションの生存プロセスと、起動中に照合したリスナーの inode の残留を最大3秒確認する。同じポートを別のリスナーが使う場合は、セッション外の生存プロセスの fd と inode を照合する。PID の開始時刻とセッションを前後で比較し、待受一覧も再確認する。元の inode が残る場合や管理外だと確認できない場合は停止エラーとしてハンドルを保持する。管理外と確認できた待受は維持し、固定ポートでは次回の起動時に競合を返す。セッション番号やプロセスグループでの一括シグナル送信は行わない。回収成功後に接続を失効させ、一時ディレクトリを削除する。
-- Runtime の明示停止と Python の `atexit` は同じ停止処理を使う。ComfyUI のシグナルハンドラーやイベントループは変更しない。SIGTERM の結果は端末、ラッパー、systemd 等の起動形態に依存し、SIGKILL 時はホストの終了処理を実行できない。 `stop_on_exit=false` を明示した場合、次のホストプロセスから前回の子は管理できない。
+- 既定では監督が、`stop_on_exit=false` の場合は Runtime が、所有する直接の子に pidfd で SIGTERM を送り、15秒以内の wait 後、必要な場合は SIGKILL と3秒の wait を行う。回収後、同じ Linux セッションの生存プロセスと、起動中に照合したリスナーの inode の残留を最大3秒確認する。同じポートを別のリスナーが使う場合は、セッション外の生存プロセスの fd と inode を照合する。PID の開始時刻とセッションを前後で比較し、待受一覧も再確認する。元の inode が残る場合や管理外だと確認できない場合は停止エラーとしてハンドルを保持する。管理外と確認できた待受は維持し、固定ポートでは次回の起動時に競合を返す。セッション番号やプロセスグループでの一括シグナル送信は行わない。回収成功後に接続を失効させ、一時ディレクトリを削除する。
+- Runtime の明示停止と Python の `atexit` は同じ停止処理を使う。既定では監督がホストのプロセス pidfd も監視し、ホストが終了した場合は同じ回収手順に入る。ComfyUI のシグナルハンドラーやイベントループは変更しない。`stop_on_exit=false` の場合は監督を起動せず、次のホストプロセスから前回の子は管理できない。監督喪失時の予備回収と保証範囲は [R03 実装記録](b-1-r03-implementation.md#停止と非常時回収) を参照。
 - Runtime ログはモード、段階、世代、PID、ポート、モデル状態、失敗分類と回復の手掛かりを記録する。Basalt の stdout/stderr は `DEVNULL` に接続する。パイプを詰まらせず、上流の未検査の本文や鍵が通常ログに入る経路を避ける。調査版のエンジンログはモデルメタデータの識別子による `~/.cache/basalt/<id>/engine.log` に追記され得る。同一ユーザー・同一モデルを複数の Basalt で使う場合はログやキャッシュの重複を避ける運用で試験し、既存キャッシュを削除しない。
 
 HTTP は接続2秒、読み取りの無通信2秒、1要求全体4秒、本文2 MiB、起動全体120秒を既定とする。状態照会の予算は12秒。DNS の待機時間と並列数も制限する。TLS の証明書とホスト名を検証し、HTTP リダイレクト、環境のプロキシおよび URL 上書きは使わない。補助照会は1経路最大0.5秒。
@@ -114,7 +115,7 @@ cd "$B1_ROOT"
 
 ## Gentoo 実機受入
 
-G01–G06 は第1回で PASS、R04 の再試験で G08–G10 が PASS。G07 は保留。証跡は [R04 の正式受入](b-1-r03-r04.md#r04-の正式受入)、G07 の成立に向けた提案は [R03 終了連動設計](b-1-r03-design.md) を参照。PRE の Basalt と ComfyUI、および既存の `.basalt` ファイルを使用する。通常ユーザーで対象 PR のチェックアウトに入り、CPython 3.10 以上と Linux の pidfd が使える端末で実行する。
+G01–G06 は第1回で PASS、R04 の再試験で G08–G10 が PASS。G07 は保留。証跡は [R04 の正式受入](b-1-r03-r04.md#r04-の正式受入)、新しい Runtime の回帰受入は [R03 実装記録](b-1-r03-implementation.md#実機回帰受入) を参照。PRE の Basalt と ComfyUI、および既存の `.basalt` ファイルを使用する。通常ユーザーで対象 PR のチェックアウトに入り、CPython 3.10 以上と Linux の pidfd が使える端末で実行する。
 
 ### 受入ツールで実施
 
@@ -137,10 +138,10 @@ python3 -B -m tools.b1_acceptance run "$B1_SETTINGS"
 | 操作が必要な箇所 | 端末での操作 |
 | --- | --- |
 | G06 | 前景 ComfyUI の Ctrl+C と同じ SIGINT を試験用ホストだけにツールが送る。利用者が Ctrl+C を押すと受入ツール自身の中断になる。 |
-| G07・CLI | `launch_form: "cli"`。独立した新しいホストの PID にツールが SIGTERM を送り、G06とは別に観測する。 |
+| G07・CLI | 全起動形態で実施する。試験ホストだけにツールが SIGTERM を送り、ホスト pidfd で終了を検出した監督自身の停止・回収を確認する。 |
 | G07・systemd | `launch_form: "systemd"` と `systemd_unit: "b1-acceptance.service"` を設定。表示される専用ランチャーを別名 user ユニットの `ExecStart=` に指定し、普段と同じ停止方針で起動する。案内に沿って、別端末でその試験ユニットだけに `systemctl --user stop b1-acceptance.service` を実行する。 `systemctl --user show` の MainPID、cgroup と終了ステータスも観測する。 |
 | G07・ラッパー | `launch_form: "wrapper"`。表示される専用ランチャーを試験専用ラッパーの起動先に指定し、普段の方法で起動・停止する。停止の帰属が判定できない場合は保留とし、共有可能な終了コードと監督側ログをレビュー時に添える。 |
-| G08 | Ready 後に表示される試験専用 PID を確認し、進める場合は `KILL` と入力する。試験用 PID の所有・開始時刻・実行ファイルを再照合してから SIGKILL を送る。終了コードと残留を個別に観測し、別の試験ホストで旧子を引き継がないことを確認する。観測や判定の失敗時も、ホストの終了を確認できれば、所有確認済みの試験用 Basalt の回収を試みる。 |
+| G08 | `stop_on_exit=false` と既定設定の二試行で、表示された試験ホストを確認してそれぞれ `KILL` と入力する。所有・開始時刻・実行ファイルを照合してホストだけに SIGKILL を送る。自動停止無効時は非引継ぎ・安全な復旧、既定値では監督による自動回収を確認する。 |
 
 G04 は登録完了が先に起きた試行を記録して保留にする。対象を選んで独立した結果ディレクトリへ再実行できる。
 
@@ -199,8 +200,8 @@ awk '/^MemAvailable:/ {print}' /proc/meminfo
 | G04 | ComfyUI で `send start` 後に `send stop`。ComfyUI は応答を維持し、Runtime が `Stopped` に達し、子・同セッションの稼働中の子孫・Basalt が所有した試験 TCP リスナー・一時ファイルが消える。同じポートを管理外サービスが再利用した場合はそのサービスの待受と応答を維持する。ソケット操作はホスト生存中のため引き続き利用できる。別の試行で、登録中の `start` に別端末から `send stop` を発行し、古い要求が Ready にならないことを確認する。登録が先に終わった場合はその試行結果を記録する。 |
 | G05 | `printf 'start\n' \| "$HOST_PY" -B -m basalt_bridge.testing standalone` を実行。 `Ready` の後、EOF による通常終了で `Stopping` と `Stopped` が記録される。子・子孫・リスナー・一時ファイルの終了を確認する。 |
 | G06 | Gentoo の実際の ComfyUI の試験モードで Ready にしてから、採用した通常終了操作を行う。前景の CLI では Ctrl+C を使う。Runtime の停止ログ、ComfyUI の終了、子・子孫・TCP と試験用 UNIX リスナーの終了を確認する。 |
-| G07 | 新しい隔離 ComfyUI を普段の起動形態に合わせて起動して Ready にする。端末系では別端末から記録した ComfyUI PID へ `kill -TERM "$COMFY_PID"`、systemd では試験専用ユニットに対し `systemctl --user stop "$TRIAL_UNIT"` 等、実際の停止操作を使用する。G06 と同じ終了確認を行い、Runtime とサービス管理者のどちらが子を終了したか、停止契機・終了コード・残留を記録する。 |
-| G08 | 他の作業から隔離した専用試験 ComfyUI を Ready にしてから、記録したその ComfyUI PID のみに `kill -KILL "$COMFY_PID"` を実行。子・子孫・ポート・ソケットパス・一時ディレクトリの残留を観測。新しい試験ディレクトリで起動し、旧子への停止操作が発生しないことを確認。残留を以下の手順で復旧する。 |
+| G07 | Ready の試験 CLI ホストだけに SIGTERM を送り、ホストの終了、監督自身の回収、監督・Basalt・試験リスナー・保護ファイルの解放を確認する。事後救済は判定に使わない。systemd またはラッパーを採用している場合は、CLI 試行に加えて採用している停止操作とその帰属を確認する。 |
+| G08 | 試験ホストだけを SIGKILL する。既定値では監督の自動回収を確認する。`stop_on_exit=false` では旧子と待受・一時ファイルを観測し、新規ホストでの非引継ぎと試験ツールによる所有済みの子の復旧を確認する。 |
 | G09 | 既設の試験 Basalt に対して External モードで `start` と `status`。有効認証では Ready、無効認証では `authentication`、待受のない試験ポートでは `unreachable`。各設定変更後にホストを再起動。 `stop` は `permission`。既存サーバーの PID、公開 API の応答と対象モデルの状態を前後で比較する。 |
 | G10 | `basalt_python` を存在しない絶対パスと ComfyUI 自身の Python（`HOST_PY`）に順に指定する。各試行でホストを起動し直し、`start` が `config` となって Basalt の子・鍵が生成されないことを確認。ホストを有効設定で再起動し、今度は試験モデルに無効なパスを指定して同じ判定を確認。有効な試験モデルに直して `start` が Ready、停止後に残留がないことを確認する。 |
 
@@ -209,7 +210,7 @@ awk '/^MemAvailable:/ {print}' /proc/meminfo
 - ComfyUI と切り離して、起動前に記録した管理外サービス、Ready 時の PID・親子関係・セッション、 `ss` の待受、有効 UID、プロセスの開始時刻と実行ファイルを照合する。名前やポートだけで対象を選ばない。強制終了の試験前に `ps -p "$BASALT_PID" -o pid,ppid,sid,lstart,comm` と `readlink "/proc/$BASALT_PID/exe"` の結果を保存しておく。
 - 試験専用の systemd ユニットが所有している場合はそのユニットの停止・回収を使う。手動の場合は、照合できた試験 Basalt 本体に限り停止を要求し、子孫とリスナーを再確認する。PID 再利用を避けるため、長い間隔を空けて記録済み PID にシグナルを送らない。特定できない場合は稼働サービスの管理者に確認する。 `pkill` やプロセスグループ全体へのシグナルは使わない。
 - 残留ルートとリスナーが終了したら、専用試験ソケットパスと、その起動のものと確認した `/tmp/comfyui-basalt-*` の個別ディレクトリだけを片付ける。Runtime から停止を再試行できる場合は先に `stop` を使う。鍵を表示せず、既存の Basalt キャッシュをそのまま使う。
-- G07 で既存の起動経路による停止連動を確認できない場合は保留する。systemd の専用サービス cgroup でホストと Basalt をまとめる運用は残留を抑えられるが、シグナル順序や `TimeoutStopSec` を実測する必要がある。ホストに通常終了を要求するラッパーや監督プロセスは、Runtime の穏当な停止を先に通せる代わりに起動方法の変更が必要。採用方式と影響は実機の結果を基に決定する。
+- G07 で既存の起動経路による停止連動を確認できない場合は保留する。systemd の専用サービス cgroup でホストと Basalt をまとめる運用は残留を抑えられるが、シグナル順序や `TimeoutStopSec` を実測する必要がある。ホストに通常終了を要求するラッパーは起動方法に固有の終了経路なので、CLI と区別する。内部監督の有効性は G07 の CLI 再試験で判定する。
 
 ## GPU不要の検証と限界
 

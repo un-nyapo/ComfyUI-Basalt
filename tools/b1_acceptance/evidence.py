@@ -18,8 +18,8 @@ EXPECT = {
     "G04": "Explicit stop and cancellation during registration, with child cleanup",
     "G05": "Standalone Python EOF and Runtime atexit cleanup",
     "G06": "Actual ComfyUI normal exit and Runtime cleanup",
-    "G07": "Actual ComfyUI stop through the adopted launch/stop method",
-    "G08": "Forced exit, residual observation, new host non-interference and safe recovery",
+    "G07": "CLI SIGTERM and cleanup by the Managed supervisor",
+    "G08": "Forced exit with supervised cleanup, plus opt-out isolation and safe recovery",
     "G09": "External read and errors, with no stop authority",
     "G10": "Invalid Python, shared Python and invalid model rejected, then recovery",
 }

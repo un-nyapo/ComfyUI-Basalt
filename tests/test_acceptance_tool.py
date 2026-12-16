@@ -333,3 +333,17 @@ class AcceptanceToolTests(unittest.TestCase):
             release.touch()
             if listener:
                 linux.wait_for(lambda: all(row["inode"] != listener["inode"] for row in linux.tcp()), 3)
+
+    def test_g07_attributes_cli_sigterm_cleanup_to_the_supervisor(self):
+        run = self.setup_run("G07")
+        sample = {"ram_kib": {}, "vram_mib": [], "compute_mib": []}
+        with patch.object(evidence, "memory", return_value=sample):
+            run.tests(["G07"])
+        self.assertEqual(run.report.results["G07"]["status"], "保留")  # Cloud never certifies Gentoo.
+        self.assertIn("Gentoo 実機証跡待ち", run.report.results["G07"]["actual"])
+        events = json.loads((run.report.directory / "G07.json").read_text())
+        automatic = next(row["result"] for row in events if row["event"] == "supervisor_recovery")
+        self.assertEqual(automatic["cause"], "host_exit")
+        self.assertTrue(automatic["term_sent"])
+        self.assertTrue(automatic["released"])
+        self.assertFalse(any(row.get("sent") for row in events if row["event"] == "recovery_signal"))

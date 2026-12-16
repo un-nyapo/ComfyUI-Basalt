@@ -195,6 +195,8 @@ class OwnedProcess:
     key: str = field(repr=False)
     listener_seen: bool = False
     _listener_inodes: set[str] = field(default_factory=set, init=False, repr=False)
+    journal_fd: int | None = field(default=None, init=False, repr=False)
+    directory_fd: int | None = field(default=None, init=False, repr=False)
 
     @property
     def pid(self):
@@ -202,6 +204,18 @@ class OwnedProcess:
 
     def alive(self) -> bool:
         return self.process.poll() is None
+
+    def has_seen_listener(self):
+        return self.listener_seen
+
+    def _record_listeners(self, inodes):
+        if self.journal_fd is not None:
+            from .supervisor import record_inodes
+            try:
+                record_inodes(self.journal_fd, inodes - self._listener_inodes)
+            except (OSError, ValueError):
+                raise BasaltError(ErrorCode.OWNERSHIP, "Cannot retain Managed listener identities.") from None
+        self._listener_inodes.update(inodes)
 
     def verify_listener(self) -> bool:
         """True only while the live child holds the expected listening socket."""
@@ -229,7 +243,7 @@ class OwnedProcess:
         if owned:
             if not self.alive():
                 return False
-            self._listener_inodes.update(item[0] for item in owned)
+            self._record_listeners({item[0] for item in owned})
             self.listener_seen = any(item[3] == self.port for item in owned) or self.listener_seen
             if len(owned) != 1 or owned[0][1:] != ("tcp", expected_address, self.port):
                 raise BasaltError(ErrorCode.OWNERSHIP, "Basalt did not create the expected single loopback listener.")
@@ -238,6 +252,9 @@ class OwnedProcess:
         return bool(owned) and self.alive()
 
     def _released(self) -> bool:
+        if self.journal_fd is not None:
+            from .supervisor import recorded_inodes
+            self._listener_inodes.update(recorded_inodes(self.journal_fd))
         sockets = set(_listening_sockets())
         if _session_active(self.pid) or self._listener_inodes.intersection(item[0] for item in sockets):
             return False
@@ -254,9 +271,10 @@ class OwnedProcess:
         try:
             signal.pidfd_send_signal(self.pidfd, sig)
         except ProcessLookupError:
-            pass
+            return False
         except OSError:
             raise BasaltError(ErrorCode.STOP, "Cannot signal the owned Basalt child.") from None
+        return True
 
     def stop(self, term_timeout: float, kill_timeout: float, release_timeout: float):
         if self.alive():
@@ -272,6 +290,9 @@ class OwnedProcess:
                 except subprocess.TimeoutExpired:
                     raise BasaltError(ErrorCode.STOP, "Basalt did not exit after SIGTERM and SIGKILL.") from None
 
+        self.release(release_timeout)
+
+    def release(self, release_timeout):
         deadline = time.monotonic() + release_timeout
         try:
             while not self._released():
@@ -279,22 +300,27 @@ class OwnedProcess:
                 if remaining <= 0:
                     raise BasaltError(ErrorCode.STOP, "A managed descendant or listener remains, or its release could not be verified.")
                 time.sleep(min(0.05, remaining))
-            try:
-                shutil.rmtree(self.directory)
-            except FileNotFoundError:
-                if self.directory.exists():
-                    raise
+            if self.directory_fd is not None:
+                from .supervisor import remove_directory
+                remove_directory(self.directory, self.directory_fd)
+            else:
+                try:
+                    shutil.rmtree(self.directory)
+                except FileNotFoundError:
+                    if self.directory.exists():
+                        raise
             if self.pidfd is not None:
                 os.close(self.pidfd)
                 self.pidfd = None
             self.key = ""
-        except OSError:
+        except (OSError, ValueError):
             raise BasaltError(ErrorCode.STOP, "Could not verify shutdown or clean the private launch files.") from None
 
 
 class ProcessManager:
     def __init__(self, config: ServerConfig):
         self._config = config
+        self.test_observer = None
 
     def _require_managed(self):
         if self._config.mode is not Mode.MANAGED:
@@ -395,6 +421,9 @@ class ProcessManager:
 
     def spawn(self, plan: LaunchPlan, port: int) -> OwnedProcess:
         self._require_managed()
+        if self._config.stop_on_exit:
+            from .supervised import SupervisedProcess
+            return SupervisedProcess.create(plan, port, self.test_observer)
         try:
             pidfd = os.pidfd_open(os.getpid())
             try:

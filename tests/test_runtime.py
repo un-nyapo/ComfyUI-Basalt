@@ -273,7 +273,7 @@ class ManagedTests(unittest.TestCase):
                 self.assertFalse(Path(self.install.metadata()["key_file"]).exists())
 
     def test_c10_missing_signal_handle_recognized_without_pid_signal(self):
-        runtime = self.runtime()
+        runtime = self.runtime(self.install.config(stop_on_exit=False))
         ready = runtime.ensure_ready(self.install.model)
         child = runtime._child
         fd = child.pidfd
@@ -290,7 +290,7 @@ class ManagedTests(unittest.TestCase):
             child.pidfd = fd
 
     def test_c10_dead_child_invalidates_snapshot_without_new_start(self):
-        runtime = self.runtime()
+        runtime = self.runtime(self.install.config(stop_on_exit=False))
         ready = runtime.ensure_ready(self.install.model)
         child = runtime._child
         child.process.kill()
@@ -324,7 +324,8 @@ class ManagedTests(unittest.TestCase):
                 ready = runtime.ensure_ready(self.install.model)
                 child = runtime._child
                 self.assertIs(runtime.stop().phase, Phase.STOPPED)
-                self.assertEqual(child.process.returncode, returncode)
+                self.assertEqual(child.returncode, returncode)
+                self.assertEqual(child.process.returncode, 0)
                 self.assertFalse(child.directory.exists())
                 with self.assertRaises(OSError):
                     socket.create_connection(("127.0.0.1", ready.port), 0.25)
@@ -335,7 +336,7 @@ class ManagedTests(unittest.TestCase):
         for fixed in (True, False):
             with self.subTest(fixed=fixed), ExitStack() as stack:
                 port = manager.port_candidate("auto") if fixed else "auto"
-                runtime = self.runtime(self.install.config(port))
+                runtime = self.runtime(self.install.config(port, stop_on_exit=False))
                 ready = runtime.ensure_ready(self.install.model)
                 child = runtime._child
                 wait = child.process.wait

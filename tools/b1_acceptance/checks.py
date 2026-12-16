@@ -45,7 +45,8 @@ def ready(trial, reply=None):
 
 
 def stopped(trial):
-    require(linux.wait_for(trial.child_gone, 4) and not trial.launch_dirs(),
+    require(linux.wait_for(trial.child_gone, 4) and not trial.launch_dirs()
+            and (not trial.supervised or trial.supervisor_gone()),
             "Basalt のプロセス・リスナーまたは起動一時ファイルが残りました")
 
 
@@ -82,7 +83,7 @@ def g01(run):
         require(logs["plugin_imported"], "ComfyUI のログで対象パッケージのインポート成功を確認できません")
         snap = trial.snapshot("normal_registration")
         spawned = {(row.pid, row.start_ticks) for row in run.services()["basalt"]} - before
-        require(not spawned and not logs["test_socket_enabled"] and not snap["launch_directories"] and
+        require(not spawned and not trial.active_supervisors() and not logs["test_socket_enabled"] and not snap["launch_directories"] and
                 not snap["unix_inodes"] and not snap["socket_path_exists"] and
                 all(item["port"] == trial.port for item in snap["tcp"]),
                 "通常起動に Basalt プロセス・追加待受または試験ソケットが現れました")
@@ -94,6 +95,7 @@ def g02(run):
         trial.snapshot("before")
         trial.start()
         phase(trial.ask("status"), "Stopped")
+        require(not trial.active_supervisors(), "未起動 status で監督が起動しました")
         first = ready(trial)
         second = phase(trial.ask("start"), "Ready")
         require(all(first[k] == second.get(k) for k in ("pid", "generation", "port", "selected", "models")),
@@ -262,24 +264,18 @@ def in_unit(pid, group, unit):
         return False
 
 
-def g07(run):
-    manual = run.conf["launch_form"] != "cli"
-    if manual and not run.interactive:
-        raise Held("普段の起動・終了形態を試すには対話端末が必要です")
+def _g07(run, *, manual):
     with run.trial() as trial:
         trial.snapshot("before")
         trial.start(manual=manual)
         ready(trial)
-        unit = run.conf.get("systemd_unit") if run.conf["launch_form"] == "systemd" else None
-        same_unit = False
+        unit = run.conf.get("systemd_unit") if manual and run.conf["launch_form"] == "systemd" else None
         if unit:
             active = unit_status(unit)
             group = active.get("ControlGroup", "")
             if active.get("MainPID") != str(trial.host.pid) or not in_unit(trial.host.pid, group, unit):
                 raise Held("設定の試験専用 user ユニットが試験 ComfyUI を所有していることを確認できません")
-            same_unit = in_unit(trial.child.pid, group, unit)
-            run.event("systemd_ownership", main_pid=trial.host.pid, basalt_in_unit=same_unit)
-        started = time.monotonic()
+            run.event("systemd_ownership", main_pid=trial.host.pid, basalt_in_unit=in_unit(trial.child.pid, group, unit))
         if manual:
             prompt = (f"別端末で systemctl --user stop {unit} を実行してください。" if unit else
                       "別端末で試験専用ラッパーだけに普段と同じ停止操作を行ってください。")
@@ -288,62 +284,75 @@ def g07(run):
         else:
             require(trial.checked_signal(signal.SIGTERM), "試験 ComfyUI に SIGTERM を安全に送信できません")
         exited = linux.wait_for(trial.host_released, 35)
-        run.event("host_stop", trigger=run.conf["launch_form"] if manual else "SIGTERM",
-                  seconds=round(time.monotonic() - started, 3))
+        run.event("host_stop", trigger=run.conf["launch_form"] if manual else "SIGTERM")
+        causes = ("host_exit", "supervisor_signal", "stop") if manual else ("host_exit",)
+        recovered = trial.auto_recovered(causes=causes)
         trial.snapshot("after_adopted_stop")
-        complete = exited and trial.child_gone()
-        runtime = trial.logs()["runtime"]
-        through_runtime = any(row["phase"] == "Stopping" for row in runtime) and any(
-            row["phase"] == "Stopped" for row in runtime)
-        after = unit_status(unit) if unit else {}
-        systemd_exit = {key: int(after[key]) for key in ("ExecMainPID", "ExecMainCode", "ExecMainStatus")
-                        if after.get(key, "").isdecimal()}
-        through_manager = (same_unit and after.get("Result") == "success"
-                           and systemd_exit.get("ExecMainPID") == trial.host.pid
-                           and after.get("MainPID") == "0")
-        run.event("adopted_stop_attribution", runtime_stopped=through_runtime,
-                  systemd_stopped=through_manager, systemd_exit=systemd_exit,
-                  exit_code=trial.exit_code(), released=complete)
-        if not complete:
-            raise Held("普段の停止操作で ComfyUI または Basalt が残留しました。回収前の状態を保存しました")
-        if not through_runtime and not manual:
-            raise Held("試験プロセスは終了しましたが Runtime またはサービス管理者の停止を確認できません")
-        if not through_runtime and manual and not through_manager:
-            raise Held("試験プロセスは終了しました。Runtime の停止ログがなく、管理側の停止証跡の確認が必要です")
-    return "普段の停止操作、Runtime または試験専用ユニットの終了証跡と残留なし"
+        if unit:
+            after = unit_status(unit)
+            run.event("systemd_exit", **{key: int(after[key]) for key in (
+                "ExecMainPID", "ExecMainCode", "ExecMainStatus") if after.get(key, "").isdecimal()})
+        require(exited and (manual or trial.exit_code() == -signal.SIGTERM),
+                "試験 ComfyUI の SIGTERM 終了またはリスナー解放を確認できません")
+        require(recovered, "監督自身の Basalt 停止・回収を確認できません")
+        check_supervisor_gpu(trial)
+
+
+def g07(run):
+    _g07(run, manual=False)
+    if run.conf["launch_form"] != "cli":
+        if not run.interactive:
+            raise Held("普段の起動・終了形態を試すには対話端末が必要です")
+        _g07(run, manual=True)
+    return "CLI の SIGTERM 後に監督自身が Basalt を回収。試験用の待受と監督の終了を確認"
+
+
+def check_supervisor_gpu(trial):
+    sample = trial.supervisor_compute_gpu
+    if sample is None or trial.supervisor_gpu_device is None:
+        raise Held("監督の GPU プロセス・デバイス使用状況を取得できません")
+    require(sample is False and trial.supervisor_gpu_device is False, "監督プロセスが GPU 資源を使用しました")
+
+
+def _kill_trial_host(old):
+    old.snapshot("before_sigkill")
+    if not confirm(f"試験専用 ComfyUI PID {old.host.pid} だけを SIGKILL します。", "KILL"):
+        raise Held("強制終了が承認されませんでした")
+    started = time.monotonic()
+    sent = None
+    failure = None
+    try:
+        try:
+            sent = old.checked_signal(signal.SIGKILL)
+        except OSError as error:
+            failure = {"type": type(error).__name__, "errno": error.errno}
+        finally:
+            old.run.event("host_signal", trial=old.directory.name, signal="SIGKILL",
+                          pid=old.host.pid, sent=sent, error=failure)
+        if sent:
+            linux.wait_for(old.host_reaped, 10)
+    finally:
+        stop = old.observe_host_exit("after_sigkill")
+        old.run.event("host_stop", trigger="SIGKILL", seconds=round(time.monotonic() - started, 3))
+    require(sent is True, "試験 ComfyUI への SIGKILL 送信を確認できません")
+    require(stop["host_alive"] is False, "試験 ComfyUI 本体の終了を確認できません")
+    require(stop["exit_code"] == -signal.SIGKILL, "試験 ComfyUI の終了コード -SIGKILL を確認できません")
+    if stop["errors"]:
+        raise Held("強制終了後の残留観測に失敗しました。項目別の証跡を保存しました")
+    if not old.supervised and stop["basalt_alive"] is not True:
+        raise Held("自動停止無効時の残留を観測できず、復旧経路を確認できません")
 
 
 def g08(run):
     if not run.interactive:
         raise Held("強制終了の確認には対話端末が必要です")
-    with run.trial() as old:
+    # Keep the R04 residual and non-adoption checks exercising the direct-child path.
+    with run.trial(server={**run.managed, "stop_on_exit": False}) as old:
+        run.event("forced_exit_variant", stop_on_exit=False)
         old.snapshot("before")
         old.start()
         ready(old)
-        old.snapshot("before_sigkill")
-        if not confirm(f"試験専用 ComfyUI PID {old.host.pid} だけを SIGKILL します。", "KILL"):
-            raise Held("強制終了が承認されませんでした")
-        started = time.monotonic()
-        sent = None
-        failure = None
-        try:
-            try:
-                sent = old.checked_signal(signal.SIGKILL)
-            except OSError as error:
-                failure = {"type": type(error).__name__, "errno": error.errno}
-            finally:
-                run.event("host_signal", trial=old.directory.name, signal="SIGKILL",
-                          pid=old.host.pid, sent=sent, error=failure)
-            if sent:
-                linux.wait_for(old.host_reaped, 10)
-        finally:
-            stop = old.observe_host_exit("after_sigkill")
-            run.event("host_stop", trigger="SIGKILL", seconds=round(time.monotonic() - started, 3))
-        require(sent is True, "試験 ComfyUI への SIGKILL 送信を確認できません")
-        require(stop["host_alive"] is False, "試験 ComfyUI 本体の終了を確認できません")
-        require(stop["exit_code"] == -signal.SIGKILL, "試験 ComfyUI の終了コード -SIGKILL を確認できません")
-        if stop["errors"]:
-            raise Held("強制終了後の残留観測に失敗しました。項目別の証跡を保存しました")
+        _kill_trial_host(old)
         before = old.snapshot("residual_before_restart")
         with run.trial(port=run.available("comfy_port")) as new:
             new.start()
@@ -359,7 +368,17 @@ def g08(run):
             if active_before - active_after or sockets_before != sockets_after:
                 raise Held("再起動中に旧プロセスの状態が変わり、比較結果を確定できません")
             require(not new.launch_dirs(), "再起動後の読取・停止が新しい Basalt を生成しました")
-    return "SIGKILL、残留観測、新規 Runtime の非引継ぎ、試験専用の復旧"
+    with run.trial() as trial:
+        run.event("forced_exit_variant", stop_on_exit=True)
+        trial.snapshot("before")
+        trial.start()
+        ready(trial)
+        _kill_trial_host(trial)
+        recovered = trial.auto_recovered()
+        trial.snapshot("after_supervised_sigkill")
+        require(recovered, "SIGKILL 後に監督自身の Basalt 回収を確認できません")
+        check_supervisor_gpu(trial)
+    return "既定設定の自動回収と、自動停止無効時の残留・非引継ぎ・試験専用の復旧を確認"
 
 
 def external(run, port, key_file):
@@ -432,7 +451,7 @@ def g10(run):
             snap = trial.snapshot("after_invalid")
             logs = trial.logs()["runtime"]
             require(not any(row["mode"] == "managed" and row["pid"] is not None for row in logs)
-                    and not trial.track_child() and not snap["launch_directories"],
+                    and not trial.track_child() and not trial.active_supervisors() and not snap["launch_directories"],
                     "無効設定で Basalt の子または起動一時ファイルが生成されました")
     with run.trial() as trial:
         trial.snapshot("before_valid")

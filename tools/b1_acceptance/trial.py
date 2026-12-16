@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import select
 import selectors
 import shlex
 import shutil
@@ -197,7 +198,13 @@ class Trial:
         self.model = dict(model if model is not None else run.model)
         self.env["COMFYUI_BASALT_CONFIG"] = str(private_json(directory / "server.json", self.server))
         self.env["COMFYUI_BASALT_TEST_CONFIG"] = str(private_json(directory / "model.json", self.model))
-        if self.ipc:
+        self.supervised = self.server["mode"] == "managed" and self.server.get("stop_on_exit", True)
+        self.observer = None
+        self.supervisor = None
+        self.supervisor_handle = None
+        self.supervisor_compute_gpu = None
+        self.supervisor_gpu_device = None
+        if self.ipc or (not self.comfy and self.supervised):
             self.env["COMFYUI_BASALT_TEST_SOCKET_DIR"] = str(self.socket.parent)
         self.plugin = None
         self.script = None
@@ -239,6 +246,13 @@ class Trial:
 
     def start(self, *, manual=False):
         self.manual = manual
+        if self.supervised and (self.ipc or not self.comfy):
+            self.observer = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self.observer.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            self.observer.setblocking(False)
+            path = self.socket.with_name("supervisor.sock")
+            self.observer.bind(str(path))
+            path.chmod(0o600)
         args = self.arguments()
         self.run.event("host_launch", trial=self.directory.name, port=self.port,
                        host="comfyui" if self.comfy else "standalone", manual=manual)
@@ -349,9 +363,20 @@ class Trial:
     def track_child(self, pid=None, port=None):
         if self.child or not self.host or not linux.same(self.host):
             return self.child
-        for row in linux.processes():
-            if ((pid is not None and row.pid != pid) or row.ppid != self.host.pid or
-                    row.session != row.pid or row.uid != os.geteuid() or row.executable is None):
+        rows = linux.processes()
+        by_pid = {row.pid: row for row in rows}
+        for row in rows:
+            if ((pid is not None and row.pid != pid) or row.session != row.pid
+                    or row.uid != os.geteuid() or row.executable is None):
+                continue
+            supervisor = by_pid.get(row.ppid) if self.supervised else None
+            if self.supervised:
+                if not self.is_supervisor(supervisor):
+                    continue
+                args_supervisor = linux.argv(supervisor.pid)
+                if len(args_supervisor) < 2 or not re.fullmatch("[0-9a-f]{32}", args_supervisor[-2]):
+                    continue
+            elif row.ppid != self.host.pid:
                 continue
             args = linux.argv(row.pid)
             directories = self.launch_dirs()
@@ -360,25 +385,84 @@ class Trial:
                 continue
             has_launch_args = any(str(path / "key") in args and str(path / "launch.json") in args
                                   for path in directories)
-            # A verified IPC/stdio reply and the listener independently identify the direct child.
-            # When cleanup has no such reply, require the protected paths in its arguments.
             if not has_launch_args and not (pid is not None and port is not None and len(directories) == 1
                                             and all((directories[0] / name).is_file()
                                                     for name in ("key", "launch.json"))):
                 continue
             try:
                 handle = linux.Owned(row)
+                try:
+                    supervisor_handle = linux.Owned(supervisor) if supervisor else None
+                except ProcessLookupError:
+                    handle.close()
+                    continue
             except ProcessLookupError:
                 continue
             self.child, self.child_handle = row, handle
+            self.supervisor, self.supervisor_handle = supervisor, supervisor_handle
+            self.supervisor_trial = args_supervisor[-2] if supervisor else None
             self.child_listeners = [item for item in sockets if row.pid in item["owners"]]
-            self.child_members = linux.family(linux.processes(), [row])
+            self.child_members = linux.family(rows, [row])
             return row
         return None
 
+    def is_supervisor(self, row):
+        if (row is None or self.host is None or row.ppid != self.host.pid or row.session != row.pid
+                or row.uid != os.geteuid() or row.executable != self.host.executable):
+            return False
+        return any("from basalt_bridge.integration.supervisor import main" in arg
+                   for arg in linux.argv(row.pid)[:6])
+
+    def active_supervisors(self):
+        return [row.pid for row in linux.processes() if self.is_supervisor(row)]
+
+    def supervisor_result(self):
+        if self.observer is None or self.supervisor is None or self.child is None:
+            return None
+        size = struct.calcsize("3i")
+        while True:
+            try:
+                raw, ancillary, flags, _ = self.observer.recvmsg(4096, socket.CMSG_SPACE(size))
+            except BlockingIOError:
+                return None
+            if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                continue
+            creds = [struct.unpack("3i", data) for level, kind, data in ancillary
+                     if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS) and len(data) == size]
+            if len(creds) != 1 or creds[0][:2] != (self.supervisor.pid, os.geteuid()):
+                continue
+            try:
+                record = json.loads(raw)
+            except ValueError:
+                continue
+            trial = getattr(self, "supervisor_trial", None)
+            if (not isinstance(record, dict) or record.get("event") != "stopped"
+                    or record.get("supervisor") != self.supervisor.pid or record.get("pid") != self.child.pid
+                    or not trial or record.get("trial") != trial
+                    or record.get("cause") not in ("stop", "host_exit", "supervisor_signal", "channel_closed", "cancelled")
+                    or type(record.get("released")) is not bool or type(record.get("code")) is not int
+                    or type(record.get("term_sent")) is not bool or type(record.get("kill_sent")) is not bool):
+                continue
+            return {key: record[key] for key in ("supervisor", "pid", "cause", "released", "code", "term_sent", "kill_sent")}
+
+    def auto_recovered(self, timeout=35, *, causes=("host_exit",)):
+        if self.supervisor_handle is None:
+            return False
+        result = linux.wait_for(self.supervisor_result, timeout)
+        self.run.event("supervisor_recovery", trial=self.directory.name, result=result)
+        return bool(result and result["cause"] in causes and result["released"] and result["term_sent"] and
+                    linux.wait_for(self.supervisor_gone, 3) and self.child_gone() and not self.launch_dirs())
+
+    def supervisor_gone(self):
+        if self.supervisor_handle is None:
+            return False
+        poller = select.poll()
+        poller.register(self.supervisor_handle.fd, select.POLLIN)
+        return any(mask & (select.POLLIN | select.POLLHUP) for _, mask in poller.poll(0))
+
     def snapshot(self, label, *, memory=True):
         rows = linux.processes()
-        roots = [row for row in (self.host, self.child) if row is not None]
+        roots = [row for row in (self.host, self.supervisor, self.child) if row is not None]
         observed = linux.family(rows, roots)
         if self.host and linux.same(self.host) and not self.manual:
             self.host_members = [row for row in linux.family(rows, [self.host]) if row.session == self.host.session]
@@ -398,6 +482,28 @@ class Trial:
                 "launch_directories": len(self.launch_dirs()), "exit_code": self.exit_code()}
         if memory:
             data["memory"] = evidence.memory({row.pid for row in observed})
+            if self.supervisor:
+                sample = data["memory"]["compute_mib"]
+                data["supervisor_compute_gpu"] = None if sample is None else any(
+                    int(item["pid"]) == self.supervisor.pid for item in sample)
+                if linux.same(self.supervisor) and self.supervisor_compute_gpu is not True and sample is not None:
+                    self.supervisor_compute_gpu = data["supervisor_compute_gpu"]
+                if linux.same(self.supervisor):
+                    try:
+                        entries = (Path("/proc") / str(self.supervisor.pid) / "fd").iterdir()
+                        device = any(os.readlink(entry).startswith(("/dev/nvidia", "/dev/dri/", "/dev/kfd"))
+                                     for entry in entries)
+                        if linux.same(self.supervisor) and self.supervisor_gpu_device is not True:
+                            self.supervisor_gpu_device = device
+                    except OSError:
+                        pass
+                data["supervisor_gpu_device"] = self.supervisor_gpu_device
+                try:
+                    status = (Path("/proc") / str(self.supervisor.pid) / "status").read_text().splitlines()
+                    data["supervisor_rss_kib"] = next((int(line.split()[1]) for line in status
+                                                       if line.startswith("VmRSS:")), None)
+                except OSError:
+                    data["supervisor_rss_kib"] = None
         self.run.event("observation", **data)
         return data
 
@@ -475,6 +581,9 @@ class Trial:
             "unix_inodes": observe("unix_inodes", lambda: linux.unix(self.socket)),
             "socket_path_exists": observe("socket_path_exists", self.socket_path_exists),
             "launch_directories": observe("launch_directories", lambda: len(self.launch_dirs())),
+            "supervisor_pid": self.supervisor.pid if self.supervisor else None,
+            "supervisor_alive": observe("supervisor_alive", lambda: not self.supervisor_gone())
+            if self.supervisor_handle else None,
             "basalt_pid": self.child.pid if self.child else None,
             "basalt_process": observe("basalt_process", lambda: current_process(self.child)),
             "basalt_alive": observe("basalt_alive", lambda: not self.child_handle.exited()) if self.child_handle else None,
@@ -552,7 +661,11 @@ class Trial:
 
         # Parent exit is sufficient to consider recovery of its pinned Basalt.
         # Other residuals only affect whether the whole trial can be released.
-        child_released = self.recover() if self.child else not self.launch_dirs()
+        if self.supervisor_handle and not linux.wait_for(self.supervisor_gone, 25):
+            self.run.event("supervisor_cleanup_unconfirmed", trial=self.directory.name)
+            child_released = False
+        else:
+            child_released = self.recover() if self.child else not self.launch_dirs()
         after = self.observe_host_exit("after_cleanup")
         return (child_released and (not self.child_handle or after["basalt_alive"] is False)
                 and not after["errors"] and after["host_alive"] is False
@@ -565,6 +678,8 @@ class Trial:
             for stream in (self.process.stdin, self.process.stdout):
                 if stream:
                     stream.close()
-        for handle in (self.host_handle, self.child_handle):
+        if self.observer:
+            self.observer.close()
+        for handle in (self.host_handle, self.child_handle, self.supervisor_handle):
             if handle:
                 handle.close()

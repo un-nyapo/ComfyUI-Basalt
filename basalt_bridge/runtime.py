@@ -238,28 +238,42 @@ class Runtime:
                 self._check_current(request)
                 if time.monotonic() >= deadline:
                     raise BasaltError(ErrorCode.DEADLINE, "Managed startup exceeded its deadline.")
-                port = self._processes.port_candidate(request.plan.port)
-                self._child = child = self._processes.spawn(request.plan, port)
+            port = self._processes.port_candidate(request.plan.port)
+            child = self._processes.spawn(request.plan, port)
+            with self._lock:
+                self._child = child
                 self._plan = request.plan
                 self._generation += 1
                 generation = self._generation
                 self._state = self._new_state(Phase.STARTING)
                 self._log_state()
             try:
+                activate = getattr(child, "activate", None)
+                if activate is not None:
+                    activate(deadline, request.cancelled, self._timing, self._supervisor_lost)
                 snapshot = self._wait_ready(request, child, deadline)
                 return child, generation, snapshot
             except BasaltError as failure:
-                if failure.code is not ErrorCode.PORT or attempt + 1 == attempts or child.listener_seen:
+                if failure.code is not ErrorCode.PORT or attempt + 1 == attempts or child.has_seen_listener():
                     raise
                 self._end_child(child)
         raise AssertionError("Expected at least one managed port attempt")
+
+    def _supervisor_lost(self, child):
+        with self._lock:
+            if child is self._child and self._stopping is None and self._state.phase is Phase.READY:
+                error = BasaltError(ErrorCode.OWNERSHIP, "Managed supervisor connection was lost.")
+                self._state = self._new_state(Phase.UNKNOWN, error=error)
+                self._log_state()
 
     def _probe_child(self, request, child, deadline):
         with self._lock:
             self._check_current(request)
         if not child.verify_listener():
+            if getattr(child, "supervision_lost", False):
+                raise BasaltError(ErrorCode.OWNERSHIP, "Managed supervisor connection was lost.")
             if not child.alive():
-                if not child.listener_seen and self._processes.occupied(child.port):
+                if not child.has_seen_listener() and self._processes.occupied(child.port):
                     raise BasaltError(ErrorCode.PORT, "Another service bound the managed candidate port.")
                 raise BasaltError(ErrorCode.EXITED, "Basalt exited before the read completed. Check its dedicated environment.")
             return None
@@ -297,8 +311,9 @@ class Runtime:
                 self._cleanup_failed = True
             raise
         with self._lock:
-            self._child = self._plan = None
-            self._cleanup_failed = False
+            if self._child is child:
+                self._child = self._plan = None
+                self._cleanup_failed = False
 
     def stop(self) -> RuntimeState:
         """Invalidate outstanding reads and stop only the child held by this Runtime."""

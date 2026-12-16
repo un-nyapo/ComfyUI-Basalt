@@ -134,11 +134,30 @@ class _TestControl:
             _LOG.error("B-1 test socket cleanup failed. Inspect the private test directory.")
 
 
+def _enable_observer(runtime, directory):
+    path = directory / "supervisor.sock"
+    if runtime.config.mode is not Mode.MANAGED or not runtime.config.stop_on_exit or not path.exists():
+        return
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise BasaltError(ErrorCode.CONFIG, "Supervisor evidence socket must be owner-only.")
+    observer = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        observer.connect(str(path))
+    except OSError:
+        observer.close()
+        raise BasaltError(ErrorCode.CONFIG, "Could not connect to the supervisor evidence socket.") from None
+    runtime._processes.test_observer = observer
+    atexit.register(observer.close)
+
+
 def enable_comfy_test_control():
     """Called by ComfyUI's package import only with the explicit test flag."""
     try:
         path = _socket_path()
-        control = _TestControl(get_runtime(), path)
+        runtime = get_runtime()
+        _enable_observer(runtime, path.parent)
+        control = _TestControl(runtime, path)
     except BasaltError as error:
         _LOG.error("B-1 test control: %s", error)
         return
@@ -176,6 +195,8 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
         runtime = get_runtime()
+        if os.environ.get("COMFYUI_BASALT_TEST_SOCKET_DIR"):
+            _enable_observer(runtime, _socket_path().parent)
         for line in sys.stdin:
             print(json.dumps(_dispatch(runtime, line.strip())), flush=True)
     except KeyboardInterrupt:
