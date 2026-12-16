@@ -1,0 +1,487 @@
+"""Run isolated real hosts through the existing B-1 test entry points."""
+
+import http.client
+import json
+import os
+import re
+import secrets
+import selectors
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from basalt_bridge.config import ServerConfig, read_settings
+from basalt_bridge.integration.process import ProcessManager
+from basalt_bridge.types import ModelSpec
+
+from . import evidence, linux
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class Failed(Exception):
+    pass
+
+
+class Held(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Failed(message)
+
+
+def confirm(message, word):
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(f"{message}\n続行する場合は {word} と入力: ").strip() == word
+    except EOFError:
+        return False
+
+
+def private_json(path, content):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(content, stream)
+    return path
+
+
+def settings(path):
+    data = read_settings(path, "acceptance settings")
+    required = {"basalt_root", "basalt_python", "comfy_root", "comfy_python", "model"}
+    optional = {"comfy_port", "basalt_port", "launch_form", "comfy_flags", "frontend_root",
+                "model_revision", "expected_sha", "gpu", "max_context", "kv", "model_id",
+                "min_available_mib", "systemd_unit"}
+    if not (required | {"model_id"}) <= data.keys() or data.keys() - required - optional:
+        raise Held("設定の必須項目・項目名を確認してください")
+    for field in required | ({"frontend_root"} & data.keys()):
+        value = data[field]
+        if not isinstance(value, str) or not Path(value).is_absolute() or any(c in value for c in ("\0", "\r", "\n")):
+            raise Held(f"{field} に絶対パスを指定してください")
+    for field in ("basalt_root", "comfy_root", "frontend_root"):
+        if field in data:
+            data[field] = str(Path(data[field]).resolve(strict=True))
+            if not Path(data[field]).is_dir():
+                raise Held(f"{field} をディレクトリにしてください")
+    for field in ("basalt_python", "comfy_python"):
+        if not Path(data[field]).is_file() or not os.access(data[field], os.X_OK):
+            raise Held(f"{field} に実行可能な Python を指定してください")
+    if not (Path(data["comfy_root"]) / "main.py").is_file():
+        raise Held("comfy_root に ComfyUI の main.py が必要です")
+    for field in ("comfy_port", "basalt_port"):
+        port = data.setdefault(field, "auto")
+        if port != "auto" and (type(port) is not int or not 1 <= port <= 65535):
+            raise Held(f"{field} に auto または 1〜65535 を指定してください")
+    if data["comfy_port"] == data["basalt_port"] != "auto":
+        raise Held("ComfyUI と Basalt の固定ポートは異なる値にしてください")
+    form = data.setdefault("launch_form", "cli")
+    if form not in ("cli", "systemd", "wrapper"):
+        raise Held("launch_form は cli、systemd、wrapper のいずれかです")
+    if form == "systemd" and not re.fullmatch(r"b1-[A-Za-z0-9_.-]+\.service", str(data.get("systemd_unit", ""))):
+        raise Held("systemd_unit に試験専用の b1-*.service を指定してください")
+    flags = data.setdefault("comfy_flags", [])
+    supported = {"--cpu", "--lowvram", "--novram", "--normalvram", "--highvram",
+                 "--disable-smart-memory", "--disable-dynamic-vram"}
+    if not isinstance(flags, list) or any(not isinstance(flag, str) or flag not in supported for flag in flags):
+        raise Held("comfy_flags には設定例にある ComfyUI のフラグだけを指定してください")
+    if "expected_sha" in data and not re.fullmatch("[0-9a-f]{40}", str(data["expected_sha"])):
+        raise Held("expected_sha に40桁のコミットSHAを指定してください")
+    if "model_revision" in data and (not isinstance(data["model_revision"], str)
+                                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}", data["model_revision"])):
+        raise Held("model_revision に共有用の配布版・リビジョンを指定してください")
+    ram = data.setdefault("min_available_mib", 2048)
+    if type(ram) is not int or ram < 0:
+        raise Held("min_available_mib に0以上の整数を指定してください")
+    controller = ProcessManager(ServerConfig(basalt_root=data["basalt_root"],
+                                                basalt_python=data["basalt_python"]))
+    controller.prepare(ModelSpec(data["model_id"], data["model"], data.get("gpu"),
+                                 data.get("max_context"), data.get("kv")))
+    return data
+
+
+def http_get(port, route, *, json_limit=0):
+    """Only call for an already verified trial listener. Never retain HTTP bodies."""
+    conn = http.client.HTTPConnection(linux.LOOPBACK, port, timeout=2)
+    try:
+        conn.request("GET", route)
+        response = conn.getresponse()
+        value = None
+        if response.status in (200, 503) and json_limit:
+            if response.length is not None and response.length > json_limit:
+                return response.status, None
+            raw = bytearray()
+            deadline = time.monotonic() + 5
+            while len(raw) <= json_limit and time.monotonic() < deadline:
+                chunk = response.read1(min(65536, json_limit + 1 - len(raw)))
+                if not chunk:
+                    value = json.loads(raw)
+                    break
+                raw.extend(chunk)
+        return response.status, value
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return None, None
+    finally:
+        conn.close()
+
+
+def reply_fields(result, model_id):
+    if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+        raise Failed("試験入口の応答形式が不正です")
+    out = {"ok": result["ok"]}
+    if not result["ok"]:
+        out["error"] = result.get("error") if result.get("error") in evidence._ERRORS else "other"
+        return out
+    state = result.get("state")
+    if not isinstance(state, dict):
+        raise Failed("試験入口に Runtime 状態がありません")
+    out["state"] = {
+        **{k: state[k] for k in ("pid", "port", "generation") if type(state.get(k)) is int},
+        "phase": state.get("phase") if state.get("phase") in {
+            "Stopped", "Starting", "Ready", "Stopping", "Disconnected", "Connecting", "Unknown", "Error"
+        } else None,
+        "mode": state.get("mode") if state.get("mode") in ("managed", "external") else None,
+        "selected": model_id if state.get("selected") == model_id else None,
+        "error": state.get("error") if state.get("error") in evidence._ERRORS else None,
+        "external_sleep": state.get("external_sleep") if type(state.get("external_sleep")) is bool else None,
+        "models": [{"model_id": model_id,
+                    "phase": row.get("phase") if row.get("phase") in (
+                        "Registering", "Unloaded", "Loading", "Awake", "Asleep", "Unknown", "Error") else None,
+                    **{k: row.get(k) if type(row.get(k)) is bool else None for k in ("loaded", "loading", "asleep")}}
+                   for row in state.get("models", []) if row.get("model_id") == model_id],
+    }
+    return out
+
+
+def child_environment(home):
+    # Use the installed interpreters and GPU libraries. Keep user data and caches private.
+    prefixes = ("CUDA_", "HIP_", "ROCR_", "HSA_", "NVIDIA_", "ONEAPI_", "ZE_", "SYCL_", "LC_")
+    exact = {"PATH", "LANG", "LD_LIBRARY_PATH", "CUDA_HOME", "CUDA_PATH", "ROCM_PATH",
+             "SSL_CERT_FILE", "SSL_CERT_DIR"}
+    env = {key: value for key, value in os.environ.items() if key in exact or key.startswith(prefixes)}
+    env.update(HOME=str(home), XDG_CACHE_HOME=str(home / "cache"), XDG_CONFIG_HOME=str(home / "config"),
+               XDG_DATA_HOME=str(home / "data"), XDG_STATE_HOME=str(home / "state"), PYTHONNOUSERSITE="1")
+    return env
+
+
+def peer(client):
+    return struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+
+
+class Trial:
+    def __init__(self, run, directory, *, comfy=True, ipc=True, port=None, server=None, model=None):
+        self.run = run
+        self.conf = run.conf
+        self.directory = directory
+        self.comfy = comfy
+        self.ipc = ipc and comfy
+        self.port = port
+        self.socket = directory / "i" / "control.sock"
+        self.tmp = directory / "tmp"
+        self.raw_log = directory / "private.log"
+        self.raw_log.touch(mode=0o600, exist_ok=False)
+        for path in (self.socket.parent, self.tmp):
+            path.mkdir(mode=0o700)
+        self.env = {**run.env, "TMPDIR": str(self.tmp)}
+        self.server = server if server is not None else {
+            "mode": "managed", "basalt_root": self.conf["basalt_root"], "basalt_python": self.conf["basalt_python"],
+            "managed_port": self.conf["basalt_port"], "stop_on_exit": True,
+        }
+        self.model = dict(model if model is not None else run.model)
+        self.env["COMFYUI_BASALT_CONFIG"] = str(private_json(directory / "server.json", self.server))
+        self.env["COMFYUI_BASALT_TEST_CONFIG"] = str(private_json(directory / "model.json", self.model))
+        if self.ipc:
+            self.env["COMFYUI_BASALT_TEST_SOCKET_DIR"] = str(self.socket.parent)
+        self.plugin = None
+        self.script = None
+        self.process = None
+        self.host = None
+        self.host_handle = None
+        self.child = None
+        self.child_handle = None
+        self.child_listeners = []
+        self.child_members = []
+        self.host_listener_inodes = set()
+        self.host_members = []
+        self.manual = False
+        self.started = None
+        self.control_started = False
+
+    def arguments(self):
+        python = self.conf["comfy_python"]
+        if not self.comfy:
+            return [python, "-B", "-s", "-m", "basalt_bridge.testing", "standalone"]
+        source = Path(self.conf["comfy_root"])
+        self.script = self.directory / "main.py"
+        # ComfyUI resolves its implicit extra_model_paths.yaml alongside main.py.
+        # Copy this entry file only. Import the rest from the installed source tree.
+        shutil.copyfile(source / "main.py", self.script)
+        self.env["PYTHONPATH"] = str(source)
+        base = self.directory / "comfy"
+        custom = base / "custom_nodes"
+        custom.mkdir(parents=True)
+        self.plugin = custom / "ComfyUI-Basalt"
+        self.plugin.symlink_to(ROOT, target_is_directory=True)
+        self.port = self.port or self.run.available("comfy_port")
+        args = [python, "-B", "-s", str(self.script), "--base-directory", str(base),
+                "--listen", linux.LOOPBACK, "--port", str(self.port), "--disable-auto-launch",
+                *self.conf["comfy_flags"]]
+        if "frontend_root" in self.conf:
+            args += ["--front-end-root", self.conf["frontend_root"]]
+        return args
+
+    def start(self, *, manual=False):
+        self.manual = manual
+        args = self.arguments()
+        self.run.event("host_launch", trial=self.directory.name, port=self.port,
+                       host="comfyui" if self.comfy else "standalone", manual=manual)
+        self.started = time.monotonic()
+        if manual:
+            launcher = self.directory / "launch.sh"
+            # Preserve the ComfyUI PID as the main process of the dedicated unit or wrapper.
+            command = shlex.join(["env", "-i", *(f"{k}={v}" for k, v in self.env.items()), *args])
+            launcher.write_text("#!/bin/sh\numask 077\ncd " + shlex.quote(str(self.directory)) +
+                                " || exit 1\nexec " + command + " >>" + shlex.quote(str(self.raw_log)) + " 2>&1\n")
+            launcher.chmod(0o700)
+            print(f"試験専用の起動入口 {launcher}\nポート {self.port}", flush=True)
+            if self.conf["launch_form"] == "systemd":
+                print(f"試験専用 user ユニット {self.conf['systemd_unit']} の ExecStart に上記を指定し、"
+                      "普段と同じ停止方針で起動してください。", flush=True)
+            else:
+                print("専用ラッパーの ComfyUI 起動先として上記を指定してください。", flush=True)
+            if not confirm("試験専用の起動を済ませてください。", "ready"):
+                raise Held("試験用の起動の確認待ちです")
+        else:
+            with self.raw_log.open("ab") as log:
+                self.process = subprocess.Popen(
+                    args, cwd=self.directory if self.comfy else ROOT, env=self.env, start_new_session=True,
+                    stdin=subprocess.DEVNULL if self.comfy else subprocess.PIPE,
+                    stdout=log if self.comfy else subprocess.PIPE, stderr=log,
+                )
+            self.host = linux.proc(self.process.pid)
+            if self.host and self.host.ppid == os.getpid() and self.host.session == self.process.pid:
+                try:
+                    self.host_handle = linux.Owned(self.host)
+                except ProcessLookupError:
+                    require(False, "試験ホストが開始時に終了しました")
+            require(self.host_handle is not None, "試験ホストを所有確認できません")
+        if self.comfy:
+            require(linux.wait_for(self.listening, 90), "試験 ComfyUI の待受を所有確認できません")
+            self.run.event("host_listening", trial=self.directory.name,
+                           seconds=round(time.monotonic() - self.started, 3))
+
+    def listening(self):
+        if self.process and self.process.poll() is not None:
+            raise Failed("ComfyUI が待受を開始する前に終了しました")
+        contenders = [row for row in linux.tcp() if row["port"] == self.port]
+        if len(contenders) != 1 or contenders[0]["address"] != linux.LOOPBACK:
+            return False
+        inode = contenders[0]["inode"]
+        if self.host is None and self.manual:
+            for row in linux.processes():
+                args = linux.argv(row.pid)
+                if (row.uid == os.geteuid() and str(self.script) in args[:6]
+                        and inode in (linux.sockets(row) or ())):
+                    self.host = row
+                    break
+        if not self.host or inode not in (linux.sockets(self.host) or ()):
+            return False
+        self.host_listener_inodes.add(inode)
+        return True
+
+    def connect(self):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            client.settimeout(160)
+            client.connect(str(self.socket))
+            pid, uid, _ = peer(client)
+            if self.host is None or pid != self.host.pid or uid != os.geteuid() or not linux.same(self.host):
+                raise Failed("試験ソケットの相手を所有確認できません")
+            self.control_started = True
+            return client
+        except BaseException:
+            client.close()
+            raise
+
+    def ask_raw(self, operation):
+        if self.comfy:
+            with self.connect() as client:
+                client.sendall(operation.encode("ascii"))
+                data, _, flags, _ = client.recvmsg(256 * 1024)
+                require(not flags & socket.MSG_TRUNC, "試験ソケット応答が長すぎます")
+        else:
+            stdin, stdout = self.process.stdin, self.process.stdout
+            stdin.write((operation + "\n").encode("ascii"))
+            stdin.flush()
+            data = bytearray()
+            deadline = time.monotonic() + 160
+            with selectors.DefaultSelector() as selector:
+                selector.register(stdout, selectors.EVENT_READ)
+                while b"\n" not in data:
+                    if not selector.select(max(0, deadline - time.monotonic())):
+                        raise Failed("単体 Python の応答期限を超えました")
+                    part = os.read(stdout.fileno(), 8192)
+                    require(part and len(data) + len(part) <= 256 * 1024, "単体 Python の応答が欠落または過大です")
+                    data.extend(part)
+        return reply_fields(json.loads(data), self.conf["model_id"])
+
+    def ask(self, operation):
+        started = time.monotonic()
+        result = self.ask_raw(operation)
+        self.run.event("runtime_" + operation, trial=self.directory.name, reply=result,
+                       seconds=round(time.monotonic() - started, 3))
+        return result
+
+    def get(self, route, limit=0):
+        require(self.listening(), "ComfyUI HTTP の相手を所有確認できません")
+        return http_get(self.port, route, json_limit=limit)
+
+    def launch_dirs(self):
+        return sorted(path for path in self.tmp.glob("comfyui-basalt-*") if path.is_dir() and not path.is_symlink())
+
+    def track_child(self, pid=None, port=None):
+        if self.child or not self.host or not linux.same(self.host):
+            return self.child
+        for row in linux.processes():
+            if ((pid is not None and row.pid != pid) or row.ppid != self.host.pid or
+                    row.session != row.pid or row.uid != os.geteuid() or row.executable is None):
+                continue
+            args = linux.argv(row.pid)
+            directories = self.launch_dirs()
+            sockets = linux.owned_listeners([row], (port,) if port else ())
+            if port is not None and not any(row.pid in item["owners"] and item["port"] == port for item in sockets):
+                continue
+            has_launch_args = any(str(path / "key") in args and str(path / "launch.json") in args
+                                  for path in directories)
+            # A verified IPC/stdio reply and the listener independently identify the direct child.
+            # When cleanup has no such reply, require the protected paths in its arguments.
+            if not has_launch_args and not (pid is not None and port is not None and len(directories) == 1
+                                            and all((directories[0] / name).is_file()
+                                                    for name in ("key", "launch.json"))):
+                continue
+            try:
+                handle = linux.Owned(row)
+            except ProcessLookupError:
+                continue
+            self.child, self.child_handle = row, handle
+            self.child_listeners = [item for item in sockets if row.pid in item["owners"]]
+            self.child_members = linux.family(linux.processes(), [row])
+            return row
+        return None
+
+    def snapshot(self, label, *, memory=True):
+        rows = linux.processes()
+        roots = [row for row in (self.host, self.child) if row is not None]
+        observed = linux.family(rows, roots)
+        if self.host and linux.same(self.host) and not self.manual:
+            self.host_members = [row for row in linux.family(rows, [self.host]) if row.session == self.host.session]
+        if self.child and linux.same(self.child):
+            self.child_members = linux.family(rows, [self.child])
+        seen = {row.pid for row in observed}
+        for row in self.host_members + self.child_members:
+            if row.pid not in seen and linux.same(row):
+                observed.append(row)
+                seen.add(row.pid)
+        ports = {row["port"] for row in self.child_listeners}
+        if self.port:
+            ports.add(self.port)
+        data = {"trial": self.directory.name, "label": label, "processes": linux.records(observed),
+                "roots": linux.records(roots), "tcp": linux.owned_listeners(observed, ports, all_owners=rows),
+                "unix_inodes": linux.unix(self.socket), "socket_path_exists": self.socket.exists(),
+                "launch_directories": len(self.launch_dirs()), "exit_code": self.exit_code()}
+        if memory:
+            data["memory"] = evidence.memory({row.pid for row in observed})
+        self.run.event("observation", **data)
+        return data
+
+    def logs(self):
+        return evidence.log_tail(self.raw_log, plugin=self.plugin)
+
+    def exit_code(self):
+        if self.process:
+            return self.process.poll()
+        return None
+
+    def child_gone(self):
+        if self.child is None:
+            return False
+        rows = linux.processes()
+        inodes = {item["inode"] for item in self.child_listeners}
+        return (not linux.family(rows, [self.child]) and not any(linux.same(row) for row in self.child_members)
+                and not any(item["inode"] in inodes for item in linux.tcp()))
+
+    def host_gone(self):
+        if self.process:
+            self.process.poll()
+        return (self.host is not None and not linux.same(self.host) and
+                not linux.unix(self.socket) and not any(linux.same(row) for row in self.host_members) and
+                not any(item["inode"] in self.host_listener_inodes for item in linux.tcp()))
+
+    def checked_signal(self, sig):
+        if not self.host_handle:
+            return False
+        args = linux.argv(self.host.pid)
+        expected = str(self.script) if self.comfy else "basalt_bridge.testing"
+        return expected in args[:6] and self.host_handle.send(sig, exact=True)
+
+    def recover(self):
+        # Only an earlier pinned direct child of our trial Runtime can be signalled.
+        if self.child_gone():
+            return True
+        if self.child_handle and self.child_handle.send(signal.SIGTERM, exact=True):
+            self.run.event("recovery_signal", trial=self.directory.name, signal="SIGTERM", pid=self.child.pid)
+        return bool(linux.wait_for(self.child_gone, 25))
+
+    def cleanup(self):
+        if self.host and linux.same(self.host):
+            if self.server["mode"] == "managed":
+                self.track_child()
+            if self.comfy and self.ipc and self.control_started and self.server["mode"] == "managed":
+                try:
+                    self.ask("stop")
+                except (OSError, ValueError, Failed):
+                    self.run.event("cleanup_control_unavailable", trial=self.directory.name)
+            if self.process:
+                if self.comfy:
+                    sent = self.checked_signal(signal.SIGINT)
+                else:
+                    self.process.stdin.close()
+                    if not linux.wait_for(self.host_gone, 1):
+                        self.checked_signal(signal.SIGINT)
+                    sent = True
+                if sent:
+                    linux.wait_for(self.host_gone, 25)
+                if not self.host_gone():
+                    self.run.event("cleanup_host_remaining", trial=self.directory.name)
+                    return False
+            else:
+                self.run.event("cleanup_manual_stop_required", trial=self.directory.name)
+                return False
+        elif (self.process and self.process.poll() is None) or (self.host and not self.host_gone()):
+            return False
+        # An unverified manual launcher can still be running or start later.
+        if self.manual and self.host is None:
+            return False
+        if self.child and not self.child_gone() and not self.recover():
+            self.snapshot("cleanup_remaining")
+            return False
+        if self.child is None and self.launch_dirs():
+            self.snapshot("cleanup_unverified")
+            return False
+        return True
+
+    def close(self):
+        if self.process:
+            for stream in (self.process.stdin, self.process.stdout):
+                if stream:
+                    stream.close()
+        for handle in (self.host_handle, self.child_handle):
+            if handle:
+                handle.close()

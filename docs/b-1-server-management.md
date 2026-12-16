@@ -114,7 +114,48 @@ cd "$B1_ROOT"
 
 ## Gentoo 実機受入
 
-G01–G10 は実機受入まで未判定。PRE の既存 Basalt と ComfyUI を使用し、使用する版を実際のソース SHA と実行環境から記録する。以下の例は実機用の変数 `BASALT_ROOT`、`BASALT_PY`、`COMFY_ROOT`、`HOST_PY`、`MODEL`、`B1_ROOT` が設定済みとする。
+G01–G10 は実機受入まで未判定。PRE の Basalt と ComfyUI、および既存の `.basalt` ファイルを使用する。通常ユーザーで対象 PR のチェックアウトに入り、CPython 3.10 以上と Linux の pidfd が使える端末で実行する。
+
+### 受入ツールで実施
+
+```sh
+cd /absolute/path/to/ComfyUI-Basalt
+umask 077
+B1_SETTINGS=$(mktemp /tmp/b1-settings.XXXXXX.json)
+cp tools/b1_acceptance.example.json "$B1_SETTINGS"
+"${EDITOR:-vi}" "$B1_SETTINGS"
+python3 -B -m tools.b1_acceptance preflight "$B1_SETTINGS"
+python3 -B -m tools.b1_acceptance run "$B1_SETTINGS"
+```
+
+設定ファイルは実効 UID の所有で0600にする。既存ファイルを再利用する場合はコピーを省き、設定を編集する。各パスは絶対パスを指定する。venv の Python は `bin/python` のパスを使う。必要に応じて `gpu`（カード番号）、`max_context`、`kv`、共有可能な `model_revision`、対象コミットの40桁 `expected_sha` を指定する。試験用ポートは既定で自動選択する。固定する場合は1〜65535の異なる整数で、通常ユーザーで bind できるポートを指定する。 `min_available_mib` は試験に進む前に必要な MemAvailable の下限で、モデル本体の推論時メモリ見積もりとは独立する。
+
+既存 ComfyUI の `main.py` だけを私有の一時ディレクトリへコピーし、同じソースツリーから残りのモジュールを読み込む。試験用のベースディレクトリには対象チェックアウトへのカスタムノードリンク1件を置く。暗黙の `extra_model_paths.yaml`、普段のカスタムノード、モデル探索、ワークフロー、キャッシュは試験用ディレクトリと分離する。試験はループバックでのみ待ち受ける。PyTorch・Frontend は既設 Python の配布パッケージを使う。別のローカル Frontend を採用している場合は `frontend_root` を指定できる。必要な場合は `comfy_flags` に `--cpu`、`--lowvram`、`--novram`、`--normalvram`、`--highvram`、`--disable-smart-memory`、`--disable-dynamic-vram` を配列で指定する。普段のコマンドや停止操作のうち共有できる情報は、レビュー時に結果と一緒に伝える。
+
+事前確認はソース SHA、版、Linux・GPU・メモリ、指定ポート、関連プロセスと待受を採取する。GPU・ドライバー・VRAM は `nvidia-smi`、CUDA Toolkit は PATH 上の `nvcc` で確認し、取得できない値は JSON の `null` になる。既存 Basalt が見つかった場合は管理元で資源を確認して再実行する。既存 ComfyUI が見つかった場合は同時実行の余裕を確認して進む。試験ツールで通常サービスを停止しない。
+
+| 操作が必要な箇所 | 端末での操作 |
+| --- | --- |
+| G06 | 前景 ComfyUI の Ctrl+C と同じ SIGINT を試験用ホストだけにツールが送る。利用者が Ctrl+C を押すと受入ツール自身の中断になる。 |
+| G07・CLI | `launch_form: "cli"`。独立した新しいホストの PID にツールが SIGTERM を送り、G06とは別に観測する。 |
+| G07・systemd | `launch_form: "systemd"` と `systemd_unit: "b1-acceptance.service"` を設定。表示される専用ランチャーを別名 user ユニットの `ExecStart=` に指定し、普段と同じ停止方針で起動する。案内に沿って、別端末でその試験ユニットだけに `systemctl --user stop b1-acceptance.service` を実行する。 `systemctl --user show` の MainPID、cgroup と終了ステータスも観測する。 |
+| G07・ラッパー | `launch_form: "wrapper"`。表示される専用ランチャーを試験専用ラッパーの起動先に指定し、普段の方法で起動・停止する。停止の帰属が判定できない場合は保留とし、共有可能な終了コードと監督側ログをレビュー時に添える。 |
+| G08 | Ready 後に表示される試験専用 PID を確認し、進める場合は `KILL` と入力する。試験用 PID の所有・開始時刻・実行ファイルを再照合してから SIGKILL を送る。残留を観測し、別の試験ホストで旧子を引き継がないことを確認してから、所有確認できた試験用 Basalt の回収を試みる。 |
+
+G04 は登録完了が先に起きた試行を記録して保留にする。対象を選んで独立した結果ディレクトリへ再実行できる。
+
+```sh
+python3 -B -m tools.b1_acceptance run "$B1_SETTINGS" --only G04 G07 --output ./b1-results
+python3 -B -m tools.b1_acceptance archive ./b1-results/b1-result-XXXXXXXX
+```
+
+`environment.json`、`report.md`、`results.json`、試験ごとの JSON が結果ディレクトリに作られる。試験別 JSON は操作応答、Runtime ログの構造化項目、プロセスと待受、測定、回収を逐次保存する。終了時に端末へ表示する `b1-result-*.tar.gz` を ChatGPT に添付する。部分実施・Ctrl+C 後にもアーカイブが生成される。ホスト自体の強制終了などで生成されなかった場合は `archive` で取得済みの証跡をまとめる。終了コードは選択した全試験が PASS なら0、FAIL を含む場合は1、保留・未実施または事前確認中断は2、操作中の Ctrl+C は130。 `preflight` は事前確認完了なら0。
+
+生ログ、全コマンドライン、全環境、保護ファイル、鍵は添付用アーカイブの対象外。回収できない場合は試験用作業領域を保持してそのパスを端末に出す。普段のサービスと区別して下記の「終了で残留したとき」に従う。私有の作業領域や生ログは添付せず、PID、開始時刻、セッション、回収結果は共有用 JSON で確認する。
+
+### 受入条件と個別操作の参照
+
+以下の例は実機用の変数 `BASALT_ROOT`、`BASALT_PY`、`COMFY_ROOT`、`HOST_PY`、`MODEL`、`B1_ROOT` が設定済みとする。
 
 ```sh
 git -C "$B1_ROOT" rev-parse HEAD
@@ -177,6 +218,8 @@ python -B -m unittest discover -v
 ```
 
 2026-12-16 JST の Cloud Linux 検証では、R01/R02 反映後に CPython 3.12.14 と 3.13.5 でそれぞれ40件成功、失敗0、skip 0。
+
+受入ツール追加後、同じ Cloud Linux の CPython 3.12.14 と 3.13.5 で製品40件と受入ツール6件を確認した。受入ツールの検証には既存の Basalt ダブル、模擬 ComfyUI と実子プロセスを用い、設定拒否、ポートの非干渉、試験選択・再実行、失敗・中断時の証跡保持、確認済み PID の強制終了・復旧、判定集計、アーカイブ、秘密の除外を検証した。G01–G10 の実機判定は Gentoo 上の証跡で行う。
 
 テストには模擬 HTTP、プロセス操作のダブル、通常終了と競合・回収を検査する Linux の実子プロセスを使用する。GPU、実モデル、ComfyUI、Basalt のインストールはテストに不要。CI は Linux の Python 3.10、3.12、3.13 で同じコマンドを実行する。
 
