@@ -1,6 +1,57 @@
 # B-1 サーバー管理基盤
 
-状態は **Gentoo 実機受入9件 PASS、G07 保留、R04 正式受入**。R03 実装後の回帰受入、B-1 全体の正式受入とマージは保留。製品ノードの登録件数は0件。基準は `b02dd1d576aefd6a96bee7f63458772173ea72a3`。受入条件は [ロードマップ](roadmap.md#b-1-実装対象と境界) に従う。
+**B-1 正式受入済み。** R03・R05 適用後の Gentoo 実機回帰で G01〜G10 がすべて PASS。[PR #2](https://github.com/un-nyapo/ComfyUI-Basalt/pull/2) はマージ待ち。製品ノードの登録件数は0件。受入条件は [ロードマップ](roadmap.md#b-1-実装対象と境界) に従う。
+
+## B-1 正式受入記録
+
+2026-12-16、ユーザーが Gentoo 実機で回帰試験を実施し、ChatGPT による証跡レビューを経て B-1 を正式受入とした。事前確認は成功。本試験は **PASS 10件、FAIL 0件、保留 0件、未実施 0件**。
+
+| 固定点・実機環境 | 確認値 |
+| --- | --- |
+| 対象 PR・実機受入 HEAD | [PR #2](https://github.com/un-nyapo/ComfyUI-Basalt/pull/2)、[`70a23a0dd0804f434583d153ca3f24842a43296a`](https://github.com/un-nyapo/ComfyUI-Basalt/commit/70a23a0dd0804f434583d153ca3f24842a43296a) |
+| 基準 `main` | `b02dd1d576aefd6a96bee7f63458772173ea72a3` |
+| OS・カーネル | Gentoo Linux、`7.3.1-gentoo` |
+| Basalt | 0.7.3、`7bfd9828d1e3884098b591988b09e1d44c4429a0`、Python 3.14.10 |
+| ComfyUI | 0.47.0、`7f20a415bf002e077efb04698fe8e49bf610a01c`、Python 3.13.18、Frontend 1.61.13、PyTorch 2.11.0+cu130 |
+| 試験構成 | CLI で起動、独立した Python 環境、クリーンな対象チェックアウト |
+
+| 証跡 | アーカイブ名 | SHA-256 |
+| --- | --- | --- |
+| 本試験 G01〜G10 | `b1-result-vamkrlbi.tar.gz` | `a5e7d6669eb195b484845c75af426a2fe4188ed8acbe535e1dfe5860b8a4e38e` |
+| 起動途中の SIGTERM 補足観測 | `b1-result-yw2vdnc6.tar.gz` | `1b3e5fa847d75075429660b3259587d6f19c35ddfdfc4706c1bb24257d6b937c` |
+
+### 本試験 G01〜G10
+
+| 項目 | 判定 | 実機での確認 |
+| --- | --- | --- |
+| G01 | PASS | ComfyUI 起動・ノード一覧照会で Basalt の新規待受がなく、Python 環境も独立。 |
+| G02 | PASS | 無認証は401、正しい鍵で Ready、モデルは `Unloaded`。同一構成の PID・世代・ポートを再利用。初回起動3.433秒、再利用0.081秒。 |
+| G03 | PASS | 固定ポートの競合は `port`、auto は別ポートで Ready。管理外サービスの PID・待受・応答を維持。 |
+| G04 | PASS | 明示停止後も ComfyUI は応答。登録中の停止では旧起動要求が `cancelled` となり、最終状態は `Stopped`。 |
+| G05 | PASS | 単体 Python は EOF で終了コード `0`。`atexit` で `Stopping`、`Stopped` を記録し、残留なし。 |
+| G06 | PASS | 実 ComfyUI への SIGINT で通常終了。Runtime の停止と Basalt・TCP・UNIX 待受の終了を確認。 |
+| G07 | PASS | Ready の CLI ホストが SIGTERM で終了（`-15`）。監督自身が Basalt を停止・回収し、監督と試験用待受も終了。 |
+| G08 | PASS | ホスト単体の SIGKILL（`-9`）後、既定設定では監督自身が自動回収。`stop_on_exit=false` では Basalt が継続稼働し、新規 Runtime は旧子を引き継がず非干渉を維持。残留した試験用 Basalt は受入ツールが所有を再確認して回収。 |
+| G09 | PASS | 試験用の独立 Basalt に対する External 読取は Ready。認証異常は `authentication`、接続異常は `unreachable`、停止拒否は `permission`。サーバーの PID・モデル・設定を維持。 |
+| G10 | PASS | 無効な Python、ホストと同一の Python 環境、無効モデルはいずれも `config`。正常設定に戻すと Ready に達し、停止・回収も成功。 |
+
+### 起動途中の SIGTERM 補足観測
+
+別試行で Runtime が `Starting`、モデルが `Registering` の間に試験ホストへ SIGTERM を送り、終了コード `-15` と監督自身による回収を確認した。補足アーカイブの G07 は観測専用手順に従い「保留」と表示される。本試験の G07 は Ready からの停止を対象に PASS と判定した。[補足観測手順](b-1-r03-implementation.md#起動途中の-sigterm-補足観測)
+
+本試験の G07、G08 の既定設定、補足観測では、監督の結果がいずれも `cause=host_exit`、`released=true`、`term_sent=true`、`kill_sent=false` で、受入ツールによる救済シグナルの送信は0件だった。本試験と補足観測の全試行で最終回収と試験ディレクトリ削除が成功した。本試験では起動前・Ready・停止後の RAM と VRAM を記録した。監督の RSS は観測時に約22 MiB で、GPU Compute プロセスへの登録と GPU デバイスの利用はいずれも検出されなかった。
+
+### レビュー指摘の完了記録
+
+| 指摘 | レビュー・検証 | 受入状態 |
+| --- | --- | --- |
+| R01 管理外待受との所有判定 | B-1 コードレビュー PASS。旧 inode の残留、停止直後のポート再利用と管理外待受への非干渉を GPU 不要テストで確認。 | 対応済み。G03・G04 の実機回帰 PASS。 |
+| R02 専用 Python の検証 | B-1 コードレビュー PASS。同一環境の拒否と、基底実行ファイルを共有する独立 venv の許可を GPU 不要テストで確認。 | 対応済み。G01・G10 の実機回帰 PASS。 |
+| R03 Managed の終了連動 | 設計レビュー承認済みの案Bを実装。起動許可前後、監督喪失、世代・所有・回収を GPU 不要テストで検証。 | G07・G08 の実機回帰 PASS。起動途中の SIGTERM でも監督自身の回収を観測。 |
+| R04 強制終了の観測・回収 | 終了判定、失敗時の証跡と所有確認済みの回収経路を修正し、回帰テスト5件で確認。 | 当時の正式受入を維持。R03・R05 適用後も G08〜G10 が PASS。 |
+| R05 停止と起動公開の競合・高い FD 番号 | R03 実装レビューの2指摘に対応。決定的な同期と FD 1100超を使う GPU 不要テストで修正を確認。 | G04 の登録中停止を含め実機回帰 PASS。高い FD 番号の検証は自動テストで実施。 |
+
+実機受入 HEAD では Cloud の CPython 3.12.14 と 3.13.5 で GPU 不要テストがそれぞれ70件成功し、GitHub Actions の push・pull request 各3ジョブ、合計6ジョブが成功した。[自動テストと CI](b-1-r03-implementation.md#r05-の修正と検証) · [第1回の FAIL・保留と R04 再試験の履歴](b-1-r03-r04.md)
 
 ## 実装と設定
 
@@ -115,7 +166,7 @@ cd "$B1_ROOT"
 
 ## Gentoo 実機受入
 
-G01–G06 は第1回で PASS、R04 の再試験で G08–G10 が PASS。G07 は保留。証跡は [R04 の正式受入](b-1-r03-r04.md#r04-の正式受入)、新しい Runtime の回帰受入は [R03 実装記録](b-1-r03-implementation.md#実機回帰受入) を参照。PRE の Basalt と ComfyUI、および既存の `.basalt` ファイルを使用する。通常ユーザーで対象 PR のチェックアウトに入り、CPython 3.10 以上と Linux の pidfd が使える端末で実行する。
+合否と対象 SHA は [B-1 正式受入記録](#b-1-正式受入記録) を参照。再試験には既存の Basalt、ComfyUI および有効な `.basalt` ファイルを使用する。通常ユーザーで対象のチェックアウトに入り、CPython 3.10 以上と Linux の pidfd が使える端末で実行する。[R03 実装後の回帰受入手順](b-1-r03-implementation.md#実機回帰受入)
 
 ### 受入ツールで実施
 
@@ -237,7 +288,7 @@ R04 では終了コードの取得遅延・不一致、UNIX ソケット観測�
 | C18 | `.github/workflows/b-1-tests.yml` の GPU 不要 CI。公開 HEAD のチェック結果は PR に記録する。 |
 | HTTP 回帰 | `test_http` のリダイレクト、プロキシと環境の無効化、過大・不正応答、ヘッダー／本文の部分送信、DNS 期限。 |
 
-調査した上流ソースと今回追加で実行した確認は [上流調査のB-1追記](upstream-compatibility.md#b-1での追加確認) を参照。実機ではネイティブ Basalt のプロセスツリー、ライブラリ探索、登録時の GPU と RAM、ComfyUI の通常終了と採用方式の停止を確認する。G06 と G07 の第1回結果は [B-1 第1回実機受入の調査と対応](b-1-r03-r04.md) を参照。
+上流ソースと調査時の確認は [上流調査のB-1追記](upstream-compatibility.md#b-1での追加確認) を参照。R03・R05 の自動テストと実機検証は [R03 実装記録](b-1-r03-implementation.md) と [B-1 正式受入記録](#b-1-正式受入記録) に記載した。
 
 ## B-2 から使う入口
 

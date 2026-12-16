@@ -1,6 +1,6 @@
 # B-1 R03 Managed 終了監督の実装記録
 
-開始 HEAD は `2d7279f3edf880e96210f03795a034a615356dba`。承認済みの案Bを実装した。過去の実機9件 PASS と R04 正式受入は、それぞれの実施 HEAD に紐づく。本実装の Gentoo 回帰受入と G07 の判定は実機試験後に行う。 [承認設計](b-1-r03-design.md) · [実機結果の履歴](b-1-r03-r04.md#r04-の正式受入)
+開始 HEAD は `2d7279f3edf880e96210f03795a034a615356dba`。承認済みの案Bを実装し、R05 の修正を反映した `70a23a0dd0804f434583d153ca3f24842a43296a` で Gentoo 実機回帰を完了した。G07 を含む全10件が PASS。R04 の正式受入と過去の結果はそれぞれの実施 HEAD に紐づく。[承認設計](b-1-r03-design.md) · [B-1 正式受入記録](b-1-server-management.md#b-1-正式受入記録) · [実機結果の履歴](b-1-r03-r04.md#r04-の正式受入)
 
 ## 所有と起動
 
@@ -17,7 +17,7 @@
 
 ## GPU 不要の検証
 
-`python -B -m unittest discover -v` に R03 の失敗注入・実子テストを追加した。許可前後の監督喪失、ホストの起動途中の SIGKILL、FD の個数・種別・対象・試行の不一致と切断、停止と起動の競合、失効済みの試行からの通知、停止の重複、共有 inode、プロセス・スレッド・FD・保護ファイルの解放、明示停止のみの経路を確認する。模擬 ComfyUI・Basalt で G01〜G10 の入口と証跡を通し、G07・G08 では監督自身の回収と試験ツールによる復旧を個別に記録できることを確認した。模擬試験の GPU 使用状況は観測の置き換えであり、実機の GPU 使用量は回帰受入で測る。
+`python -B -m unittest discover -v` に R03 の失敗注入・実子テストを追加した。許可前後の監督喪失、ホストの起動途中の SIGKILL、FD の個数・種別・対象・試行の不一致と切断、停止と起動の競合、失効済みの試行からの通知、停止の重複、共有 inode、プロセス・スレッド・FD・保護ファイルの解放、明示停止のみの経路を確認する。模擬 ComfyUI・Basalt で G01〜G10 の入口と証跡を通し、G07・G08 では監督自身の回収と試験ツールによる復旧を個別に記録できることを確認した。実測の RAM・VRAM と監督の GPU 使用の観測は [B-1 正式受入記録](b-1-server-management.md#起動途中の-sigterm-補足観測) を参照。
 
 ## R05 の修正と検証
 
@@ -27,9 +27,13 @@
 - 監督 IPC のハンドシェイク、exec の完了確認、監督側のイベント待機に `poll()` を使う。期限、取消、EOF、ホスト pidfd の通知、異常 FD の扱いを維持する。高い FD 番号をホストと監督に割り当て、Ready、状態照会、停止、監督と保護ファイルの回収まで検証する。
 - 回帰テストは同期イベントで生成直後・許可直前の停止を再現する。待機子への pidfd 引渡し前にホストへ SIGTERM を送る試行では、Basalt が実行されず、監督と起動用ファイルが回収されることを GPU 不要の実子テストで確認した。Cloud の CPython 3.12.14 と 3.13.5 で既存65件と追加5件がそれぞれ成功した。
 
+実機受入 HEAD `70a23a0dd0804f434583d153ca3f24842a43296a` の GitHub Actions は Linux / Python 3.10、3.12、3.13 で push と pull request の各3ジョブ、合計6ジョブが成功した。[push の実行記録](https://github.com/un-nyapo/ComfyUI-Basalt/actions/runs/49817759972) · [pull request の実行記録](https://github.com/un-nyapo/ComfyUI-Basalt/actions/runs/49817773638)
+
 ## 実機回帰受入
 
-公開 HEAD をチェックアウトし、`expected_sha` を使っている場合は更新する。前回の設定を再利用し、事前確認と G01〜G10 を通常ユーザーで実行する。
+2026-12-16 の Gentoo 実機回帰は全10件 PASS。[B-1 正式受入記録](b-1-server-management.md#b-1-正式受入記録)
+
+再試験では対象コミットをチェックアウトし、`expected_sha` を使っている場合はそのコミットに合わせる。前回の設定を再利用し、事前確認と G01〜G10 を通常ユーザーで実行する。
 
 ```sh
 python3 -B -m tools.b1_acceptance preflight "$B1_SETTINGS" --output ./b1-results-r03
@@ -96,4 +100,4 @@ raise SystemExit(main())
 PYTHON
 ```
 
-成功時も補足観測のため `report.md` は保留、終了コードは2になる。出力されたアーカイブの `G07.json` で、`supplementary_startup_sigterm`、登録中の状態、ホスト終了コード `-15`、`supervisor_recovery` の `cause=host_exit` と `released=true`、停止後の待受・プロセス・保護ファイルの消失を確認する。Ready 先行や PID 照合不能を捕捉成功に含めず、試験ツールの事後救済は回収結果と区別する。Cloud の模擬 ComfyUI・Basalt では、この手順で上記の状態と監督自身の回収、および救済シグナルが送られなかったことを確認した。Gentoo 実機では未実施。
+成功時も補足観測のため `report.md` は保留、終了コードは2になる。出力されたアーカイブの `G07.json` で、`supplementary_startup_sigterm`、登録中の状態、ホスト終了コード `-15`、`supervisor_recovery` の `cause=host_exit` と `released=true`、停止後の待受・プロセス・保護ファイルの消失を確認する。Ready 先行や PID 照合不能を捕捉成功に含めず、試験ツールの事後救済は回収結果と区別する。Cloud の模擬試験と Gentoo 実機の両方で、登録中の SIGTERM と監督自身による回収、救済シグナル送信なしを確認した。[Gentoo の補足観測結果](b-1-server-management.md#起動途中の-sigterm-補足観測)

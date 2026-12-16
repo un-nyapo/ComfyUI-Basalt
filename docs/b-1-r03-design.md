@@ -1,6 +1,8 @@
 # B-1 R03 Managed Basalt の終了連動設計
 
-**承認済み設計（案B）。** [R03 実装と回帰受入手順](b-1-r03-implementation.md)。 対象は [PR #2](https://github.com/un-nyapo/ComfyUI-Basalt/pull/2)、設計基準は `36b55d51cfdbf920b7472f8d36396261fbc3865d`。第1回 G07 では ComfyUI が SIGTERM で終了し、Basalt と待受が残った。G06 の通常終了では Runtime の停止が機能している。R04 は再試験を正式受入済みで、累計9件 PASS、G07 保留。 [実機結果と先行調査](b-1-r03-r04.md)
+**承認済み設計（案B）。** 対象は [PR #2](https://github.com/un-nyapo/ComfyUI-Basalt/pull/2)、設計基準は `36b55d51cfdbf920b7472f8d36396261fbc3865d`。第1回 G07 では ComfyUI が SIGTERM で終了し、Basalt と待受が残った。G06 の通常終了では Runtime の停止が機能していた。設計時点では R04 再試験までの累計9件 PASS、G07 保留だった。[実機結果と先行調査](b-1-r03-r04.md)
+
+案Bの実装と R05 修正後、Gentoo で G01〜G10 が PASS し、B-1 を正式受入とした。[R03 実装と回帰受入手順](b-1-r03-implementation.md) · [B-1 正式受入記録](b-1-server-management.md#b-1-正式受入記録)
 
 ## 推奨と適用範囲
 

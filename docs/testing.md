@@ -9,7 +9,7 @@
 | ユーザー実機での受入 | 対象コミットと機器上の測定、再現手順、および項目ごとのPASS、FAIL、未実施または保留。 |
 | PRE | 既報のBasalt単体データ。[事前実機検証記録](preflight.md)を参照。 |
 
-B-0Eでは[上流のソースと一部CPU試験](upstream-compatibility.md#b-0eの実行確認)および文書を確認した。ComfyUI実行、ブラウザUI、Gentoo/GPU統合は後続工程の検証項目。
+B-0E では上流ソースと一部の CPU 試験および文書を確認した。B-1 では実 ComfyUI と Basalt のサーバー管理を Gentoo で検証し、G01〜G10 を正式受入とした。ブラウザ UI と生成を含む GPU 統合は各対象工程で検証する。[B-0E の実行確認](upstream-compatibility.md#b-0eの実行確認) · [B-1 正式受入記録](b-1-server-management.md#b-1-正式受入記録)
 
 ## GPU不要の試験
 
@@ -24,7 +24,7 @@ B-1のケースは[ロードマップ](roadmap.md#b-1-gpu不要の自動テス�
 
 ## Gentoo実機での統合受入
 
-B-1の手順は[ロードマップ](roadmap.md#b-1-gentoo実機受入)を参照。[終了経路ごとの判定](roadmap.md#終了経路ごとの判定)に沿い、Runtimeの明示停止とPythonの通常終了の結果はそれぞれ記録する。実際のComfyUIの通常終了と採用起動形態の停止経路は、ComfyUIプロセス内で起動・管理したBasaltの終了を実機で確認してPASSとする。
+B-1 の実機再試験は、終了経路ごとに Runtime の明示停止、Python の通常終了、実 ComfyUI の通常終了、採用する起動形態での停止と強制終了を記録する。監督自身の回収と試験ツールによる復旧は個別に判定・記録する。[実機受入条件](roadmap.md#b-1-gentoo実機受入) · [受入ツールの手順](b-1-server-management.md#受入ツールで実施)
 
 B-2の共有GPU実機受入は、ComfyUI標準の直列ワークフロー実行（同時実行数1）を基本とする。並行実行の安全性は別途検証し、正式対応の記載は安全性を確認した構成に限る。以下はB-2以降、段階ごとにワークフローまたはRuntime入口を固定して検証する。記載項目は現在未実施。
 
