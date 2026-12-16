@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from tests.support import ROOT, Installation, http_server, write_json
 from tools.b1_acceptance import checks, evidence, linux
 from tools.b1_acceptance.__main__ import Run
-from tools.b1_acceptance.trial import Held, settings
+from tools.b1_acceptance.trial import Held, Trial, settings
 
 _SENTINEL = "DO_NOT_ARCHIVE_FAKE_KEY_671f"
 _COMFY = r"""
@@ -105,6 +106,7 @@ class AcceptanceToolTests(unittest.TestCase):
             write_json(self.config, {**self.values, "comfy_port": port})
             outcome = self.driver("run", self.config, "--only", "G01", "--output", self.root / "out")
             self.assertEqual(outcome.returncode, 2, outcome.stderr)
+            self.assertNotIn("事前確認 成功", outcome.stdout)
             self.assertEqual(requests, [])
             directory = next((self.root / "out").glob("b1-result-*/environment.json"))
             info = json.loads(directory.read_text())
@@ -179,3 +181,155 @@ class AcceptanceToolTests(unittest.TestCase):
             linux.Owned(replace(identity, start_ticks=identity.start_ticks + 1))
         with self.assertRaises(ProcessLookupError):
             linux.Owned(replace(identity, uid=os.geteuid() + 1))
+
+    def test_preflight_success_is_explicit_in_terminal_and_report(self):
+        outcome = self.driver("preflight", self.config, "--output", self.root / "out")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertIn("事前確認 成功", outcome.stdout)
+        directory, = (self.root / "out").glob("b1-result-*/report.md")
+        self.assertIn("事前確認 **成功**", directory.read_text())
+        info = json.loads(directory.with_name("environment.json").read_text())
+        self.assertEqual(info["preflight"], "完了")
+
+    def test_g08_waits_for_popen_after_pidfd_exit(self):
+        run = self.setup_run("G08")
+        run.interactive = True
+        actual_exit_code = Trial.exit_code
+        delayed = []
+
+        def exit_code(trial):
+            code = actual_exit_code(trial)
+            if trial.directory.name == "t01" and code == -signal.SIGKILL and not delayed:
+                delayed.append(code)
+                return None
+            return code
+
+        with patch.object(checks, "confirm", return_value=True), patch.object(Trial, "exit_code", exit_code):
+            run.tests(["G08"])
+        self.assertEqual(delayed, [-signal.SIGKILL])
+        self.assertFalse(run.cleanup_blocked)
+        self.assertEqual(run.report.results["G08"]["status"], "保留")
+        events = json.loads((run.report.directory / "G08.json").read_text())
+        forced = next(row for row in events if row.get("label") == "after_sigkill")
+        self.assertIs(forced["host_alive"], False)
+        self.assertEqual(forced["exit_code"], -signal.SIGKILL)
+        self.assertTrue(forced["socket_path_exists"])
+        self.assertTrue(any(row.get("label") == "fresh_runtime_no_adoption" for row in events))
+
+    def test_g08_bad_exit_code_retains_failure_and_recovers_pinned_basalt(self):
+        run = self.setup_run("G08", "G09")
+        run.interactive = True
+        actual_exit_code = Trial.exit_code
+
+        def exit_code(trial):
+            code = actual_exit_code(trial)
+            return 0 if trial.directory.name == "t01" and code == -signal.SIGKILL else code
+
+        with patch.object(checks, "confirm", return_value=True), patch.object(Trial, "exit_code", exit_code):
+            run.tests(["G08", "G09"])
+        self.assertEqual(run.report.results["G08"]["status"], "FAIL")
+        self.assertEqual(run.report.results["G09"]["status"], "保留")
+        self.assertFalse(run.cleanup_blocked)
+        events = json.loads((run.report.directory / "G08.json").read_text())
+        signal_event = next(row for row in events if row["event"] == "host_signal")
+        forced = next(row for row in events if row.get("label") == "after_sigkill")
+        self.assertTrue(signal_event["sent"])
+        self.assertIs(forced["host_alive"], False)
+        self.assertEqual(forced["exit_code"], 0)
+        self.assertIs(forced["basalt_alive"], True)
+        recovery = next(row for row in events if row["event"] == "recovery_signal")
+        self.assertEqual(recovery["pid"], forced["basalt_pid"])
+        self.assertTrue(recovery["sent"])
+        self.assertTrue(next(row for row in events if row["event"] == "recovery_result")["released"])
+
+    def test_g08_unix_observation_failure_does_not_block_owned_basalt_recovery(self):
+        run = self.setup_run("G08", "G09")
+        run.interactive = True
+        actual_signal = Trial.checked_signal
+        actual_unix = linux.unix
+        forced_sockets = set()
+
+        def checked_signal(trial, sig):
+            sent = actual_signal(trial, sig)
+            if sent and sig == signal.SIGKILL:
+                forced_sockets.add(trial.socket)
+            return sent
+
+        def unix(path):
+            if path in forced_sockets:
+                raise PermissionError("DO_NOT_ARCHIVE_FAKE_KEY_671f")
+            return actual_unix(path)
+
+        with http_server(lambda *_: (200, {}, {})) as (port, requests):
+            with (patch.object(checks, "confirm", return_value=True),
+                  patch.object(Trial, "checked_signal", checked_signal), patch.object(linux, "unix", unix)):
+                run.tests(["G08", "G09"])
+            self.assertEqual(requests, [])
+            with socket.create_connection((linux.LOOPBACK, port), timeout=2):
+                pass
+        self.assertTrue(run.cleanup_blocked)
+        self.assertEqual(run.report.results["G08"]["status"], "保留")
+        self.assertEqual(run.report.results["G09"]["status"], "未実施")
+        with tarfile.open(evidence.archive(run.report.directory)) as bundle:
+            source = next(item for item in bundle if item.name.endswith("/G08.json"))
+            raw = bundle.extractfile(source).read().decode()
+        self.assertNotIn(_SENTINEL, raw)
+        events = json.loads(raw)
+        forced = next(row for row in events if row.get("label") == "after_sigkill")
+        self.assertIs(forced["host_alive"], False)
+        self.assertEqual(forced["exit_code"], -signal.SIGKILL)
+        self.assertIsNone(forced["unix_inodes"])
+        self.assertEqual(forced["errors"]["unix_inodes"]["type"], "PermissionError")
+        self.assertEqual(forced["same_session_processes"], [])
+        self.assertTrue(forced["socket_path_exists"])
+        self.assertTrue(any(row["recorded_basalt"] for row in forced["tcp_listeners"]))
+        recovered = next(row for row in events if row.get("label") == "after_cleanup")
+        self.assertIs(recovered["basalt_alive"], False)
+        self.assertFalse(any(row["recorded_basalt"] for row in recovered["tcp_listeners"]))
+
+    def test_g08_host_session_and_tcp_residual_do_not_block_owned_basalt_recovery(self):
+        run = self.setup_run("G08")
+        run.interactive = True
+        source = Path(self.values["comfy_root"]) / "main.py"
+        release = self.root / "release-listener"
+        helper = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "import time\n"
+            "deadline = time.monotonic() + 60\n"
+            "while not Path(sys.argv[2]).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+            "os.close(int(sys.argv[1]))\n"
+        )
+        spawn = (
+            "    if Path(__file__).parent.name == 't01':\n"
+            "        import subprocess\n"
+            "        fd = server.fileno()\n"
+            f"        subprocess.Popen([sys.executable, '-B', '-c', {helper!r}, str(fd), {str(release)!r}],\n"
+            "                         pass_fds=(fd,))\n"
+        )
+        anchor = "with HTTPServer((args.listen, args.port), Handler) as server:\n"
+        source.write_text(_COMFY.replace(anchor, anchor + spawn))
+        listener = None
+        try:
+            with patch.object(checks, "confirm", return_value=True):
+                run.tests(["G08"])
+            events = json.loads((run.report.directory / "G08.json").read_text())
+            forced = next(row for row in events if row.get("label") == "after_sigkill")
+            recovered = next(row for row in events if row.get("label") == "after_cleanup" and row["trial"] == "t01")
+            self.assertIs(forced["host_alive"], False)
+            self.assertEqual(forced["exit_code"], -signal.SIGKILL)
+            self.assertTrue(forced["same_session_processes"])
+            self.assertTrue(any(row["recorded_host"] for row in forced["tcp_listeners"]))
+            self.assertTrue(any(row.get("label") == "fresh_runtime_no_adoption" for row in events))
+            self.assertIs(recovered["basalt_alive"], False)
+            self.assertTrue(recovered["same_session_processes"])
+            listener = next((row for row in recovered["tcp_listeners"] if row["recorded_host"]), None)
+            self.assertIsNotNone(listener)
+            self.assertNotIn(recovered["basalt_pid"], {row["pid"] for row in recovered["same_session_processes"]})
+            self.assertTrue(run.cleanup_blocked)
+            self.assertEqual(run.report.results["G08"]["status"], "保留")
+        finally:
+            release.touch()
+            if listener:
+                linux.wait_for(lambda: all(row["inode"] != listener["inode"] for row in linux.tcp()), 3)

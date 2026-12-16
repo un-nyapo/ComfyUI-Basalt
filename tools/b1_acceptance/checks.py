@@ -221,7 +221,7 @@ def g05(run):
         ready(trial)
         started = time.monotonic()
         trial.process.stdin.close()
-        require(linux.wait_for(trial.host_gone, 35), "単体 Python が EOF で終了しませんでした")
+        require(linux.wait_for(trial.host_released, 35), "単体 Python が EOF で終了しませんでした")
         run.event("host_stop", trigger="EOF", seconds=round(time.monotonic() - started, 3))
         trial.snapshot("after_eof")
         require(trial.exit_code() == 0, "単体 Python の通常終了コードが 0 ではありません")
@@ -237,7 +237,7 @@ def g06(run):
         ready(trial)
         started = time.monotonic()
         require(trial.checked_signal(signal.SIGINT), "試験 ComfyUI に SIGINT を安全に送信できません")
-        require(linux.wait_for(trial.host_gone, 35), "ComfyUI が SIGINT で通常終了しませんでした")
+        require(linux.wait_for(trial.host_released, 35), "ComfyUI が SIGINT で通常終了しませんでした")
         run.event("host_stop", trigger="foreground_SIGINT", seconds=round(time.monotonic() - started, 3))
         trial.snapshot("after_sigint")
         require(trial.exit_code() == 0, "ComfyUI 通常終了の終了コードを確認できません")
@@ -287,7 +287,7 @@ def g07(run):
                 raise Held("普段の停止操作の確認待ちです")
         else:
             require(trial.checked_signal(signal.SIGTERM), "試験 ComfyUI に SIGTERM を安全に送信できません")
-        exited = linux.wait_for(trial.host_gone, 35)
+        exited = linux.wait_for(trial.host_released, 35)
         run.event("host_stop", trigger=run.conf["launch_form"] if manual else "SIGTERM",
                   seconds=round(time.monotonic() - started, 3))
         trial.snapshot("after_adopted_stop")
@@ -324,10 +324,26 @@ def g08(run):
         if not confirm(f"試験専用 ComfyUI PID {old.host.pid} だけを SIGKILL します。", "KILL"):
             raise Held("強制終了が承認されませんでした")
         started = time.monotonic()
-        require(old.checked_signal(signal.SIGKILL), "試験 ComfyUI の所有・開始時刻・実行ファイルを再確認できません")
-        require(linux.wait_for(old.host_gone, 10) and old.exit_code() == -signal.SIGKILL,
-                "試験 ComfyUI の SIGKILL 終了を確認できません")
-        run.event("host_stop", trigger="SIGKILL", seconds=round(time.monotonic() - started, 3))
+        sent = None
+        failure = None
+        try:
+            try:
+                sent = old.checked_signal(signal.SIGKILL)
+            except OSError as error:
+                failure = {"type": type(error).__name__, "errno": error.errno}
+            finally:
+                run.event("host_signal", trial=old.directory.name, signal="SIGKILL",
+                          pid=old.host.pid, sent=sent, error=failure)
+            if sent:
+                linux.wait_for(old.host_reaped, 10)
+        finally:
+            stop = old.observe_host_exit("after_sigkill")
+            run.event("host_stop", trigger="SIGKILL", seconds=round(time.monotonic() - started, 3))
+        require(sent is True, "試験 ComfyUI への SIGKILL 送信を確認できません")
+        require(stop["host_alive"] is False, "試験 ComfyUI 本体の終了を確認できません")
+        require(stop["exit_code"] == -signal.SIGKILL, "試験 ComfyUI の終了コード -SIGKILL を確認できません")
+        if stop["errors"]:
+            raise Held("強制終了後の残留観測に失敗しました。項目別の証跡を保存しました")
         before = old.snapshot("residual_before_restart")
         with run.trial(port=run.available("comfy_port")) as new:
             new.start()
@@ -343,12 +359,6 @@ def g08(run):
             if active_before - active_after or sockets_before != sockets_after:
                 raise Held("再起動中に旧プロセスの状態が変わり、比較結果を確定できません")
             require(not new.launch_dirs(), "再起動後の読取・停止が新しい Basalt を生成しました")
-        recovered = old.recover()
-        # Keep snapshots before Trial cleanup removes private files and the stale socket pathname.
-        old.snapshot("recovery_after_sigterm")
-        run.event("recovery_result", released=recovered)
-        if not recovered:
-            raise Held("残留した試験用 PID の安全な回収を確認できません")
     return "SIGKILL、残留観測、新規 Runtime の非引継ぎ、試験専用の復旧"
 
 

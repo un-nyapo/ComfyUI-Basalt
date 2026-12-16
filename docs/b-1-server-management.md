@@ -114,7 +114,7 @@ cd "$B1_ROOT"
 
 ## Gentoo 実機受入
 
-G01–G10 は実機受入まで未判定。PRE の Basalt と ComfyUI、および既存の `.basalt` ファイルを使用する。通常ユーザーで対象 PR のチェックアウトに入り、CPython 3.10 以上と Linux の pidfd が使える端末で実行する。
+第1回の実機受入では G01–G06 は PASS、G07 は保留、G08 は FAIL、G09・G10 は未実施。実機証跡に基づく原因調査と選択再試験の手順は [B-1 第1回実機受入の調査と対応](b-1-r03-r04.md) を参照。PRE の Basalt と ComfyUI、および既存の `.basalt` ファイルを使用する。通常ユーザーで対象 PR のチェックアウトに入り、CPython 3.10 以上と Linux の pidfd が使える端末で実行する。
 
 ### 受入ツールで実施
 
@@ -132,7 +132,7 @@ python3 -B -m tools.b1_acceptance run "$B1_SETTINGS"
 
 既存 ComfyUI の `main.py` だけを私有の一時ディレクトリへコピーし、同じソースツリーから残りのモジュールを読み込む。試験用のベースディレクトリには対象チェックアウトへのカスタムノードリンク1件を置く。暗黙の `extra_model_paths.yaml`、普段のカスタムノード、モデル探索、ワークフロー、キャッシュは試験用ディレクトリと分離する。試験はループバックでのみ待ち受ける。PyTorch・Frontend は既設 Python の配布パッケージを使う。別のローカル Frontend を採用している場合は `frontend_root` を指定できる。必要な場合は `comfy_flags` に `--cpu`、`--lowvram`、`--novram`、`--normalvram`、`--highvram`、`--disable-smart-memory`、`--disable-dynamic-vram` を配列で指定する。普段のコマンドや停止操作のうち共有できる情報は、レビュー時に結果と一緒に伝える。
 
-事前確認はソース SHA、版、Linux・GPU・メモリ、指定ポート、関連プロセスと待受を採取する。GPU・ドライバー・VRAM は `nvidia-smi`、CUDA Toolkit は PATH 上の `nvcc` で確認し、取得できない値は JSON の `null` になる。既存 Basalt が見つかった場合は管理元で資源を確認して再実行する。既存 ComfyUI が見つかった場合は同時実行の余裕を確認して進む。試験ツールで通常サービスを停止しない。
+事前確認はソース SHA、版、Linux・GPU・メモリ、指定ポート、関連プロセスと待受を採取する。成功すると端末と `report.md` に「事前確認 成功」を表示する。GPU・ドライバー・VRAM は `nvidia-smi`、CUDA Toolkit は PATH 上の `nvcc` で確認し、取得できない値は JSON の `null` になる。既存 Basalt が見つかった場合は管理元で資源を確認して再実行する。既存 ComfyUI が見つかった場合は同時実行の余裕を確認して進む。試験ツールで通常サービスを停止しない。
 
 | 操作が必要な箇所 | 端末での操作 |
 | --- | --- |
@@ -140,7 +140,7 @@ python3 -B -m tools.b1_acceptance run "$B1_SETTINGS"
 | G07・CLI | `launch_form: "cli"`。独立した新しいホストの PID にツールが SIGTERM を送り、G06とは別に観測する。 |
 | G07・systemd | `launch_form: "systemd"` と `systemd_unit: "b1-acceptance.service"` を設定。表示される専用ランチャーを別名 user ユニットの `ExecStart=` に指定し、普段と同じ停止方針で起動する。案内に沿って、別端末でその試験ユニットだけに `systemctl --user stop b1-acceptance.service` を実行する。 `systemctl --user show` の MainPID、cgroup と終了ステータスも観測する。 |
 | G07・ラッパー | `launch_form: "wrapper"`。表示される専用ランチャーを試験専用ラッパーの起動先に指定し、普段の方法で起動・停止する。停止の帰属が判定できない場合は保留とし、共有可能な終了コードと監督側ログをレビュー時に添える。 |
-| G08 | Ready 後に表示される試験専用 PID を確認し、進める場合は `KILL` と入力する。試験用 PID の所有・開始時刻・実行ファイルを再照合してから SIGKILL を送る。残留を観測し、別の試験ホストで旧子を引き継がないことを確認してから、所有確認できた試験用 Basalt の回収を試みる。 |
+| G08 | Ready 後に表示される試験専用 PID を確認し、進める場合は `KILL` と入力する。試験用 PID の所有・開始時刻・実行ファイルを再照合してから SIGKILL を送る。終了コードと残留を個別に観測し、別の試験ホストで旧子を引き継がないことを確認する。観測や判定の失敗時も、ホストの終了を確認できれば、所有確認済みの試験用 Basalt の回収を試みる。 |
 
 G04 は登録完了が先に起きた試行を記録して保留にする。対象を選んで独立した結果ディレクトリへ再実行できる。
 
@@ -221,6 +221,8 @@ python -B -m unittest discover -v
 
 受入ツール追加後、同じ Cloud Linux の CPython 3.12.14 と 3.13.5 で製品40件と受入ツール6件を確認した。受入ツールの検証には既存の Basalt ダブル、模擬 ComfyUI と実子プロセスを用い、設定拒否、ポートの非干渉、試験選択・再実行、失敗・中断時の証跡保持、確認済み PID の強制終了・復旧、判定集計、アーカイブ、秘密の除外を検証した。G01–G10 の実機判定は Gentoo 上の証跡で行う。
 
+R04 では終了コードの取得遅延・不一致、UNIX ソケット観測エラー、同一セッションと TCP リスナーの残留、事前確認成功の表示に対する回帰テスト5件を追加した。
+
 テストには模擬 HTTP、プロセス操作のダブル、通常終了と競合・回収を検査する Linux の実子プロセスを使用する。GPU、実モデル、ComfyUI、Basalt のインストールはテストに不要。CI は Linux の Python 3.10、3.12、3.13 で同じコマンドを実行する。
 
 | 条件 | 検証箇所 |
@@ -234,7 +236,7 @@ python -B -m unittest discover -v
 | C18 | `.github/workflows/b-1-tests.yml` の GPU 不要 CI。公開 HEAD のチェック結果は PR に記録する。 |
 | HTTP 回帰 | `test_http` のリダイレクト、プロキシと環境の無効化、過大・不正応答、ヘッダー／本文の部分送信、DNS 期限。 |
 
-調査した上流ソースと今回追加で実行した確認は [上流調査のB-1追記](upstream-compatibility.md#b-1での追加確認) を参照。実機ではネイティブ Basalt のプロセスツリー、ライブラリ探索、登録時の GPU と RAM、ComfyUI の通常終了と採用方式の停止を確認する。特に G06 と G07 は Gentoo 上の実際の ComfyUI で検証するまで未判定。
+調査した上流ソースと今回追加で実行した確認は [上流調査のB-1追記](upstream-compatibility.md#b-1での追加確認) を参照。実機ではネイティブ Basalt のプロセスツリー、ライブラリ探索、登録時の GPU と RAM、ComfyUI の通常終了と採用方式の停止を確認する。G06 と G07 の第1回結果は [B-1 第1回実機受入の調査と対応](b-1-r03-r04.md) を参照。
 
 ## B-2 から使う入口
 

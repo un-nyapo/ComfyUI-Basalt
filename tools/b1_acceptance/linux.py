@@ -3,6 +3,7 @@
 import errno
 import ipaddress
 import os
+import select
 import signal
 import socket
 import time
@@ -181,8 +182,19 @@ class Owned:
             self.close()
             raise ProcessLookupError("trial identity changed")
 
+    def exited(self):
+        # A process pidfd becomes readable after the whole thread group exits.
+        if self.fd is None:
+            raise ValueError("trial process handle is closed")
+        poller = select.poll()
+        poller.register(self.fd, select.POLLIN)
+        events = poller.poll(0)
+        if any(flags & (select.POLLERR | select.POLLNVAL) for _, flags in events):
+            raise ValueError("trial process handle could not be polled")
+        return any(flags & (select.POLLIN | select.POLLHUP) for _, flags in events)
+
     def send(self, sig, *, exact=False):
-        if self.fd is None or not same(self.identity, exact=exact):
+        if self.fd is None or (exact and self.identity.executable is None) or not same(self.identity, exact=exact):
             return False
         try:
             signal.pidfd_send_signal(self.fd, sig)

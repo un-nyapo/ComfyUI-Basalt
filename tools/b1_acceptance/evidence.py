@@ -96,7 +96,9 @@ class Report:
         overall = next(status for status in ("FAIL", "保留", "未実施", "PASS") if counts[status])
         self.write("environment.json", self.environment)
         self.write("results.json", {"overall": overall, "counts": counts, "tests": self.results})
+        preflight = "成功" if self.environment.get("preflight") == "完了" else "未完了"
         lines = ["# B-1 Gentoo 実機受入", "", f"- 対象SHA `{self.environment.get('bridge_sha') or '不明'}`",
+                 f"- 事前確認 **{preflight}**",
                  f"- 判定 **{overall}**", "", "| ID | 期待結果 | 判定 | 実際の結果・根拠 |",
                  "| --- | --- | --- | --- |"]
         for key, row in self.results.items():

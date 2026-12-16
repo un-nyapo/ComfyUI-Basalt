@@ -417,12 +417,78 @@ class Trial:
         return (not linux.family(rows, [self.child]) and not any(linux.same(row) for row in self.child_members)
                 and not any(item["inode"] in inodes for item in linux.tcp()))
 
-    def host_gone(self):
+    def host_alive(self):
+        if self.host_handle:
+            return not self.host_handle.exited()
         if self.process:
-            self.process.poll()
-        return (self.host is not None and not linux.same(self.host) and
-                not linux.unix(self.socket) and not any(linux.same(row) for row in self.host_members) and
-                not any(item["inode"] in self.host_listener_inodes for item in linux.tcp()))
+            return self.exit_code() is None
+        return linux.same(self.host) if self.host else None
+
+    def host_gone(self):
+        return self.host_alive() is False
+
+    def host_reaped(self):
+        # A pidfd exit notification and Popen's wait status can arrive in separate polls.
+        return self.host_gone() and self.exit_code() is not None
+
+    def host_session_remaining(self):
+        if not self.host or self.manual:
+            return []
+        return linux.records(row for row in linux.processes()
+                             if row.session == self.host.session and row.generation != self.host.generation)
+
+    def socket_path_exists(self):
+        try:
+            self.socket.lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def observe_host_exit(self, label):
+        errors = {}
+
+        def observe(name, probe):
+            try:
+                return probe()
+            except (OSError, ValueError) as error:
+                errors[name] = {"type": type(error).__name__, "errno": getattr(error, "errno", None)}
+                return None
+
+        def listeners():
+            child_inodes = {row["inode"] for row in self.child_listeners}
+            return [{**row, "recorded_host": row["inode"] in self.host_listener_inodes,
+                     "recorded_basalt": row["inode"] in child_inodes}
+                    for row in linux.tcp() if row["port"] == self.port
+                    or row["inode"] in self.host_listener_inodes or row["inode"] in child_inodes]
+
+        def current_process(identity):
+            row = linux.proc(identity.pid) if identity else None
+            return linux.records([row])[0] if row and row.generation == identity.generation else None
+
+        data = {
+            "pid": self.host.pid if self.host else None,
+            "host_process": observe("host_process", lambda: current_process(self.host)),
+            "host_alive": observe("host_alive", self.host_alive),
+            "exit_code": observe("exit_code", self.exit_code),
+            "same_session_processes": observe("same_session_processes", self.host_session_remaining),
+            "tcp_listeners": observe("tcp_listeners", listeners),
+            "unix_inodes": observe("unix_inodes", lambda: linux.unix(self.socket)),
+            "socket_path_exists": observe("socket_path_exists", self.socket_path_exists),
+            "launch_directories": observe("launch_directories", lambda: len(self.launch_dirs())),
+            "basalt_pid": self.child.pid if self.child else None,
+            "basalt_process": observe("basalt_process", lambda: current_process(self.child)),
+            "basalt_alive": observe("basalt_alive", lambda: not self.child_handle.exited()) if self.child_handle else None,
+            "errors": errors,
+        }
+        self.run.event("host_exit_observation", trial=self.directory.name, label=label, **data)
+        return data
+
+    def host_released(self):
+        # Normal-exit checks still require release of the trial host's active resources.
+        if not self.host_gone() or (self.process and self.exit_code() is None):
+            return False
+        return (not self.host_session_remaining() and not linux.unix(self.socket) and not any(
+            row["inode"] in self.host_listener_inodes for row in linux.tcp()))
 
     def checked_signal(self, sig):
         if not self.host_handle:
@@ -432,50 +498,67 @@ class Trial:
         return expected in args[:6] and self.host_handle.send(sig, exact=True)
 
     def recover(self):
-        # Only an earlier pinned direct child of our trial Runtime can be signalled.
-        if self.child_gone():
-            return True
-        if self.child_handle and self.child_handle.send(signal.SIGTERM, exact=True):
-            self.run.event("recovery_signal", trial=self.directory.name, signal="SIGTERM", pid=self.child.pid)
-        return bool(linux.wait_for(self.child_gone, 25))
+        # Signal only a pinned, revalidated Basalt. A failed listener observation
+        # must not prevent this step, and a listener never authorizes a signal.
+        sent = False
+        failure = None
+        try:
+            if self.child_handle:
+                sent = self.child_handle.send(signal.SIGTERM, exact=True)
+        except (OSError, ValueError) as error:
+            failure = type(error).__name__
+        self.run.event("recovery_signal", trial=self.directory.name, signal="SIGTERM",
+                       pid=self.child.pid, sent=sent, error=failure)
+        try:
+            released = bool(linux.wait_for(self.child_gone, 25) if sent else self.child_gone())
+        except (OSError, ValueError) as error:
+            released = False
+            failure = type(error).__name__
+        self.run.event("recovery_result", trial=self.directory.name, released=released, error=failure)
+        return released
 
     def cleanup(self):
         if self.host and linux.same(self.host):
-            if self.server["mode"] == "managed":
-                self.track_child()
-            if self.comfy and self.ipc and self.control_started and self.server["mode"] == "managed":
-                try:
-                    self.ask("stop")
-                except (OSError, ValueError, Failed):
-                    self.run.event("cleanup_control_unavailable", trial=self.directory.name)
+            try:
+                if self.server["mode"] == "managed":
+                    self.track_child()
+                    if self.comfy and self.ipc and self.control_started:
+                        self.ask("stop")
+            except (OSError, ValueError, Failed) as error:
+                self.run.event("cleanup_control_unavailable", trial=self.directory.name, error=type(error).__name__)
             if self.process:
-                if self.comfy:
-                    sent = self.checked_signal(signal.SIGINT)
-                else:
-                    self.process.stdin.close()
-                    if not linux.wait_for(self.host_gone, 1):
-                        self.checked_signal(signal.SIGINT)
-                    sent = True
-                if sent:
-                    linux.wait_for(self.host_gone, 25)
-                if not self.host_gone():
-                    self.run.event("cleanup_host_remaining", trial=self.directory.name)
-                    return False
+                try:
+                    if self.comfy:
+                        sent = self.checked_signal(signal.SIGINT)
+                    else:
+                        self.process.stdin.close()
+                        if not linux.wait_for(self.host_reaped, 1):
+                            self.checked_signal(signal.SIGINT)
+                        sent = True
+                    if sent:
+                        linux.wait_for(self.host_reaped, 25)
+                except (OSError, ValueError) as error:
+                    self.run.event("cleanup_host_wait_error", trial=self.directory.name, error=type(error).__name__)
             else:
                 self.run.event("cleanup_manual_stop_required", trial=self.directory.name)
-                return False
-        elif (self.process and self.process.poll() is None) or (self.host and not self.host_gone()):
+        if not self.host and not (self.process or self.manual):
+            return not self.launch_dirs()
+        before = self.observe_host_exit("before_cleanup")
+        exited = before["host_alive"] is False or (
+            before["host_alive"] is None and self.process and before["exit_code"] is not None)
+        if not exited:
+            self.run.event("cleanup_host_exit_unconfirmed", trial=self.directory.name)
             return False
-        # An unverified manual launcher can still be running or start later.
-        if self.manual and self.host is None:
-            return False
-        if self.child and not self.child_gone() and not self.recover():
-            self.snapshot("cleanup_remaining")
-            return False
-        if self.child is None and self.launch_dirs():
-            self.snapshot("cleanup_unverified")
-            return False
-        return True
+
+        # Parent exit is sufficient to consider recovery of its pinned Basalt.
+        # Other residuals only affect whether the whole trial can be released.
+        child_released = self.recover() if self.child else not self.launch_dirs()
+        after = self.observe_host_exit("after_cleanup")
+        return (child_released and (not self.child_handle or after["basalt_alive"] is False)
+                and not after["errors"] and after["host_alive"] is False
+                and (not self.process or after["exit_code"] is not None)
+                and not after["same_session_processes"] and not after["unix_inodes"]
+                and not any(row["recorded_host"] for row in after["tcp_listeners"]))
 
     def close(self):
         if self.process:

@@ -170,6 +170,7 @@ class Run:
             raise Held("既存 ComfyUI との資源競合の確認待ちです")
         info["preflight"] = "完了"
         self.report.save()
+        print("事前確認 成功", flush=True)
 
     @contextlib.contextmanager
     def trial(self, **kwargs):
@@ -187,10 +188,10 @@ class Run:
                     logs = trial.logs()
                     if clean:
                         shutil.rmtree(directory)
-                    self.event("cleanup", trial=directory.name, complete=clean, logs=logs)
-                except (OSError, ValueError, Failed):
+                    self.event("cleanup", trial=directory.name, complete=clean, directory_removed=clean, logs=logs)
+                except (OSError, ValueError, Failed) as error:
                     clean = False
-                    self.event("cleanup", trial=directory.name, complete=False)
+                    self.event("cleanup", trial=directory.name, complete=False, error=type(error).__name__)
                 finally:
                     trial.close()
                 if not clean:
