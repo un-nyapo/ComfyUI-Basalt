@@ -2,11 +2,17 @@
 
 BasaltをComfyUIの外部推論エンジンとして利用するカスタムノードの開発プロジェクトです。テキスト生成、プロンプト拡張、画像認識、キャプション、自動タグ付け、会話履歴を使った推論を想定しています。初期の実機対象はGentoo Linux上のRTX 5070 Tiです。
 
-**B-1 正式受入済み。** Managed の遅延起動・停止、External の読取接続、状態・能力の観測を実装しました。2026-12-16 の Gentoo 実機回帰で G01〜G10 がすべて PASS しました。現在利用できる入口は受入試験用です。PR #2 はマージ待ちで、次工程は B-2 の設計です。[正式受入記録](docs/b-1-server-management.md#b-1-正式受入記録)
+**B-2 はドラフトレビューと Gentoo 実機受入の対象です。** Basalt Model Loader と Basalt Generate で基本テキスト推論を行います。Managed は独立 Basalt の遅延起動と Auto GPU 返却、External は既設 Basalt への読み取りとユーザーが要求した推論を備えます。[B-2 実装・検証記録](docs/b-2-implementation.md) · [Gentoo 実機受入手順](docs/b-2-acceptance.md)
+
+B-1 のサーバー管理・終了回収は正式受入済みです。2026-12-16 の Gentoo で G01〜G10 がすべて PASS し、PR #2 で `main` に反映されました。[正式受入記録](docs/b-1-server-management.md#b-1-正式受入記録)
 
 - **Simple by default.** 標準構成はModel LoaderとGenerateの2ノードを目指します。
 - **Powerful when needed.** 詳細な生成・モデル設定を必要に応じて選べるようにします。
 - **Complexity stays inside.** サーバー起動やメモリ調整は、判断に必要な情報を取得できる範囲で自動化します。
+
+## 基本テキスト生成
+
+ComfyUI の `custom_nodes` にこのリポジトリを配置し、B-1 と同じ保護された [サーバー設定](docs/b-1-server-management.md#実装と設定) を用意します。Managed では `models/basalt` または `extra_model_paths.yaml` の `basalt` ルートに既存の `.basalt` を置きます。Loader でモデルを選び、Generate の `model` に接続し、`prompt` と必要に応じて `system_prompt` を設定します。本文は `text`、構造化された思考は `reasoning` から取得します。[サンプルワークフロー](examples/b-2-text-workflow.json)
 
 ## 開発資料
 

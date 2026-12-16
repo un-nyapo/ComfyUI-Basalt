@@ -1,5 +1,6 @@
 """ComfyUI V3 presentation. Importing the package does not load ComfyUI."""
 
+import hashlib
 import logging
 
 import folder_paths
@@ -44,6 +45,25 @@ class BasaltModelLoader(io.ComfyNode):
     def execute(cls, model, profile="default", context_length=0, kv_cache="auto"):
         config = load_server_config()
         return io.NodeOutput(model_spec(folder_paths, config, model, profile, context_length, kv_cache))
+
+
+    @classmethod
+    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto"):
+        from .integration.process import ProcessManager
+        from .runtime import cache_available
+
+        try:
+            config = load_server_config()
+            if config.mode is Mode.EXTERNAL or not cache_available(config):
+                return float("nan")
+            spec = model_spec(folder_paths, config, model, profile, context_length, kv_cache, report=False)
+            plan = ProcessManager(config).prepare(spec)
+            inputs = (plan.root, plan.executable, plan.python, plan.port, config.stop_on_exit,
+                      plan.config_json, plan.files, plan.environment, spec.profile_digest)
+            return hashlib.sha256(repr(inputs).encode("utf-8", errors="backslashreplace")).hexdigest()
+        except (BasaltError, OSError):
+            # Missing or linked selectors cannot authorize an older cached value.
+            return float("nan")
 
 
 class BasaltGenerate(io.ComfyNode):
@@ -117,6 +137,9 @@ def _validate_prompt_types(data):
                               for key in SAMPLING_DEFAULTS})
         else:
             continue
+        # ComfyUI accepts pre-filled "is_changed" in otherwise valid prompt
+        # dictionaries. Basalt's file/External safety checks must run locally.
+        node.pop("is_changed", None)
         for name, accepted in types.items():
             if name not in inputs:
                 continue
@@ -138,7 +161,8 @@ class BasaltExtension(ComfyExtension):
         register_folders(folder_paths)
         server = getattr(PromptServer, "instance", None)
         if server is not None:
-            server.add_on_prompt_handler(_validate_prompt_types)
+            if _validate_prompt_types not in server.on_prompt_handlers:
+                server.add_on_prompt_handler(_validate_prompt_types)
 
     async def get_node_list(self):
         return [BasaltModelLoader, BasaltGenerate]

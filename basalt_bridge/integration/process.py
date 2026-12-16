@@ -381,6 +381,12 @@ class ProcessManager:
         for venv in (python.parent / "pyvenv.cfg", python.parent.parent / "pyvenv.cfg"):
             if venv.exists():
                 files.append((venv, _file_identity(venv, "pyvenv.cfg")))
+        # The native launcher executes the Python server from this install.
+        # Include its source files so an in-place server update changes the plan.
+        server = root / "serve"
+        for source in sorted(server.rglob("*")):
+            if source.suffix in (".py", ".jinja") and "tests" not in source.relative_to(server).parts:
+                files.append((source, _file_identity(source, "an installed Basalt server source")))
         entry = {"model": str(path), "alias": model.model_id, "vision": "off"}
         if model.gpu is not None:
             if type(model.gpu) is not int or model.gpu < 0:

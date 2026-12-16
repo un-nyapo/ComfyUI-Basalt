@@ -1,0 +1,79 @@
+"""Small loopback client and workflow shared by the B-2 acceptance checks."""
+
+import http.client
+import json
+import time
+import uuid
+
+_LIMIT = 4 * 1024 * 1024
+
+
+def call(port, path, data=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+    try:
+        connection.request("GET" if data is None else "POST", path,
+                           None if data is None else json.dumps(data).encode(),
+                           {"Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            raw = response.read(_LIMIT + 1)
+            if len(raw) > _LIMIT:
+                raise ValueError("ComfyUI response exceeds the evidence client limit")
+            return response.status, json.loads(raw) if raw else {}
+    finally:
+        connection.close()
+
+
+def graph(model, *, profile=None, context=0, kv="auto", prompt="Say hello in one sentence.", seed=0,
+          max_tokens=128, sampling="model_default", output="basalt/text"):
+    loader = {"model": model}
+    if profile is not None:
+        loader.update(profile=profile, context_length=context, kv_cache=kv)
+    inputs = {"model": ["1", 0], "system_prompt": "", "prompt": prompt,
+              "max_tokens": max_tokens, "sampling_mode": sampling, "seed": seed}
+    if sampling == "custom":
+        inputs.update({"sampling_mode." + name: value for name, value in {
+            "temperature": 0.7, "top_k": 20, "top_p": 0.95, "min_p": 0.0,
+            "repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+        }.items()})
+    return {
+        "1": {"class_type": "BasaltModelLoader", "inputs": loader},
+        "2": {"class_type": "BasaltGenerate", "inputs": inputs},
+        "3": {"class_type": "SaveText", "inputs": {"text": ["2", 0], "filename_prefix": output, "format": "txt"}},
+        "4": {"class_type": "SaveText", "inputs": {"text": ["2", 1], "filename_prefix": output + "-reasoning", "format": "txt"}},
+    }
+
+
+def enqueue(api, workflow):
+    identifier = str(uuid.uuid4())
+    code, data = api("/prompt", {"prompt": workflow, "prompt_id": identifier})
+    if code != 200 or data.get("prompt_id") != identifier:
+        return code, None
+    return code, identifier
+
+
+def history(api, identifier, deadline):
+    identifier = str(uuid.UUID(identifier))
+    while time.monotonic() < deadline:
+        code, data = api("/history/" + identifier)
+        if code == 200 and identifier in data:
+            return data[identifier]
+        time.sleep(0.15)
+    raise TimeoutError("ComfyUI execution did not reach terminal history")
+
+
+def result(entry):
+    outputs = entry.get("outputs", {})
+    text = outputs.get("3", {}).get("text", [])
+    reasoning = outputs.get("4", {}).get("text", [])
+    status = entry.get("status", {})
+    cached = sorted({str(node) for event in status.get("messages", [])
+                     if isinstance(event, list) and len(event) == 2 and event[0] == "execution_cached"
+                     for node in event[1].get("nodes", [])
+                     if str(node) in ("1", "2", "3", "4")})
+    return {
+        "success": status.get("status_str") == "success",
+        "interrupted": any(event[0] == "execution_interrupted" for event in status.get("messages", [])),
+        "text_present": len(text) == 1 and isinstance(text[0], str) and bool(text[0].strip()),
+        "reasoning_is_string": len(reasoning) == 1 and isinstance(reasoning[0], str),
+        "cached_nodes": cached,
+    }

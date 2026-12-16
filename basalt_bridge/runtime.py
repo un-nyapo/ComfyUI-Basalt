@@ -424,13 +424,20 @@ class Runtime:
         if "thinking_temperature" in payload:
             self._check_greedy(client, operation.check)
         try:
-            code, result = client.post(PostRoute.CHAT, payload, time.monotonic() + self._timing.generate,
-                                       check=operation.check)
+            code, result = self._chat(client, payload, operation.check)
         except BasaltError as error:
             if error.code in (ErrorCode.DEADLINE, ErrorCode.UNREACHABLE, ErrorCode.RESPONSE):
                 raise BasaltError(error.code, "External chat state is unconfirmed. Ask the operator to check that the request has ended.") from None
             raise
         return chat_result(code, result, model.model_id)
+
+    def _chat(self, client, payload, check):
+        start = time.monotonic()
+        _LOG.info("Basalt chat start mode=%s", self.config.mode.value)
+        code, result = client.post(PostRoute.CHAT, payload, start + self._timing.generate, check=check)
+        _LOG.info("Basalt chat finish mode=%s http=%d elapsed_s=%.3f",
+                  self.config.mode.value, code, time.monotonic() - start)
+        return code, result
 
     def _check_greedy(self, client, check):
         code, schema = client.get(ReadRoute.OPENAPI, time.monotonic() + self._timing.observation, check=check)
@@ -480,6 +487,8 @@ class Runtime:
             if child is None or generation != state.generation:
                 raise self._cancelled()
             self._gpu_owner = (child, memory)
+            if cold_prepared:
+                self._log_load_configuration(model, generation)
             client = self._managed_client(child)
             live = self._idle(client, child, generation, model.model_id, time.monotonic() + self._timing.settle,
                               check=check_live, include_caps=model.kv is not None)
@@ -504,6 +513,7 @@ class Runtime:
                 if child is None or generation != state.generation:
                     raise self._cancelled()
                 self._gpu_owner = (child, memory)
+                self._log_load_configuration(model, generation)
                 client = self._managed_client(child)
                 live = self._idle(client, child, generation, model.model_id, time.monotonic() + self._timing.settle,
                                   check=check_live)
@@ -526,8 +536,7 @@ class Runtime:
                 raise BasaltError(ErrorCode.INCONSISTENT, "Managed Basalt did not reach the awake state.")
             check_model()
             attempted = True
-            code, result = client.post(PostRoute.CHAT, payload, time.monotonic() + self._timing.generate,
-                                       check=check_live)
+            code, result = self._chat(client, payload, check_live)
             answer = chat_result(code, result, model.model_id)
         except BaseException as error:
             failure = operation.interruption or error
@@ -558,6 +567,11 @@ class Runtime:
             raise failure
         return answer
 
+    def _log_load_configuration(self, model, generation):
+        if model.identity is not None:
+            _LOG.info("Managed Auto configuration generation=%d model_dev=%d model_inode=%d gpu=%s context=%s kv=%s",
+                      generation, model.identity[0], model.identity[1], model.gpu, model.max_context, model.kv)
+
     def _stop_gpu_owner(self, child):
         with self._lock:
             if self._stopping is None and self._child is child:
@@ -583,10 +597,16 @@ class Runtime:
                     if self._stopping is None:
                         self._state = self._new_state(Phase.STOPPED)
                         self._log_state()
-        except BaseException:
+        except BaseException as failure:
+            error = BasaltError(ErrorCode.STOP, "Managed GPU release is unverified. Verify GPU and retry stop.")
             with self._lock:
                 self._gpu_fault = True
-            raise
+                if self._stopping is None:
+                    self._state = self._new_state(Phase.UNKNOWN, error=error)
+                    self._log_state()
+            if not isinstance(failure, Exception) or isinstance(failure, BasaltError):
+                raise
+            raise error from None
 
     def _live(self, client, child, generation, model_id, deadline, check, include_caps):
         observation = observe(client, deadline, managed_model=model_id, lazy=False, check=check, capabilities=include_caps)
@@ -651,6 +671,9 @@ class Runtime:
                     return
         except BasaltError as error:
             _LOG.warning("Managed Auto could not verify HTTP recovery (%s).", error.code.value)
+        except BaseException:
+            self._stop_gpu_owner(child)
+            raise
         self._stop_gpu_owner(child)
 
     def stop(self) -> RuntimeState:
@@ -753,6 +776,17 @@ class Runtime:
 
 _runtime = None
 _runtime_lock = threading.Lock()
+
+
+def cache_available(config: ServerConfig) -> bool:
+    """Consult an existing Runtime without creating one during fingerprinting."""
+    with _runtime_lock:
+        runtime = _runtime
+    if runtime is None:
+        return True
+    with runtime._lock:
+        return runtime.config == config and not (runtime._gpu_fault or runtime._cleanup_failed)
+
 
 
 def get_runtime() -> Runtime:

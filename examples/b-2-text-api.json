@@ -1,0 +1,47 @@
+{
+  "1": {
+    "class_type": "BasaltModelLoader",
+    "inputs": {
+      "model": "sample.basalt",
+      "profile": "default",
+      "context_length": 0,
+      "kv_cache": "auto"
+    }
+  },
+  "2": {
+    "class_type": "BasaltGenerate",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "system_prompt": "",
+      "prompt": "Say hello in one sentence.",
+      "max_tokens": 128,
+      "sampling_mode": "model_default",
+      "seed": 0
+    }
+  },
+  "3": {
+    "class_type": "SaveText",
+    "inputs": {
+      "text": [
+        "2",
+        0
+      ],
+      "filename_prefix": "basalt/text",
+      "format": "txt"
+    }
+  },
+  "4": {
+    "class_type": "SaveText",
+    "inputs": {
+      "text": [
+        "2",
+        1
+      ],
+      "filename_prefix": "basalt/text-reasoning",
+      "format": "txt"
+    }
+  }
+}

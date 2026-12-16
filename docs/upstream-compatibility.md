@@ -277,3 +277,7 @@ python -B -m unittest -q \
 ### 第1回 Gentoo 実機受入後の R03 調査
 
 2026-12-16 UTC に実機と同じ ComfyUI 0.47.0（`7f20a415bf002e077efb04698fe8e49bf610a01c`）の CLI 終了経路と、Basalt 0.7.3（`7bfd9828d1e3884098b591988b09e1d44c4429a0`）の SIGTERM ハンドラーとエンジン lifeline を確認した。Gentoo では第1回受入の G06・G07 のログを照合した。Cloud では GPU 不要の実子で親スレッド終了通知とプロセス pidfd の通知範囲の差を確認した。該当行と推奨方式は [R03 技術調査](b-1-r03-r04.md#r03sigterm-での終了連動) を参照。
+
+## B-2 の固定版確認
+
+ComfyUI 0.47.0 / 0.49.0、Frontend 1.61.13 / 1.61.21、Basalt 0.7.3 / 0.8.0 で使用する契約と GPU 不要の検証範囲は [B-2 実装・検証記録](b-2-implementation.md)。初期候補の正式対応は [Gentoo 実機受入](b-2-acceptance.md) の結果で確定する。

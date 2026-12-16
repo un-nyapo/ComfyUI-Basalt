@@ -61,7 +61,7 @@ class ModelSpec:
     """Trusted local input. The integration layer validates and normalizes it."""
 
     model_id: str
-    path: str | None
+    path: str | None = field(repr=False)
     gpu: int | None = None
     max_context: int | None = None
     kv: str | None = None
