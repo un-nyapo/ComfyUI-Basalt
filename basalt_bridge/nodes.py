@@ -1,13 +1,17 @@
 """ComfyUI V3 presentation. Importing the package does not load ComfyUI."""
 
+import logging
+
 import folder_paths
 from comfy_api.latest import ComfyExtension, io
 
 from .config import load_server_config
+from .generation import FLOAT_MAX, MAX_SEED, MAX_TOKENS, SAMPLING_DEFAULTS, chat_payload
 from .integration.models import KV_FORMATS, MAX_CONTEXT, PROFILE_FOLDER, model_choices, model_spec, register_folders
-from .types import BasaltError, Mode
+from .types import BasaltError, ErrorCode, Mode, ModelSpec
 
 BasaltModel = io.Custom("BASALT_MODEL")
+_LOG = logging.getLogger(__name__)
 
 
 class BasaltModelLoader(io.ComfyNode):
@@ -42,9 +46,99 @@ class BasaltModelLoader(io.ComfyNode):
         return io.NodeOutput(model_spec(folder_paths, config, model, profile, context_length, kv_cache))
 
 
+class BasaltGenerate(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        custom = [
+            io.Float.Input("temperature", default=SAMPLING_DEFAULTS["temperature"], min=0, max=FLOAT_MAX),
+            io.Int.Input("top_k", default=SAMPLING_DEFAULTS["top_k"], min=-1, max=MAX_TOKENS),
+            io.Float.Input("top_p", default=SAMPLING_DEFAULTS["top_p"], min=0, max=1),
+            io.Float.Input("min_p", default=SAMPLING_DEFAULTS["min_p"], min=0, max=1),
+            io.Float.Input("repetition_penalty", default=SAMPLING_DEFAULTS["repetition_penalty"], min=0, max=FLOAT_MAX),
+            io.Float.Input("presence_penalty", default=SAMPLING_DEFAULTS["presence_penalty"], min=-FLOAT_MAX, max=FLOAT_MAX),
+            io.Float.Input("frequency_penalty", default=SAMPLING_DEFAULTS["frequency_penalty"], min=-FLOAT_MAX, max=FLOAT_MAX),
+        ]
+        return io.Schema(
+            node_id="BasaltGenerate", display_name="Basalt Generate", category="Basalt",
+            inputs=[
+                BasaltModel.Input("model"),
+                io.String.Input("system_prompt", multiline=True, default=""),
+                io.String.Input("prompt", multiline=True, default=""),
+                io.Int.Input("max_tokens", default=1024, min=0, max=MAX_TOKENS),
+                io.DynamicCombo.Input("sampling_mode", [
+                    io.DynamicCombo.Option("model_default", []),
+                    io.DynamicCombo.Option("custom", custom),
+                    io.DynamicCombo.Option("greedy", []),
+                ]),
+                io.Int.Input("seed", default=0, min=0, max=MAX_SEED, control_after_generate=io.ControlAfterGenerate.fixed),
+            ],
+            outputs=[io.String.Output(display_name="text"), io.String.Output(display_name="reasoning")],
+        )
+
+    @classmethod
+    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed):
+        from comfy.model_management import throw_exception_if_processing_interrupted
+
+        from .runtime import get_runtime
+
+        if not isinstance(model, ModelSpec) or (model.mode is Mode.MANAGED and model.selection is None):
+            raise BasaltError(ErrorCode.CONFIG, "Connect a Basalt Model Loader output.")
+        payload = chat_payload(model, system_prompt, prompt, max_tokens, sampling_mode, seed)
+        config = load_server_config()
+        runtime = get_runtime()
+        if config != runtime.config:
+            raise BasaltError(ErrorCode.CONFIG, "Basalt server settings changed. Restart ComfyUI to apply them.")
+
+        def refresh():
+            return model_spec(folder_paths, config, *model.selection, report=False)
+
+        text, reasoning, limited = runtime.generate(
+            model, payload, refresh=refresh, interrupt=throw_exception_if_processing_interrupted)
+        if limited:
+            _LOG.warning("Basalt reached the output or context token limit.")
+        return io.NodeOutput(text, reasoning)
+
+
+def _validate_prompt_types(data):
+    """Leave malformed literals for standard validation, before its int/float/str coercion."""
+    graph = data.get("prompt") if isinstance(data, dict) else None
+    if not isinstance(graph, dict):
+        return data
+    for node in graph.values():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        inputs = node["inputs"]
+        if node.get("class_type") == "BasaltModelLoader":
+            types = {"context_length": (int,)}
+        elif node.get("class_type") == "BasaltGenerate":
+            types = {"seed": (int,), "max_tokens": (int,), "prompt": (str,), "system_prompt": (str,)}
+            if inputs.get("sampling_mode") == "custom":
+                types.update({"sampling_mode." + key: (int,) if key == "top_k" else (int, float)
+                              for key in SAMPLING_DEFAULTS})
+        else:
+            continue
+        for name, accepted in types.items():
+            if name not in inputs:
+                continue
+            value = inputs[name]
+            if isinstance(value, dict) and "__value__" in value:
+                value = value["__value__"]
+                linked = False
+            else:
+                linked = isinstance(value, list)
+            if not linked and type(value) not in accepted:
+                inputs[name] = [] if accepted == (str,) else "(Invalid Basalt numeric input)"
+    return data
+
+
 class BasaltExtension(ComfyExtension):
     async def on_load(self):
+        from server import PromptServer
+
         register_folders(folder_paths)
+        server = getattr(PromptServer, "instance", None)
+        if server is not None:
+            server.add_on_prompt_handler(_validate_prompt_types)
 
     async def get_node_list(self):
-        return [BasaltModelLoader]
+        return [BasaltModelLoader, BasaltGenerate]

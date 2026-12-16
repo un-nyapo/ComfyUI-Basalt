@@ -251,6 +251,27 @@ class OwnedProcess:
             raise BasaltError(ErrorCode.PORT, "The managed port is held by another listener.")
         return bool(owned) and self.alive()
 
+    def verify_connection(self, sock, deadline):
+        """Match the accepted TCP socket in the live owned process before POST."""
+        local, remote = sock.getsockname(), sock.getpeername()
+        if local[0] != LOOPBACK or remote != (LOOPBACK, self.port):
+            raise BasaltError(ErrorCode.OWNERSHIP, "Managed connection has an unexpected peer.")
+        address = f"{int.from_bytes(ipaddress.IPv4Address(LOOPBACK).packed, sys.byteorder):08X}"
+        server = f"{address}:{self.port:04X}"
+        client = f"{address}:{local[1]:04X}"
+        while time.monotonic() < deadline and self.verify_listener():
+            try:
+                with Path("/proc/net/tcp").open(encoding="ascii") as table:
+                    next(table)
+                    matches = {row[9] for line in table if (row := line.split())[1:4] == [server, client, "01"]}
+                if matches - {"0"} and matches <= _socket_inodes(Path("/proc") / str(self.pid)):
+                    if self.verify_listener():
+                        return
+            except (OSError, ValueError, IndexError):
+                break
+            time.sleep(0.01)
+        raise BasaltError(ErrorCode.OWNERSHIP, "Could not prove the accepted Managed connection before POST.")
+
     def _released(self) -> bool:
         if self.journal_fd is not None:
             from .supervisor import recorded_inodes

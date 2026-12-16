@@ -180,12 +180,17 @@ def external_ids(client, deadline, **kwargs):
     if status != 200 or data.get("object") != "list" or not isinstance(data.get("data"), list):
         raise BasaltError(ErrorCode.RESPONSE, "External model listing is unavailable or invalid.")
     result = []
+    seen = set()
     for row in data["data"]:
         model = row.get("id") if isinstance(row, dict) else None
         valid_external_id(model)
+        if model in seen:
+            raise BasaltError(ErrorCode.RESPONSE, "External model listing contains duplicate IDs.")
+        seen.add(model)
+        state = row.get("status")
+        if isinstance(state, dict) and state.get("value") in ("starting", "failed"):
+            continue
         result.append(model)
-    if len(result) != len(set(result)):
-        raise BasaltError(ErrorCode.RESPONSE, "External model listing contains duplicate IDs.")
     return tuple(result)
 
 

@@ -3,6 +3,7 @@
 import secrets
 import time
 from dataclasses import dataclass
+from functools import partial
 
 from ..types import BasaltError, Capabilities, ErrorCode, ModelPhase, ModelState
 from .http import BasaltClient, ReadRoute
@@ -15,6 +16,9 @@ class Observation:
     external_sleep: bool | None = None
     capabilities: Capabilities | None = None
     registering: bool = False
+    in_flight: int | None = None
+    queued: int | None = None
+    transitioning: bool | None = None
 
 
 def _invalid(route: ReadRoute):
@@ -122,11 +126,11 @@ def _section(data, name):
     return value if isinstance(value, dict) else {}
 
 
-def _capabilities(client, row, deadline):
+def _capabilities(get, row, deadline):
     extras = []
     for route in (ReadRoute.OPENAPI, ReadRoute.PROPS):
         try:
-            code, body = client.get(route, min(deadline, time.monotonic() + 0.5))
+            code, body = get(route, min(deadline, time.monotonic() + 0.5))
             extras.append(body if code == 200 else {})
         except BasaltError:
             extras.append({})
@@ -141,12 +145,15 @@ def _capabilities(client, row, deadline):
         props_features=_string_list(_section(props, "basalt").get("capabilities")),
         input_modalities=_string_list(_section(row, "architecture").get("input_modalities")),
         reasoning_efforts=_string_list(_section(row, "reasoning").get("supported_efforts")),
+        kv_formats=_string_list(_section(row, "kv").get("supported")),
     )
 
 
-def observe(client: BasaltClient, deadline: float, *, managed_model: str | None = None) -> Observation:
+def observe(client: BasaltClient, deadline: float, *, managed_model: str | None = None,
+            lazy=True, check=None, capabilities=True) -> Observation:
+    get = client.get if check is None else partial(client.get, check=check)
     health, status, models = ReadRoute.HEALTH, ReadRoute.STATUS, ReadRoute.MODELS
-    health_code, health_data = client.get(health, deadline, authenticated=False)
+    health_code, health_data = get(health, deadline, authenticated=False)
     _required(health_code, health)
     if health_data.get("service") != "basalt":
         raise BasaltError(ErrorCode.UNSUPPORTED, "The health endpoint does not identify Basalt.")
@@ -159,18 +166,18 @@ def observe(client: BasaltClient, deadline: float, *, managed_model: str | None 
             raise BasaltError(ErrorCode.AUTH, "The managed endpoint does not advertise authentication.")
         bad_key = secrets.token_urlsafe(32)
         for route in (status, models):
-            code, _ = client.get(route, deadline, authenticated=False, status_only=True)
+            code, _ = get(route, deadline, authenticated=False, status_only=True)
             if code != 401:
                 if code in (404, 405, 501):
                     _required(code, route)
                 raise BasaltError(ErrorCode.AUTH, f"{route.value} must reject an unauthenticated read with 401.")
-            code, _ = client.get(route, deadline, challenge=bad_key, status_only=True)
+            code, _ = get(route, deadline, challenge=bad_key, status_only=True)
             if code != 401:
                 raise BasaltError(ErrorCode.AUTH, f"{route.value} must reject an incorrect key with 401.")
 
-    status_code, status_data = client.get(status, deadline)
+    status_code, status_data = get(status, deadline)
     _required(status_code, status)
-    list_code, list_data = client.get(models, deadline)
+    list_code, list_data = get(models, deadline)
     _required(list_code, models)
 
     health_start, health_failed = _startup(health_data, health)
@@ -220,13 +227,16 @@ def observe(client: BasaltClient, deadline: float, *, managed_model: str | None 
     if managed_model is not None:
         if selected_state.phase is ModelPhase.ERROR:
             raise BasaltError(ErrorCode.REGISTRATION, "The selected model has failed.")
-        if selected_state.phase is not ModelPhase.UNLOADED or flags != (False, False, False):
+        if lazy and (selected_state.phase is not ModelPhase.UNLOADED or flags != (False, False, False)):
             raise _inconsistent("Managed lazy registration did not leave the selected model unloaded.")
         if health_data.get("model") != selected:
             raise _inconsistent("Health reports a different model.")
-        for name in ("loaded", "loading", "images"):
-            if _boolean(health_data, name, health, required=name != "images"):
-                raise _inconsistent("Health disagrees with the text-only lazy configuration.")
+        if (_boolean(health_data, "loaded", health, required=True) != flags[0]
+                or _boolean(health_data, "loading", health, required=True) != flags[1]
+                or _boolean(health_data, "images", health)):
+            raise _inconsistent("Health disagrees with the text-only model status.")
+        if lazy and external_sleep is True:
+            raise _inconsistent("Managed lazy registration unexpectedly has an external GPU hold.")
     states = []
     for name, row in rows.items():
         if name == selected:
@@ -236,4 +246,15 @@ def observe(client: BasaltClient, deadline: float, *, managed_model: str | None 
         if state != _model(status_rows[name]):
             raise _inconsistent("Status and model list disagree on a registered model.")
         states.append(state)
-    return Observation(tuple(states), selected, external_sleep, _capabilities(client, rows[selected], deadline))
+    activity = _section(status_data, "activity").get("in_flight")
+    concurrency = _section(status_data, "concurrency")
+    queued_parts = tuple(concurrency.get(name) for name in ("running", "queued", "preempted"))
+    in_flight = activity if type(activity) is int and activity >= 0 else None
+    queued = max(queued_parts) if all(type(n) is int and n >= 0 for n in queued_parts) else None
+    if "swap" in status_data and "swap" in health_data:
+        transitioning = flags[1] or any(part["swap"] is not None for part in (status_data, health_data))
+    else:
+        transitioning = None
+    caps = _capabilities(get, rows[selected], deadline) if capabilities else None
+    return Observation(tuple(states), selected, external_sleep, caps, in_flight=in_flight,
+                       queued=queued, transitioning=transitioning)

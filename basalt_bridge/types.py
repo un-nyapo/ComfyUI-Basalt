@@ -86,6 +86,7 @@ class Capabilities:
     props_features: tuple[str, ...] | None = None
     input_modalities: tuple[str, ...] | None = None
     reasoning_efforts: tuple[str, ...] | None = None
+    kv_formats: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,9 @@ class RuntimeState:
     selected: str | None = None
     external_sleep: bool | None = None
     capabilities: Capabilities | None = None
+    in_flight: int | None = None
+    queued: int | None = None
+    transitioning: bool | None = None
     checked_at: float | None = None  # monotonic clock
     error: ErrorCode | None = None
     detail: str | None = None

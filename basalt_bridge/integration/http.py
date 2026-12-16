@@ -1,7 +1,8 @@
-"""Bounded, direct HTTP GETs to the configured Basalt origin."""
+"""Bounded direct HTTP requests to the configured Basalt origin."""
 
 import http.client
 import ipaddress
+import json
 import queue
 import socket
 import ssl
@@ -22,6 +23,14 @@ class ReadRoute(str, Enum):
     MODELS = "/v1/models"
     OPENAPI = "/openapi.json"
     PROPS = "/props"
+
+
+class PostRoute(str, Enum):
+    CHAT = "/v1/chat/completions"
+    LOAD = "/v1/load"
+    UNLOAD = "/v1/unload"
+    SLEEP = "/sleep"
+    WAKE = "/wake"
 
 
 @dataclass(frozen=True)
@@ -86,13 +95,14 @@ def _contains_key(value, key):
 
 
 class BasaltClient:
-    def __init__(self, base_url: str, key: str | None, policy: HTTPPolicy = HTTPPolicy(), *, verify_peer=None):
+    def __init__(self, base_url: str, key: str | None, policy: HTTPPolicy = HTTPPolicy(), *, verify_peer=None, verify_connection=None):
         self._url = parse_base_url(base_url)
         if key is not None:
             validate_token(key)
         self._key = key
         self._policy = policy
         self._verify_peer = verify_peer
+        self._verify_connection = verify_connection
         self._tls = None
         if self._url.scheme == "https":
             # Create the context without enabling SSLKEYLOGFILE.
@@ -119,13 +129,35 @@ class BasaltClient:
             return sock
         raise OSError("connection failed")
 
-    def get(self, route: ReadRoute, deadline: float, *, authenticated=True, challenge=None, status_only=False) -> tuple[int, dict | None]:
+    def get(self, route: ReadRoute, deadline: float, *, authenticated=True, challenge=None, status_only=False, check=None) -> tuple[int, dict | None]:
         if not isinstance(route, ReadRoute):
             raise ValueError("Expected a Basalt read route")
         deadline = min(deadline, time.monotonic() + self._policy.request_timeout)
+        return self._request("GET", route, deadline, authenticated=authenticated, challenge=challenge,
+                             status_only=status_only, check=check, idle=self._policy.read_timeout)
+
+    def post(self, route: PostRoute, payload: dict, deadline: float, *, check=None):
+        if not isinstance(route, PostRoute):
+            raise ValueError("Expected a fixed Basalt POST route")
+        if route is not PostRoute.CHAT and self._verify_connection is None:
+            raise BasaltError(ErrorCode.PERMISSION, "External mode does not allow Basalt control operations.")
+        try:
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        except (ValueError, TypeError, RecursionError):
+            raise BasaltError(ErrorCode.CONFIG, "Basalt request is not valid JSON.") from None
+        if len(body) > self._policy.max_body:
+            raise BasaltError(ErrorCode.CONFIG, "Basalt request exceeds the size limit.")
+        return self._request("POST", route, deadline, body=body, check=check)
+
+    def _request(self, method, route, deadline, *, authenticated=True, challenge=None, status_only=False,
+                 body=None, check=None, idle=None):
+        if check is not None:
+            check()
         connection = http.client.HTTPConnection(self._url.hostname, self._url.port)
         key = challenge if challenge is not None else self._key if authenticated else None
         headers = {"Host": self._url.netloc, "Accept": "application/json", "Connection": "close"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         if key:
             headers["Authorization"] = "Bearer " + key
 
@@ -147,26 +179,52 @@ class BasaltClient:
         # Socket timeouts bound idle reads. The watchdog also ends a response
         # that continually drips bytes during header or chunk parsing.
         watchdog = None
+        finished = threading.Event()
+        cancellation = []
+
+        def watch():
+            while not finished.wait(max(0, min(0.1, deadline - time.monotonic()))):
+                if time.monotonic() >= deadline:
+                    interrupt_read()
+                    return
+                try:
+                    check()
+                except BaseException as error:
+                    cancellation.append(error)
+                    interrupt_read()
+                    return
+
         try:
             if self._verify_peer is not None and not self._verify_peer():
-                raise BasaltError(ErrorCode.OWNERSHIP, "The managed listener disappeared before the read.")
+                raise BasaltError(ErrorCode.OWNERSHIP, "The managed listener disappeared before the request.")
+            if method == "POST" and self._verify_connection is not None:
+                self._verify_connection(sock, min(deadline, time.monotonic() + self._policy.connect_timeout))
+            if check is not None:
+                check()
             remaining = _remaining(deadline)
-            sock.settimeout(min(remaining, self._policy.read_timeout))
+            sock.settimeout(min(remaining, idle) if idle is not None else remaining)
             connection.sock = sock
             connection.auto_open = False
-            watchdog = threading.Timer(remaining, interrupt_read)
+            watchdog = (threading.Timer(remaining, interrupt_read) if check is None
+                        else threading.Thread(target=watch, name="basalt-http-cancellation"))
             watchdog.daemon = True
             watchdog.start()
-            connection.request("GET", self._url.path.rstrip("/") + route.value, headers=headers)
+            connection.request(method, self._url.path.rstrip("/") + route.value, body=body, headers=headers)
             with connection.getresponse() as response:
                 _remaining(deadline)
                 if 300 <= response.status < 400:
                     raise BasaltError(ErrorCode.UNSUPPORTED, f"Redirect rejected for {route.value}.")
-                if status_only or response.status not in (200, 503):
+                if status_only or (method == "GET" and response.status not in (200, 503)):
                     return response.status, None
+                if method == "POST" and self._key is not None and _contains_key(
+                        [value for _, value in response.getheaders()], self._key):
+                    raise BasaltError(ErrorCode.RESPONSE, "Credential echoed in Basalt response headers.")
                 if response.getheader("Content-Encoding", "identity").lower() != "identity":
                     raise BasaltError(ErrorCode.RESPONSE, f"Unsupported content encoding for {route.value}.")
                 length = response.getheader("Content-Length")
+                transfer = response.getheader("Transfer-Encoding")
+                if transfer is not None and (transfer.lower() != "chunked" or length is not None):
+                    raise BasaltError(ErrorCode.RESPONSE, f"Invalid response framing for {route.value}.")
                 if length is not None and (not length.isascii() or not length.isdecimal()
                                            or len(length) > 12 or int(length) > self._policy.max_body):
                     raise BasaltError(ErrorCode.RESPONSE, f"Invalid or excessive response size for {route.value}.")
@@ -176,6 +234,8 @@ class BasaltClient:
                     raise BasaltError(ErrorCode.RESPONSE, f"Incomplete response from {route.value}.")
                 if len(payload) > self._policy.max_body:
                     raise BasaltError(ErrorCode.RESPONSE, f"Response too large for {route.value}.")
+                if method == "POST" and not payload and response.status != 200:
+                    return response.status, None
                 data = strict_json(payload)
                 if not isinstance(data, dict):
                     raise ValueError
@@ -192,7 +252,14 @@ class BasaltClient:
         except OSError:
             raise BasaltError(ErrorCode.UNREACHABLE, f"Connection interrupted while reading {route.value}.") from None
         finally:
-            if watchdog is not None:
-                watchdog.cancel()
+            finished.set()
+            if watchdog is not None and watchdog.ident is not None:
+                if check is None:
+                    watchdog.cancel()
+                watchdog.join()
             connection.close()
             sock.close()
+            if cancellation:
+                raise cancellation[0]
+            if check is not None:
+                check()
