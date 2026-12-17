@@ -1,0 +1,91 @@
+"""Exercise real Basalt nonstreaming responses and the read-only recovery contract."""
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+from basalt_bridge.config import ServerConfig
+from basalt_bridge.generation import chat_payload
+from basalt_bridge.integration.http import BasaltClient, ReadRoute
+from basalt_bridge.runtime import Runtime
+from basalt_bridge.types import BasaltError, ErrorCode, Mode, ModelSpec, Phase
+from tools.b1_acceptance import linux
+
+
+def run(root):
+    with tempfile.TemporaryDirectory(prefix="basalt-upstream-") as directory:
+        path = Path(directory)
+        log = path / "mock.log"
+        port = linux.loopback_candidate()
+        model = ModelSpec("acceptance-mock", None, mode=Mode.EXTERNAL)
+        key = "independent-upstream-fixture"
+        config = ServerConfig(mode=Mode.EXTERNAL, external_url=f"http://127.0.0.1:{port}", external_key=key)
+        key_file = path / "key"
+        key_file.touch(mode=0o600)
+        key_file.write_text(key + "\n")
+        command = [sys.executable, "-B", "-m", "serve.server", "--mock-engine",
+                   "--alias", model.model_id, "--host", "127.0.0.1", "--port", str(port),
+                   "--api-key-file", str(key_file), "--totals-file", "off"]
+        with log.open("wb") as stream:
+            child = subprocess.Popen(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, env=dict(os.environ, PYTHONNOUSERSITE="1"))
+
+        client = BasaltClient(config.external_url, key)
+
+        def ready():
+            if child.poll() is not None:
+                raise RuntimeError("Basalt mock engine exited")
+            try:
+                return client.get(ReadRoute.MODELS, time.monotonic() + 1)[0] == 200
+            except BasaltError:
+                return False
+
+        try:
+            assert linux.wait_for(ready, 15)
+            runtime = Runtime(config)
+            for mode in ("model_default", "custom", "greedy"):
+                payload = chat_payload(model, "", "Say hello.", 256, {"sampling_mode": mode}, 0)
+                text, reasoning, _ = runtime.generate(model, payload, refresh=None, interrupt=lambda: None)
+                assert text.strip() and isinstance(reasoning, str)
+
+            error = BasaltError(ErrorCode.RESPONSE, "Test output validation failure.")
+            with (
+                patch("basalt_bridge.runtime.chat_result", side_effect=error),
+                patch.object(BasaltClient, "get", autospec=True, side_effect=BasaltClient.get) as calls,
+                patch.object(BasaltClient, "post", autospec=True, side_effect=BasaltClient.post) as posts,
+            ):
+                try:
+                    runtime.generate(model, payload, refresh=None, interrupt=lambda: None)
+                except BasaltError as raised:
+                    assert raised is error
+                    assert "matching complete response" in error.message
+                    assert "in_flight=" in error.message
+                    assert runtime.status().phase is Phase.ERROR
+                else:
+                    raise AssertionError("The original response error was not propagated.")
+                assert posts.call_count == 1
+                assert [args.args[1] for args in calls.call_args_list][-1] is ReadRoute.STATUS
+            print("Basalt mock: all three External modes and correlated terminal response with read-only recheck passed")
+        except Exception:
+            print(log.read_text()[-8000:], file=sys.stderr)
+            raise
+        finally:
+            if child.poll() is None:
+                child.send_signal(signal.SIGINT)
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.terminate()
+                    child.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("basalt", type=Path)
+    run(parser.parse_args().basalt.resolve())

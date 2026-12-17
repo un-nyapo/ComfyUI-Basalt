@@ -194,9 +194,31 @@ def run(comfy, directory):
                 child.wait(timeout=30)
 
 
+def real_interrupt_exception(comfy):
+    snippet = """
+import sys
+import unittest
+sys.path.insert(0, sys.argv[1])
+sys.argv = ["ComfyUI", "--cpu"]
+from comfy import options
+options.enable_args_parsing()
+from comfy.model_management import InterruptProcessingException
+from tests import test_external_recheck as checks
+
+checks.InterruptProcessingException = InterruptProcessingException
+suite = unittest.TestSuite([checks.ExternalRecheckTests(
+    "test_r01_interrupt_keeps_exception_identity_and_aggregate_idle_is_unknown"
+)])
+raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
+"""
+    subprocess.run([sys.executable, "-B", "-c", snippet, str(ROOT)], cwd=comfy, check=True, timeout=60)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("comfy", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="basalt-upstream-cpu-") as temporary:
-        run(args.comfy.resolve(), Path(temporary))
+        comfy = args.comfy.resolve()
+        run(comfy, Path(temporary))
+        real_interrupt_exception(comfy)
