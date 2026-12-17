@@ -1,8 +1,10 @@
 # B-2 Gentoo 実機受入手順
 
-PR #3 の再レビュー後、通常ユーザーの端末で実施する。基準モデルは [PRE](preflight.md) で動作確認した Qwen4-35B-A3B-Unbound v1.4 の Basalt 向け NVFP4（IQ4_NL PLE）と、手元の配布 JSON v2 Profile。初回の版候補は ComfyUI `7f20a415bf002e077efb04698fe8e49bf610a01c`、Frontend 1.61.13、Basalt `7bfd9828d1e3884098b591988b09e1d44c4429a0`。独立した Python 環境、Linux pidfd、NVIDIA GPU と ComfyUI の同時ワークフロー数 1 を用いる。
+PR #3 の G01〜G14 は Gentoo で正式受入済み。以下は通常ユーザーの端末で再試験する場合の手順。[B-2 正式受入記録](b-2-acceptance-record.md)
 
-最終補足は [残りの G02・G03・G06・G09・G13・G14 の手順](b-2-final-acceptance.md) に従う。
+基準モデルは事前実機検証で動作確認した Qwen4-35B-A3B-Unbound v1.4 の Basalt 向け NVFP4（IQ4_NL PLE）と、手元の配布 JSON v2 Profile。正式受入で使用した版は ComfyUI `7f20a415bf002e077efb04698fe8e49bf610a01c`、Frontend 1.61.13、Basalt `7bfd9828d1e3884098b591988b09e1d44c4429a0`。独立した Python 環境、Linux pidfd、NVIDIA GPU と ComfyUI の同時ワークフロー数 1 を用いる。[事前実機検証](preflight.md)
+
+G02・G03・G06・G09・G13・G14 を再試験する場合は、最終補足のグループ・項目を選択できる。[最終補足の手順](b-2-final-acceptance.md)
 
 ## 事前確認と実行
 

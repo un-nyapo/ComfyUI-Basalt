@@ -2,6 +2,8 @@
 
 開始点は main の `992d9615befaa5267e0c73e6ddfa7ea7fe881c45`。B-1 正式受入で使った `70a23a0dd0804f434583d153ca3f24842a43296a` を含む。開始時点の GPU 不要回帰は Linux / Python 3.12.14 で 70 件成功。
 
+B-2 の正式受入は先行 HEAD `e601be31352e262002bc0f5dcfc26ebdcdd303f1` と最終試験 HEAD `bff175dd161ab2070b8c0ea879b1ec139fe3d84f` の累積で G01〜G14 がすべて PASS。最終試験 HEAD の GPU 不要テストは115件成功し、CI は push・pull_request 各7ジョブが成功した。[正式受入記録と検証環境](b-2-acceptance-record.md)
+
 ## 工程
 
 1. B-2A。ComfyUI V3 登録とモデル探索、配布 JSON v2 の許可項目、選択ごとの不変 ModelSpec。B-1 の試験専用入口は明示有効化を維持する。
@@ -45,7 +47,7 @@ Chromium のヘッドレス試験を両 Frontend 版の配布アセットで実�
 
 ## PR #3 再レビュー R01〜R04
 
-再レビュー開始点は `1d4d143c00a7d3dcb50c196deba5c8be82c618f0`。基準 main は冒頭の固定点。版候補は第1節を適用する。
+再レビュー開始点は `1d4d143c00a7d3dcb50c196deba5c8be82c618f0`。基準 main は冒頭の固定点。再レビュー時は上記の固定版を候補に用い、正式対応下限は Gentoo 実機受入で確定した。[対応下限と実機検証環境](b-2-acceptance-record.md#対応下限と実機検証環境)
 
 - **R01。** HTTPの送信を試みた時点を記録し、送信前の失敗と送信後の可能性がある失敗を区別する。送信後は元の中断や期限から独立した最大4秒の期限で `GET /v1/status` を読み、観測結果と状態不明の診断を記録する。元の例外の型・インスタンスとエラー種別は保持する。両固定Basaltの `serve/handler.py:end_headers` が返す `X-Request-Id` と、`serve/handler_chat.py:_openai` が収集後に送る完全な非ストリーム終端応答のID・モデルが一致すれば、その応答自体を終了根拠にできる。 `serve/monitor.py:begin` のIDは別系統で、`serve/service_status.py:v1_status` の件数は共有集計。完全な照合済み応答が無ければ、稼働数0でも当該リクエストの終了は不明とする。追加のPOSTや再送、停止、他者のリクエスト本文・履歴の取得は行わない。
 - **R02。** Managed Auto は退避前のRAM確認に続けて、退避後のドライバー可視VRAMとcgroupを考慮したRAMを採取してログへ記録する。退避によってRAMの余裕が失われた場合も、Load／Wakeの前に拒否する。

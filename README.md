@@ -2,13 +2,17 @@
 
 BasaltをComfyUIの外部推論エンジンとして利用するカスタムノードの開発プロジェクトです。テキスト生成、プロンプト拡張、画像認識、キャプション、自動タグ付け、会話履歴を使った推論を想定しています。初期の実機対象はGentoo Linux上のRTX 5070 Tiです。
 
-**B-2 はドラフトレビューと Gentoo 実機受入の対象です。** Basalt Model Loader と Basalt Generate で基本テキスト推論を行います。Managed は独立 Basalt の遅延起動と Auto GPU 返却、External は既設 Basalt への読み取りとユーザーが要求した推論を備えます。[B-2 実装・検証記録](docs/b-2-implementation.md) · [Gentoo 実機受入手順](docs/b-2-acceptance.md)
+**B-2 は Gentoo 実機で正式受入済みです。** G01〜G14 は累積で全件 PASS。Basalt Model Loader と Basalt Generate で基本テキスト推論を行います。Managed は独立 Basalt の遅延起動と Auto GPU 返却、External は既設 Basalt への読み取りとユーザーが要求した推論を備えます。[B-2 正式受入記録](docs/b-2-acceptance-record.md) · [PR #3](https://github.com/un-nyapo/ComfyUI-Basalt/pull/3)
 
 B-1 のサーバー管理・終了回収は正式受入済みです。2026-12-16 の Gentoo で G01〜G10 がすべて PASS し、PR #2 で `main` に反映されました。[正式受入記録](docs/b-1-server-management.md#b-1-正式受入記録)
 
 - **Simple by default.** 標準構成はModel LoaderとGenerateの2ノードを目指します。
 - **Powerful when needed.** 詳細な生成・モデル設定を必要に応じて選べるようにします。
 - **Complexity stays inside.** サーバー起動やメモリ調整は、判断に必要な情報を取得できる範囲で自動化します。
+
+## B-2 の対応環境
+
+対応下限は **ComfyUI 0.47.0、ComfyUI Frontend 1.61.13、Basalt 0.7.3** です。実機は Gentoo Linux／RTX 5070 Ti で、共有 GPU は ComfyUI の同時ワークフロー数1で検証しました。未検証の将来版は互換性の保証対象外です。[実機環境と固定コミット](docs/b-2-acceptance-record.md#対応下限と実機検証環境) · [GPU 不要 CI の確認範囲](docs/b-2-acceptance-record.md#gpu-不要の検証と-ci-の固定点)
 
 ## 基本テキスト生成
 
@@ -20,6 +24,7 @@ ComfyUI の `custom_nodes` にこのリポジトリを配置し、B-1 と同じ�
 - [内部アーキテクチャ](docs/architecture.md)
 - [上流API・互換性調査](docs/upstream-compatibility.md)
 - [B-1 サーバー管理基盤・Gentoo 実機受入記録と手順](docs/b-1-server-management.md)
+- [B-2 Gentoo 実機受入手順](docs/b-2-acceptance.md)
 - [テスト・実機受入方針](docs/testing.md)
 - [ロードマップと工程ごとの受入条件](docs/roadmap.md)
 - [事前実機検証記録](docs/preflight.md)

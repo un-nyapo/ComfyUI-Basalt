@@ -6,8 +6,8 @@
 | B-0A〜D | ノード、サーバー／モデル、VRAM／RAM管理、内部・テスト設計 | ユーザー合意済み。 |
 | B-0E | 正式資料、現行上流の確認、開発規約、B-1開始条件 | PRのChatGPT設計レビューとユーザー確認。 |
 | B-1 | 接続、能力・状態、サーバー自動起動と終了、所有権 | **正式受入済み。** Gentoo の G01〜G10 と GPU 不要の自動テスト・CI が成功。[正式受入記録](b-1-server-management.md#b-1-正式受入記録) |
-| B-2 | モデル探索・Loader・基本テキストGenerate・基本キャッシュ | 実装・ドラフトレビュー段階。遅延ロードと基本推論を検証し、Gentoo 実機受入へ進む。Managed Autoの完了時のGPU解放と異常時の後処理を備え、共有GPUは[標準の直列実行](testing.md#gentoo実機での統合受入)で受け入れる。 |
-| B-3 | Vision、画像バッチ、複数回答・Messages | モデル別の能力、画像順・回答順・Seedと会話履歴を検証。 |
+| B-2 | モデル探索・Loader・基本テキストGenerate・基本キャッシュ | **正式受入済み。** Gentoo の累積 G01〜G14 が全件 PASS。共有 GPU は標準の直列実行で確認。PR #3 は最終レビュー待ち。[正式受入記録](b-2-acceptance-record.md) |
+| B-3 | Vision、画像バッチ、複数回答・Messages | 着手条件の確定後に、モデル別の能力、画像順・回答順・Seed と会話履歴を検証。[B-3 への引継ぎ](#b-2-完了と-b-3-への引継ぎ) |
 | B-4 | Autoメモリ管理の拡張、明示制御、ComfyUI実機連携 | MOSS Imageとの双方向切替を含むVRAM／RAMの受け渡しを実測。 |
 | B-5 | 詳細Sampling／モデル設定、Thinking、統計、キャッシュ拡張 | 上流対応と明示設定の扱い、分離・計測、キャッシュを検証。 |
 | B-6 | 環境設定UI、Profile／モデル管理、エラー表示 | 設定手順と利用者が操作できる回復案を確認。 |
@@ -86,6 +86,16 @@ B-1の起動案は `bin/basalt serve --config <絶対パス> --python <専用Pyt
 
 - モデル探索、Loader、基本テキスト Generate と基本キャッシュを設計する。最初の Generate まで起動・ロードを遅延し、実効構成が一致する場合は B-1 Runtime を再利用する。[Runtime の入口](b-1-server-management.md#b-2-から使う入口)
 - Managed Auto は完了時の GPU 解放と異常時の後処理を設計し、共有 GPU は ComfyUI 標準の直列実行で受け入れる。External のプロセス・ロード設定の所有権は外部オペレーターに残す。[テスト・実機受入方針](testing.md#gentoo実機での統合受入)
-- V3 と ComfyUI／Frontend の対応下限、モデル識別とキャッシュ無効化は B-2 の設計課題。B-1 の実機受入は記録した版・CLI・試験条件に対応し、終了連動の保証範囲は R03 の承認設計を引き継ぐ。[上流調査の判断事項](upstream-compatibility.md#設計との差異と判断事項) · [R03 の保証範囲](b-1-r03-implementation.md#停止と非常時回収)
+- B-2 では V3 を採用し、ComfyUI／Frontend の対応下限、モデル識別とキャッシュ無効化を受入で確認した。B-1 の実機受入は記録した版・CLI・試験条件に対応し、終了連動の保証範囲は R03 の承認設計を引き継ぐ。[上流調査の判断事項](upstream-compatibility.md#設計との差異と判断事項) · [R03 の保証範囲](b-1-r03-implementation.md#停止と非常時回収)
 
 B-2 の工程別の記録は [実装・検証記録](b-2-implementation.md)、G01〜G14 の条件は [Gentoo 実機受入手順](b-2-acceptance.md) を参照する。
+
+## B-2 完了と B-3 への引継ぎ
+
+| ゲート | 状態 |
+| --- | --- |
+| B-2 正式受入 | 先行と最終試験を累積し、B-2 G01〜G14、B-1 回帰 G01〜G10、起動途中 SIGTERM 補足観測を受入。対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。[正式受入記録](b-2-acceptance-record.md) |
+| B-2 の統合 | [PR #3](https://github.com/un-nyapo/ComfyUI-Basalt/pull/3) の最終レビューとユーザーによるマージを待つ。 |
+| B-3 着手 | PR #3 のマージを反映した `main` を実装基準にする。設計レビューとユーザー確認で、Vision のモデル別対応、画像バッチ、複数回答と Messages の責務・受入条件を確定する。 |
+
+JSON 設定のエラー表示は受入ツールの今後の改善事項として追跡する。[試験ツールの改善事項](b-2-final-acceptance.md#試験ツールの改善事項)
