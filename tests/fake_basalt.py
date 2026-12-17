@@ -1,9 +1,10 @@
-"""A real child/listener with the Basalt CPU-free read contract for B-1 tests."""
+"""A real child/listener with the Basalt GPU-free test contract."""
 
 import argparse
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -90,6 +91,9 @@ for _ in range(300):
     if behavior == "flood":
         print("x" * (1024 * 1024), file=sys.stderr, flush=True)
     probes = 0
+    phase = "unloaded"
+    hold_gpu = False
+    lost_chat = False
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -109,7 +113,15 @@ for _ in range(300):
             start = "ready"
             if behavior in ("starting", "hold") and (behavior == "hold" or probes <= 2):
                 start = "starting"
-            code, body = sample_response(route, model, startup=start, failed=behavior == "failed")
+            code, body = sample_response(route, model, startup=start, failed=behavior == "failed", phase=phase)
+            if behavior.startswith("b2_"):
+                if route in ("/health", "/v1/status"):
+                    body["swap"] = None
+                if route == "/v1/status":
+                    body.update(external_sleep=hold_gpu, activity={"in_flight": int(lost_chat)},
+                                concurrency={"running": 0, "queued": 0, "preempted": 0})
+                for row in body.get("models", []):
+                    row["kv"] = {"supported": ["fp16", "int8"]}
             if behavior == "starting":
                 if probes == 1 and route in ("/v1/status", "/v1/models"):
                     code, body = 503, {"error": {"type": "server_error"}}
@@ -126,6 +138,55 @@ for _ in range(300):
             if behavior == "missing_flags" and route == "/v1/status":
                 body.pop("loaded", None)
             self.reply(code, body)
+
+        def do_POST(self):
+            nonlocal phase, hold_gpu, lost_chat
+            if not behavior.startswith("b2_"):
+                return self.reply(405, {})
+            if self.headers.get("Authorization") != "Bearer " + token:
+                return self.reply(401, {})
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with (Path.cwd() / "operations").open("a") as stream:
+                print(json.dumps([self.path, payload]), file=stream)
+            if self.path == "/v1/load" and not hold_gpu:
+                phase = "loaded"
+                return self.reply(200, {"status": "loaded"})
+            if self.path == "/wake" and payload == {}:
+                phase, hold_gpu = "loaded", False
+                return self.reply(200, {"status": "awake"})
+            if self.path == "/sleep" and payload == {}:
+                if behavior == "b2_no_ram":
+                    return self.reply(503, {"status": "no ram"})
+                if behavior == "b2_stays_awake":
+                    return self.reply(200, {"status": "asleep"})
+                phase, hold_gpu = "asleep", True
+                if behavior == "b2_sleep_lost":
+                    return
+                return self.reply(200, {"status": "asleep"})
+            if self.path == "/v1/unload":
+                if behavior == "b2_stays_awake":
+                    return self.reply(200, {"status": "unloaded"})
+                phase = "unloaded"
+                if behavior == "b2_no_ram":
+                    hold_gpu = True
+                return self.reply(200, {"status": "unloaded"})
+            if self.path == "/v1/chat/completions" and phase == "loaded":
+                once = Path("chat_disconnected")
+                if behavior in ("b2_disconnect", "b2_disconnect_busy") or (
+                    behavior == "b2_disconnect_once" and not once.exists()
+                ):
+                    once.touch()
+                    lost_chat = behavior == "b2_disconnect_busy"
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                if behavior == "b2_pending":
+                    time.sleep(1.4)
+                return self.reply(200, {"object": "chat.completion", "id": "chatcmpl-mock",
+                                       "model": "different" if behavior == "b2_wrong_model" else model,
+                                       "choices": [{"index": 0, "finish_reason": "stop",
+                                                    "message": {"role": "assistant", "content": "  <tag>本文 ",
+                                                                "reasoning_content": " thought "}}]})
+            return self.reply(409, {"status": "busy"})
 
         def reply(self, code, body):
             raw = body if isinstance(body, bytes) else json.dumps(body).encode()

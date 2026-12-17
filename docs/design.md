@@ -81,3 +81,11 @@ Externalの場合は非干渉を優先する。共有GPUを解放できるとの
 後続ノードのGPU使用状況に基づく解放省略、連続Basaltノードの最適化、Elastic VRAMは将来候補とする。必要性が確認できた段階で、Profile管理UI、Externalの権限付与UI、Compatible / Dedicated相当の選択や互換構成の再利用、複数モデル常駐、ComfyUIとの深い統合、Windows実機対応も検討する。
 
 Basaltの自動導入・更新、量子化・形式変換、推論エンジンやチャットアプリの自作、モデルダウンロード管理、複数サーバーの負荷分散、グラフ全体の最適スケジューリングは初期対象外とする。
+
+## B-2 の公開ノード
+
+基本テキスト推論は Gentoo 実機で正式受入済み。対応下限は ComfyUI 0.47.0、ComfyUI Frontend 1.61.13、Basalt 0.7.3。共有 GPU は ComfyUI の同時ワークフロー数1で確認した。[B-2 正式受入記録](b-2-acceptance-record.md)
+
+V3 の `BasaltModelLoader` は Managed で `model`、`profile`（default は継承元なし）、`context_length`（0 は継承）、`kv_cache`（auto は継承）を取り、不変の `BASALT_MODEL` を返す。External は接続先に登録された ID を選ぶ。配布 Profile は JSON v2 の明示選択。GPU、Context、KV の許可項目を取り込む。
+
+`BasaltGenerate` はテキスト入力と System Prompt、既定の Max Tokens 1024（0 は省略）、三つの Sampling モード、32ビットの Seed（既定0、固定）を受け取る。出力順は `text`、`reasoning`。Managed は Auto、Vision は内部で off。画像・会話・Advanced 設定・メモリの手動制御は後続工程に属する。[実装・検証記録](b-2-implementation.md)

@@ -251,6 +251,27 @@ class OwnedProcess:
             raise BasaltError(ErrorCode.PORT, "The managed port is held by another listener.")
         return bool(owned) and self.alive()
 
+    def verify_connection(self, sock, deadline):
+        """Match the accepted TCP socket in the live owned process before POST."""
+        local, remote = sock.getsockname(), sock.getpeername()
+        if local[0] != LOOPBACK or remote != (LOOPBACK, self.port):
+            raise BasaltError(ErrorCode.OWNERSHIP, "Managed connection has an unexpected peer.")
+        address = f"{int.from_bytes(ipaddress.IPv4Address(LOOPBACK).packed, sys.byteorder):08X}"
+        server = f"{address}:{self.port:04X}"
+        client = f"{address}:{local[1]:04X}"
+        while time.monotonic() < deadline and self.verify_listener():
+            try:
+                with Path("/proc/net/tcp").open(encoding="ascii") as table:
+                    next(table)
+                    matches = {row[9] for line in table if (row := line.split())[1:4] == [server, client, "01"]}
+                if matches - {"0"} and matches <= _socket_inodes(Path("/proc") / str(self.pid)):
+                    if self.verify_listener():
+                        return
+            except (OSError, ValueError, IndexError):
+                break
+            time.sleep(0.01)
+        raise BasaltError(ErrorCode.OWNERSHIP, "Could not prove the accepted Managed connection before POST.")
+
     def _released(self) -> bool:
         if self.journal_fd is not None:
             from .supervisor import recorded_inodes
@@ -330,9 +351,10 @@ class ProcessManager:
         self._require_managed()
         if sys.platform != "linux" or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
             raise BasaltError(ErrorCode.UNSUPPORTED, "Managed requires Linux with pidfd support.")
-        if not isinstance(model, ModelSpec) or not isinstance(model.model_id, str) or not re.fullmatch(
+        if (not isinstance(model, ModelSpec) or model.mode is not Mode.MANAGED
+                or not isinstance(model.model_id, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", model.model_id
-        ):
+        )):
             raise BasaltError(ErrorCode.CONFIG, "Supply a local model and a valid model_id.")
         try:
             root = absolute_path(self._config.basalt_root, "basalt_root").resolve(strict=True)
@@ -345,18 +367,26 @@ class ProcessManager:
             raise BasaltError(ErrorCode.CONFIG, "Check that the Basalt root and model path exist.") from None
         if not root.is_dir():
             raise BasaltError(ErrorCode.CONFIG, "basalt_root must be an installation directory.")
-        if requested_model.suffix != ".basalt" or path.suffix != ".basalt":
+        if requested_model.suffix.lower() != ".basalt" or path.suffix.lower() != ".basalt":
             raise BasaltError(ErrorCode.CONFIG, "The model must be a .basalt file.")
         files = [
             _file_identity(executable, "bin/basalt", execute=True),
             _file_identity(python, "the dedicated Basalt Python", execute=True),
             _file_identity(path, "the Basalt model"),
         ]
+        if model.identity is not None and model.identity != files[-1]:
+            raise BasaltError(ErrorCode.CONFLICT, "The selected model changed. Re-evaluate the Loader.")
         if not files[-1][2]:
             raise BasaltError(ErrorCode.CONFIG, "The Basalt model is empty.")
         for venv in (python.parent / "pyvenv.cfg", python.parent.parent / "pyvenv.cfg"):
             if venv.exists():
                 files.append((venv, _file_identity(venv, "pyvenv.cfg")))
+        # The native launcher executes the Python server from this install.
+        # Include its source files so an in-place server update changes the plan.
+        server = root / "serve"
+        for source in sorted(server.rglob("*")):
+            if source.suffix in (".py", ".jinja") and "tests" not in source.relative_to(server).parts:
+                files.append((source, _file_identity(source, "an installed Basalt server source")))
         entry = {"model": str(path), "alias": model.model_id, "vision": "off"}
         if model.gpu is not None:
             if type(model.gpu) is not int or model.gpu < 0:

@@ -1,6 +1,6 @@
 """Configuration-independent Runtime contracts."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 
@@ -61,10 +61,15 @@ class ModelSpec:
     """Trusted local input. The integration layer validates and normalizes it."""
 
     model_id: str
-    path: str
+    path: str | None = field(repr=False)
     gpu: int | None = None
     max_context: int | None = None
     kv: str | None = None
+    mode: Mode = Mode.MANAGED
+    identity: tuple[int, int, int, int, int] | None = None
+    selection: tuple[str, str, int, str] | None = field(default=None, repr=False)
+    profile_digest: str | None = field(default=None, repr=False)
+    profile_identity: tuple[str, tuple[int, int, int, int, int]] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -82,6 +87,7 @@ class Capabilities:
     props_features: tuple[str, ...] | None = None
     input_modalities: tuple[str, ...] | None = None
     reasoning_efforts: tuple[str, ...] | None = None
+    kv_formats: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +101,9 @@ class RuntimeState:
     selected: str | None = None
     external_sleep: bool | None = None
     capabilities: Capabilities | None = None
+    in_flight: int | None = None
+    queued: int | None = None
+    transitioning: bool | None = None
     checked_at: float | None = None  # monotonic clock
     error: ErrorCode | None = None
     detail: str | None = None

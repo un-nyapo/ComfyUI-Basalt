@@ -22,7 +22,8 @@ spec = importlib.util.spec_from_file_location("ComfyUI-Basalt", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
-assert module.NODE_CLASS_MAPPINGS == {}
+assert not hasattr(module, "NODE_CLASS_MAPPINGS")
+assert callable(module.comfy_entrypoint)
 print("imported", flush=True)
 """
 

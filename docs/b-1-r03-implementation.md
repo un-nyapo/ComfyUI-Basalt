@@ -43,61 +43,14 @@ python3 -B -m tools.b1_acceptance run "$B1_SETTINGS" --output ./b1-results-r03
 - **G07。** ツールが試験用 CLI ホストに SIGTERM を送り、実終了と、監督がホスト終了を検出して所有 Basalt を停止・回収した記録を確認する。試験用リスナー、保護ファイル、監督の残留なしが必要。試験ツール自身の事後救済は別の証跡であり、G07 の合格根拠には使わない。普段の起動が systemd やラッパーなら、CLI 試行に加えて設定した起動形態も試す。
 - **G08。** 独立した二つの試行で、表示されたホスト PID に対してそれぞれ `KILL` と入力して承認する。`stop_on_exit=false` の試行では残留・非引継ぎ・試験ツールによる安全な復旧を確認する。既定値の試行では、監督がホストだけの強制終了を検知して自動回収することを確認する。
 - **証跡。** 起動前・Ready・停止後のプロセス構成、RAM、VRAM、リスナーを収集する。監督の RSS、GPU 計算プロセス一覧、GPU デバイス FD を Ready 時に確認する。監督からの停止結果は試験ツールの所有者限定ソケットで、送信プロセスの資格情報と試行 ID を照合して記録する。ツールの救済は別イベントとして保存する。
-- **提出。** 終了時に表示される `run` の `b1-result-*.tar.gz` を添付する。例えば G07・G08 の再試験には `--only G07 G08` を使う。 [既存の実機受入手順書](b-1-server-management.md#受入ツールで実施)
+- **提出。** 終了時に表示される `run` の `b1-result-*.tar.gz` と隣の `.tar.gz.sha256` を添付する。例えば G07・G08 の再試験には `--only G07 G08` を使う。 [既存の実機受入手順書](b-1-server-management.md#受入ツールで実施)
 
 ### 起動途中の SIGTERM 補足観測
 
 通常の G07 は Ready からの停止を判定する。下記は別の試験ホストと出力先で登録中の停止を観測する補足試行。事前確認済みの `B1_SETTINGS` を使い、リポジトリのルートで実行する。監督と Basalt の親子関係・待受を照合したうえで、受入ツールの pidfd から試験ホストだけに SIGTERM を送る。Ready が先に成立した場合はタイミング未捕捉として扱う。補足試行の結果は、保存済みの G07 判定と別に扱う。
 
 ```sh
-python3 -B - run "$B1_SETTINGS" --only G07 --output ./b1-results-r05-startup <<'PYTHON'
-import signal
-from concurrent.futures import ThreadPoolExecutor
-
-from tools.b1_acceptance import checks, linux
-from tools.b1_acceptance.__main__ import main
-from tools.b1_acceptance.trial import Held, require
-
-
-def observe_startup(run):
-    run.event("supplementary_startup_sigterm")
-    with ThreadPoolExecutor(max_workers=1) as pool, run.trial() as trial:
-        trial.start()
-        pending = pool.submit(trial.ask_raw, "start")
-
-        def registering():
-            if pending.done():
-                raise Held("登録中の SIGTERM は未捕捉")
-            state = trial.ask_raw("status").get("state", {})
-            if (state.get("phase") == "Starting" and state.get("pid") and state.get("port")
-                    and trial.track_child(state["pid"], state["port"])):
-                code, body = checks.http_get(state["port"], "/health", json_limit=65536)
-                if (code == 503 and isinstance(body, dict) and isinstance(body.get("startup"), dict)
-                        and body["startup"].get("state") == "starting"):
-                    return state
-
-        state = linux.wait_for(registering, 120, interval=0.03)
-        if not state or pending.done():
-            raise Held("登録中の SIGTERM は未捕捉")
-        run.event("registration_observed", state=state)
-        trial.snapshot("before_startup_sigterm", memory=False)
-        if pending.done():
-            raise Held("登録中の SIGTERM は未捕捉")
-        require(trial.checked_signal(signal.SIGTERM), "試験ホストへの SIGTERM 送信に失敗")
-        exited = linux.wait_for(trial.host_released, 35)
-        run.event("host_stop", trigger="startup_SIGTERM", exit_code=trial.exit_code())
-        recovered = trial.auto_recovered()
-        trial.snapshot("after_startup_sigterm")
-        if any(row["phase"] == "Ready" for row in trial.logs()["runtime"]):
-            raise Held("Ready が先に成立したため登録中の判定は保留")
-        require(exited and trial.exit_code() == -signal.SIGTERM and recovered,
-                "ホストの終了または監督自身の回収を確認できません")
-        raise Held("補足観測で登録中の SIGTERM と監督の回収を確認。通常の G07 は別試行")
-
-
-checks.CHECKS["G07"] = observe_startup
-raise SystemExit(main())
-PYTHON
+python3 -B -m tools.b1_acceptance run "$B1_SETTINGS" --startup-sigterm --output ./b1-results-r05-startup
 ```
 
-成功時も補足観測のため `report.md` は保留、終了コードは2になる。出力されたアーカイブの `G07.json` で、`supplementary_startup_sigterm`、登録中の状態、ホスト終了コード `-15`、`supervisor_recovery` の `cause=host_exit` と `released=true`、停止後の待受・プロセス・保護ファイルの消失を確認する。Ready 先行や PID 照合不能を捕捉成功に含めず、試験ツールの事後救済は回収結果と区別する。Cloud の模擬試験と Gentoo 実機の両方で、登録中の SIGTERM と監督自身による回収、救済シグナル送信なしを確認した。[Gentoo の補足観測結果](b-1-server-management.md#起動途中の-sigterm-補足観測)
+成功時も補足観測のため `report.md` は保留、終了コードは2になる。出力されたアーカイブの `G07.json` で、`supplementary_startup_sigterm`、登録中の状態、ホスト終了コード `-15`、`supervisor_recovery` の `cause=host_exit` と `released=true`、停止後の待受・プロセス・保護ファイルの消失、`startup_sigterm_observed`、回収完了を確認する。Ready 先行や PID 照合不能を捕捉成功に含めず、試験ツールの事後救済は回収結果と区別する。Cloud の模擬試験と Gentoo 実機の両方で、登録中の SIGTERM と監督自身による回収、救済シグナル送信なしを確認した。[Gentoo の補足観測結果](b-1-server-management.md#起動途中の-sigterm-補足観測)

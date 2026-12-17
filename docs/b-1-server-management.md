@@ -1,6 +1,6 @@
 # B-1 サーバー管理基盤
 
-**B-1 正式受入済み。** R03・R05 適用後の Gentoo 実機回帰で G01〜G10 がすべて PASS。[PR #2](https://github.com/un-nyapo/ComfyUI-Basalt/pull/2) はマージ待ち。製品ノードの登録件数は0件。受入条件は [ロードマップ](roadmap.md#b-1-実装対象と境界) に従う。
+**B-1 正式受入済み。** R03・R05 適用後の Gentoo 実機回帰で G01〜G10 がすべて PASS し、PR #2 で `main` に反映した。B-1 の製品ノード登録は0件。[PR #2](https://github.com/un-nyapo/ComfyUI-Basalt/pull/2) · [受入条件](roadmap.md#b-1-実装対象と境界)
 
 ## B-1 正式受入記録
 
@@ -52,6 +52,10 @@
 | R05 停止と起動公開の競合・高い FD 番号 | R03 実装レビューの2指摘に対応。決定的な同期と FD 1100超を使う GPU 不要テストで修正を確認。 | G04 の登録中停止を含め実機回帰 PASS。高い FD 番号の検証は自動テストで実施。 |
 
 実機受入 HEAD では Cloud の CPython 3.12.14 と 3.13.5 で GPU 不要テストがそれぞれ70件成功し、GitHub Actions の push・pull request 各3ジョブ、合計6ジョブが成功した。[自動テストと CI](b-1-r03-implementation.md#r05-の修正と検証) · [第1回の FAIL・保留と R04 再試験の履歴](b-1-r03-r04.md)
+
+### B-2 での B-1 回帰
+
+PR #3 の最終実機試験 HEAD `bff175dd161ab2070b8c0ea879b1ec139fe3d84f` では、B-1 通常回帰が全10件 PASS。別試行で登録中の SIGTERM と監督自身による回収、救済シグナルの送信なし、残留なしを確認した。これらは B-2 G14 の根拠に含める。[B-2 正式受入記録と証跡](b-2-acceptance-record.md#最終補足)
 
 ## 実装と設定
 
