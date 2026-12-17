@@ -6,6 +6,8 @@
   "basalt_python": "/opt/basalt/.venv/bin/python",
   "model": "/models/Qwen4-35B-A3B-Unbound-v1.4-NVFP4.basalt",
   "profile": "/models/unbound-distributed-profile.json",
+  "second_model": null,
+  "second_profile": null,
   "context_length": 0,
   "kv_cache": "auto",
   "max_tokens": 1024

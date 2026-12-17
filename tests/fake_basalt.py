@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -92,6 +93,7 @@ for _ in range(300):
     probes = 0
     phase = "unloaded"
     hold_gpu = False
+    lost_chat = False
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -116,7 +118,7 @@ for _ in range(300):
                 if route in ("/health", "/v1/status"):
                     body["swap"] = None
                 if route == "/v1/status":
-                    body.update(external_sleep=hold_gpu, activity={"in_flight": 0},
+                    body.update(external_sleep=hold_gpu, activity={"in_flight": int(lost_chat)},
                                 concurrency={"running": 0, "queued": 0, "preempted": 0})
                 for row in body.get("models", []):
                     row["kv"] = {"supported": ["fp16", "int8"]}
@@ -138,7 +140,7 @@ for _ in range(300):
             self.reply(code, body)
 
         def do_POST(self):
-            nonlocal phase, hold_gpu
+            nonlocal phase, hold_gpu, lost_chat
             if not behavior.startswith("b2_"):
                 return self.reply(405, {})
             if self.headers.get("Authorization") != "Bearer " + token:
@@ -169,6 +171,14 @@ for _ in range(300):
                     hold_gpu = True
                 return self.reply(200, {"status": "unloaded"})
             if self.path == "/v1/chat/completions" and phase == "loaded":
+                once = Path("chat_disconnected")
+                if behavior in ("b2_disconnect", "b2_disconnect_busy") or (
+                    behavior == "b2_disconnect_once" and not once.exists()
+                ):
+                    once.touch()
+                    lost_chat = behavior == "b2_disconnect_busy"
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
                 if behavior == "b2_pending":
                     time.sleep(1.4)
                 return self.reply(200, {"object": "chat.completion", "id": "chatcmpl-mock",

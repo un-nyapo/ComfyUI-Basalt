@@ -1,5 +1,6 @@
 """Cloud-side harness regressions with a real test socket and CPU-only fixtures."""
 
+import hashlib
 import json
 import os
 import signal
@@ -166,6 +167,27 @@ class AcceptanceToolTests(unittest.TestCase):
         self.assertEqual(set(path.name for path in run.workspace.iterdir()), {"home"})
         self.assertIn('"complete": true', (run.report.directory / "G05.json").read_text())
         self.assertTrue(evidence.archive(run.report.directory).is_file())
+
+    def test_startup_sigterm_archives_supervisor_recovery_without_rescue(self):
+        self.inst.behavior("hold")
+        outcome = self.driver("run", self.config, "--startup-sigterm", "--output", self.root / "out")
+        self.assertEqual(outcome.returncode, 2, outcome.stderr)
+        artifact, = (self.root / "out").glob("*.tar.gz")
+        checksum = artifact.with_suffix(".gz.sha256").read_text().split()[0]
+        self.assertEqual(checksum, hashlib.sha256(artifact.read_bytes()).hexdigest())
+        with tarfile.open(artifact) as archive:
+            evidence_by_file = {Path(member.name).name: json.load(archive.extractfile(member))
+                                for member in archive if member.name.endswith(".json")}
+        self.assertEqual(evidence_by_file["environment.json"]["suite"], "startup_sigterm")
+        self.assertEqual(evidence_by_file["results.json"]["counts"], {
+            "PASS": 0, "FAIL": 0, "保留": 1, "未実施": 9,
+        })
+        events = evidence_by_file["G07.json"]
+        self.assertTrue(any(event["event"] == "startup_sigterm_observed" for event in events), events)
+        recovery = next(event["result"] for event in events if event["event"] == "supervisor_recovery")
+        self.assertEqual(recovery["cause"], "host_exit")
+        self.assertTrue(recovery["released"])
+        self.assertFalse(any(event["event"] == "recovery_signal" and event["sent"] for event in events))
 
     def test_g08_recovery_and_resume_use_only_pinned_identities(self):
         run = self.setup_run("G08")

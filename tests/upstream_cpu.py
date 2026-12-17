@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from tools.b1_acceptance import linux
 from tools.b2_acceptance import api
@@ -214,6 +215,50 @@ raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
     subprocess.run([sys.executable, "-B", "-c", snippet, str(ROOT)], cwd=comfy, check=True, timeout=60)
 
 
+def run_supplements(comfy, directory):
+    from tools.b2_acceptance.__main__ import Trial
+    from tools.b2_acceptance.faults import CPU_ADAPTER, exercise_faults, fixture_config
+    from tools.b2_acceptance.supplement import GROUP_A, exercise_selected, group_kv, prerequisites
+
+    faults = {}
+    outcome = exercise_faults(directory, {"comfy_python": Path(sys.executable), "comfy_root": comfy},
+                              os.environ.copy(), faults, ROOT)
+    assert outcome[0] == "PASS", faults
+    models = directory / "models"
+    models.mkdir()
+    install, config = fixture_config(models, comfy, behavior="b2_ready")
+    other = install.root / "b.basalt"
+    other.write_bytes(b"second model fixture")
+    config.update(supplement=True, second_model=other, second_profile=True,
+                  second=config["baseline"] | {"profile": {"gpu": 0, "max-context": 4096, "kv": "fp16"}})
+    assert not prerequisites(config, GROUP_A, None)
+    work = models / "trial"
+    work.mkdir()
+    status = dict.fromkeys(GROUP_A, ("未実施", ""))
+    observations = {}
+    trial = Trial(work, config, os.environ.copy(), {}, cpu_fixture=CPU_ADAPTER)
+    try:
+        with patch("tools.b2_acceptance.__main__.evidence.memory", return_value={"compute_mib": []}), trial:
+            exercise_selected(trial, status, observations, GROUP_A)
+        assert all(outcome[0] == "PASS" for outcome in status.values()), status
+        assert not trial.operations.scan(final=True)["issues"]
+    except Exception:
+        if trial.log.exists():
+            print(trial.log.read_text()[-12000:], file=sys.stderr)
+        raise
+    kv_work = models / "kv-trial"
+    kv_work.mkdir()
+    kv_trial = Trial(kv_work, config, os.environ.copy(), {}, cpu_fixture=CPU_ADAPTER)
+    try:
+        with patch("tools.b2_acceptance.__main__.evidence.memory", return_value={"compute_mib": []}), kv_trial:
+            assert group_kv(kv_trial, {})[0] == "PASS"
+    except Exception:
+        if kv_trial.log.exists():
+            print(kv_trial.log.read_text()[-12000:], file=sys.stderr)
+        raise
+    print("Supplemental model switching, KV rejection, cache invalidation and isolated post-dispatch failures passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("comfy", type=Path)
@@ -222,3 +267,6 @@ if __name__ == "__main__":
         comfy = args.comfy.resolve()
         run(comfy, Path(temporary))
         real_interrupt_exception(comfy)
+        supplements = Path(temporary) / "supplements"
+        supplements.mkdir()
+        run_supplements(comfy, supplements)

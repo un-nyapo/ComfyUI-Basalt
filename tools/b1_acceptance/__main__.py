@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from . import evidence, linux
-from .checks import CHECKS
+from .checks import CHECKS, startup_sigterm
 from .trial import ROOT, Failed, Held, Trial, child_environment, confirm, settings
 
 from basalt_bridge.types import BasaltError
@@ -201,7 +201,7 @@ class Run:
             if not clean and sys.exc_info()[0] is None:
                 raise Held("試験専用プロセスを安全に回収できませんでした")
 
-    def tests(self, selected):
+    def tests(self, selected, *, startup=False):
         for key in selected:
             print(f"{key}  {evidence.EXPECT[key]}", flush=True)
             if self.cleanup_blocked:
@@ -219,7 +219,7 @@ class Run:
             self.event("started")
             started = time.monotonic()
             try:
-                message = CHECKS[key](self)
+                message = startup_sigterm(self) if startup else CHECKS[key](self)
                 status = "PASS" if self.gentoo else "保留"
                 if not self.gentoo:
                     message = "Gentoo 実機証跡待ち。観測結果は試験別 JSON を参照"
@@ -264,7 +264,9 @@ def main():
         sub.add_argument("config", type=Path)
         sub.add_argument("--output", type=Path, default=Path.cwd() / "b1-results")
         if name == "run":
-            sub.add_argument("--only", nargs="+", choices=CHECKS, metavar="ID", help="G01〜G10 から選択")
+            selection = sub.add_mutually_exclusive_group()
+            selection.add_argument("--startup-sigterm", action="store_true", help="G07 の起動途中の補足観測")
+            selection.add_argument("--only", nargs="+", choices=CHECKS, metavar="ID", help="G01〜G10 から選択")
     commands.add_parser("archive").add_argument("result", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
@@ -278,8 +280,13 @@ def main():
         parser.exit(2, "Linux、CPython 3.10 以上、pidfd が必要です\n")
     if os.geteuid() == 0:
         parser.exit(2, "通常ユーザーで実行してください\n")
+    startup = args.command == "run" and args.startup_sigterm
     selected = list(dict.fromkeys(args.only or CHECKS)) if args.command == "run" else []
+    if startup:
+        selected = ["G07"]
     report = evidence.Report(args.output, selected)
+    if startup:
+        report.environment["suite"] = "startup_sigterm"
     workspace = Path(tempfile.mkdtemp(prefix="b1-", dir="/tmp"))
     run = Run(report, workspace)
     previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
@@ -293,7 +300,10 @@ def main():
             os.close(fd)
         run.preflight(args.config, live_run=args.command == "run")
         if args.command == "run":
-            run.tests(selected)
+            if startup:
+                run.tests(selected, startup=True)
+            else:
+                run.tests(selected)
             statuses = {report.results[key]["status"] for key in selected}
             code = 1 if "FAIL" in statuses else 2 if statuses - {"PASS"} else 0
     except (Held, BasaltError, OSError, ValueError, RuntimeError) as exc:

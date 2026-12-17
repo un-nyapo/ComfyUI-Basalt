@@ -1,14 +1,12 @@
 """Run B-2 observations in an isolated Gentoo ComfyUI and package redacted evidence."""
 
 import argparse
-import hashlib
 import json
 import os
 import platform
 import signal
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -19,11 +17,12 @@ from basalt_bridge.integration.memory import _ram_mib
 from basalt_bridge.integration.models import KV_FORMATS, MAX_CONTEXT, profile_load_settings
 from basalt_bridge.types import BasaltError
 from tools.b1_acceptance import evidence, linux
-from tools.b1_acceptance.__main__ import python_info
+from tools.b1_acceptance.__main__ import defer_interrupts, interrupt, python_info
 from tools.b1_acceptance.trial import Held, child_environment, private_json
 
 from . import api
 from .operations import OperationLog
+from .checks import _events, _resource_hold, _returned, _returned_at, _routes, _successful, managed_graph
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
@@ -44,6 +43,7 @@ CASES = {
 }
 # Delimit the cases whose full PASS criteria can be established by this runner.
 AUTOMATED = {"G02", "G05", "G07", "G12"}
+SUPPLEMENT = {"A": ("G02", "G06", "G09"), "B": ("G03", "G13")}
 
 
 def _path(data, name, *, executable=False):
@@ -76,7 +76,7 @@ def _model_settings(data, config, *, prefix=""):
 
 
 
-def preflight(settings, env, *, external=False):
+def preflight(settings, env, *, external=False, selected=(), observations=None):
     data = read_settings(settings, "B-2 acceptance settings")
     sha = evidence.sha(ROOT)
     if not sha or data.get("expected_sha") != sha:
@@ -95,6 +95,11 @@ def preflight(settings, env, *, external=False):
     config["max_tokens"] = _integer(data, "max_tokens", 1024, 1, MAX_TOKENS)
     config["interrupt_max_tokens"] = _integer(data, "interrupt_max_tokens", config["max_tokens"], 1, MAX_TOKENS)
     recorded.update(max_tokens=config["max_tokens"], interrupt_max_tokens=config["interrupt_max_tokens"])
+    if selected and evidence.command(["git", "status", "--porcelain", "--", "__init__.py", "basalt_bridge",
+                                           "tools", "tests"], cwd=ROOT) != "":
+        raise Held("製品コードと試験ツールが対象 HEAD と一致するチェックアウトが必要です")
+    if selected == ("G13",):
+        return config, recorded
     if external:
         config["external"] = _path(data, "external_server_settings")
         if read_settings(config["external"], "External settings").get("mode") != "external":
@@ -110,7 +115,8 @@ def preflight(settings, env, *, external=False):
         raise Held("Basalt の実行ファイルと独立 Python 環境を指定してください")
     config.update(basalt_root=basalt, basalt_python=basalt_python, model=_path(data, "model"))
     for key, extension in (("model", ".basalt"), ("second_model", ".basalt"), ("profile", ".json"), ("second_profile", ".json")):
-        if key not in data:
+        if (key not in data or (key.startswith("second_") and (data[key] is None or
+                (selected and not set(selected) & set(SUPPLEMENT["A"]))))):
             continue
         # Preserve the configuration's named position for its relative model refs.
         if not isinstance(data[key], str):
@@ -119,13 +125,24 @@ def preflight(settings, env, *, external=False):
         if not original.is_absolute() or original.suffix.lower() != extension or not original.is_file():
             raise Held(f"{key} のファイル形式とパスを確認してください")
         config[key] = original if extension == ".json" else original.resolve(strict=True)
-    if not config.get("second_model") and data.keys() & {"second_profile", "second_context_length", "second_kv_cache"}:
+    if ((not selected or set(selected) & set(SUPPLEMENT["A"])) and not config.get("second_model")
+            and any(data.get(key) is not None for key in ("second_profile", "second_context_length", "second_kv_cache"))):
         raise Held("2種類目の設定には second_model が必要です")
     config["baseline"] = _model_settings(data, config)
     if config.get("second_model"):
         config["second"] = _model_settings(data, config, prefix="second_")
-    if "change_context" in data:
+    if not selected and "change_context" in data:
         config["change_context"] = _integer(data, "change_context", None, 1, MAX_CONTEXT)
+    if selected:
+        from .supplement import prerequisites
+        config["supplement"] = True
+        observations["prerequisites"] = prerequisites(config, selected, evidence.sha(basalt))
+        if "G03" in selected and "G03" not in observations["prerequisites"]:
+            source_clean = evidence.command(["git", "status", "--porcelain", "--untracked-files=no",
+                                            "--", "serve", "src"], cwd=basalt) == ""
+            observations["kv_upstream_source_clean"] = source_clean
+            if not source_clean:
+                observations["prerequisites"]["G03"] = "対応 KV のドライランを確認した上流ソースと一致しません"
     initial_ram = _ram_mib()
     gpus = evidence.gpu_rows("gpu", ("index", "uuid", "driver_version", "memory.free", "memory.total"))
     if initial_ram < 8192 or not gpus:
@@ -144,26 +161,14 @@ def preflight(settings, env, *, external=False):
     return config, recorded
 
 
-def fingerprint(path):
-    with path.open("rb") as stream:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def package(directory):
-    output = directory.with_suffix(".tar.gz")
-    with tarfile.open(output, "w:gz") as archive:
-        for name in ("environment.json", "results.json", "observations.json", "report.md"):
-            archive.add(directory / name, arcname=f"{directory.name}/{name}", recursive=False)
-    atomic_sha = f"{fingerprint(output)}  {output.name}\n"
-    evidence.atomic(output.with_suffix(output.suffix + ".sha256"), atomic_sha)
-    return output
+    return evidence.archive(directory, prefix="b2-result-", files={
+        "environment.json", "results.json", "observations.json", "report.md",
+    })
 
 
 class Trial:
-    def __init__(self, directory, config, env, record):
+    def __init__(self, directory, config, env, record, *, cpu_fixture=None):
         self.directory, self.config, self.env, self.record = directory, config, env, record
         self.port = linux.loopback_candidate()
         self.log = directory / "private-comfy.log"
@@ -171,10 +176,16 @@ class Trial:
         self.host = self.handle = None
         self.observed = {}
         self.rescued = False
+        self.cpu_fixture = cpu_fixture
 
     def __enter__(self):
         config = self.config
         custom = self.directory / "custom_nodes"
+        script = self.directory / "main.py"
+        shutil.copyfile(config["comfy_root"] / "main.py", script)
+        tmp = self.directory / "tmp"
+        tmp.mkdir()
+
         custom.mkdir()
         (custom / "ComfyUI-Basalt").symlink_to(ROOT)
         extra = {}
@@ -196,18 +207,29 @@ class Trial:
                 stage_profile(model_dir / "baseline.json", "sample.basalt", config["baseline"]["profile"])
                 stage_profile(model_dir / "equivalent.json", "sample.basalt", config["baseline"]["profile"],
                               alias="acceptance-equivalent")
+            if config.get("supplement") and config.get("paired"):
+                private_json(model_dir / "paired.json", {"version": 2, "models": [
+                    {"model": "sample.basalt", **config["paired"][0]},
+                    {"model": "second.basalt", **config["paired"][1]},
+                ]})
             if config.get("second_profile"):
                 stage_profile(model_dir / "second.json", "second.basalt", config["second"]["profile"])
             server = private_json(self.directory / "server.json", {
                 "mode": "managed", "basalt_python": str(config["basalt_python"]), "basalt_root": str(config["basalt_root"]),
             })
         paths = private_json(self.directory / "extra-model-paths.yaml", extra)
-        self.env = dict(self.env, COMFYUI_BASALT_CONFIG=str(server))
-        command = [str(config["comfy_python"]), "-B", "main.py", "--listen", "127.0.0.1", "--port",
+        self.env = dict(self.env, COMFYUI_BASALT_CONFIG=str(server), PYTHONPATH=str(config["comfy_root"]), TMPDIR=str(tmp))
+        command = [str(config["comfy_python"]), "-B", "-s", str(script), "--listen", "127.0.0.1", "--port",
                    str(self.port), "--disable-auto-launch", "--base-directory", str(self.directory),
-                   "--max-concurrent-workflows", "1", "--extra-model-paths-config", str(paths)]
-        if "external" in config:
+                   "--max-concurrent-workflows", "1", "--extra-model-paths-config", str(paths),
+                   "--disable-all-custom-nodes"]
+        if "external" in config or self.cpu_fixture is not None:
             command.append("--cpu")
+        if self.cpu_fixture is not None:
+            (custom / "acceptance_cpu.py").write_text(self.cpu_fixture, encoding="utf-8")
+            command.extend(("--whitelist-custom-nodes", "ComfyUI-Basalt", "acceptance_cpu.py"))
+        else:
+            command.extend(("--whitelist-custom-nodes", "ComfyUI-Basalt"))
         try:
             with self.log.open("wb") as log:
                 self.host = subprocess.Popen(command, cwd=config["comfy_root"], env=self.env,
@@ -261,22 +283,34 @@ class Trial:
             raise Held("試験プロセスが残留しています。所有確認と回収が必要です")
 
     def __exit__(self, *_):
-        self.close()
+        with defer_interrupts() as pending:
+            self.close()
+        if pending:
+            raise KeyboardInterrupt
 
     def snapshot(self):
         cursor = self.operations.scan(final=True)
         data = evidence.log_tail(self.log)
         family = linux.family(linux.processes(), (self.handle.identity,))
         self.observed.update((row.generation, row) for row in family)
+        ports = {row["port"] for row in data["runtime"] if row["port"] is not None}
+        listeners = linux.owned_listeners(family, ports | {self.port})
         return {"at": evidence.now(), "runtime": data["runtime"], "operation_cursor": cursor,
+                "listeners": listeners,
                 "processes": linux.records(family),
                 "observed_processes": linux.records(self.observed.values()),
                 "memory": evidence.memory({row.pid for row in self.observed.values()}), "versions": data["versions"]}
 
-    def submit(self, workflow, *, interrupt=False, before=None):
+    def submit(self, workflow, *, interrupt=False, before=None, targets=None, capture=None):
         start = time.monotonic()
         before = before or self.snapshot()
-        status, identifier = api.enqueue(self.call, workflow)
+        row = {"submitted_at": before["at"], "before": before}
+        if capture is not None:
+            capture.update(row)
+        status, identifier = api.enqueue(self.call, workflow, targets=targets)
+        row.update(http=status)
+        if capture is not None:
+            capture.update(row)
         observed = False
         if identifier and interrupt:
             def chat_started():
@@ -287,12 +321,15 @@ class Trial:
             if linux.wait_for(chat_started, 60):
                 code, _ = self.call("/interrupt", {"prompt_id": identifier})
                 observed = code == 200
-        execution = api.result(api.history(self.call, identifier, time.monotonic() + 1200)) if identifier else {}
+        execution = api.result(api.history(self.call, identifier, time.monotonic() + 1200),
+                               include_rejection=capture is not None, targets=targets) if identifier else {}
         after = self.snapshot()
         operations = self.operations.between(before["operation_cursor"], after["operation_cursor"])
-        return {"submitted_at": before["at"], "http": status, "elapsed_s": round(time.monotonic() - start, 3),
-                "result": execution, "interrupt_dispatched": observed, "before": before, "after": after,
-                "operations": operations}
+        row.update(elapsed_s=round(time.monotonic() - start, 3), result=execution,
+                   interrupt_dispatched=observed, after=after, operations=operations)
+        if capture is not None:
+            capture.update(row)
+        return row
 
 
 def stage_profile(path, model, settings, *, alias=None):
@@ -302,47 +339,19 @@ def stage_profile(path, model, settings, *, alias=None):
     private_json(path, {"version": 2, "models": [entry]})
 
 
-def managed_graph(config, *, second=False, profile=None, **overrides):
-    settings = config["second" if second else "baseline"]
-    values = {"profile": profile or ("second.json" if second else "baseline.json"),
-              "context": settings["context"], "kv": settings["kv"], "max_tokens": config["max_tokens"]}
-    return api.graph(overrides.pop("model", "second.basalt" if second else "sample.basalt"),
-                     **(values | overrides))
-
-
 def write_report(directory, record, observations, outcomes):
     report = ["# B-2 Gentoo 実機受入", "", f"- 対象 SHA `{record.get('bridge_sha', '不明')}`",
-              f"- 事前確認 {record.get('preflight', '未完了')}", "",
+              f"- 事前確認 {record.get('preflight', '未完了')}",
+              f"- 補足対象 {', '.join(record.get('selected', ())) or '従来試行'}", "",
               "| ID | 対象 | 判定範囲 | 判定 | 根拠 |", "| --- | --- | --- | --- | --- |"]
     for key, subject in CASES.items():
         status, reason = outcomes[key]
-        boundary = "自動確定可" if key in AUTOMATED else "手動確認を含む"
+        boundary = ("補足判定" if key in record.get("selected", ()) else
+                    "自動確定可" if key in AUTOMATED else "手動確認を含む")
         report.append(f"| {key} | {subject} | {boundary} | {status} | {reason} |")
     for name, content in (("environment", record), ("results", outcomes), ("observations", observations)):
         evidence.atomic(directory / (name + ".json"), json.dumps(content, ensure_ascii=False, indent=2) + "\n")
     evidence.atomic(directory / "report.md", "\n".join(report) + "\n")
-
-
-def _successful(row):
-    data = row["result"]
-    return data.get("success") and data.get("text_present") and data.get("reasoning_is_string")
-
-
-def _events(row, kind):
-    return [event["fields"] for event in row["operations"] or () if event["kind"] == kind]
-
-
-def _routes(row):
-    return [fields[2] for fields in _events(row, "post")]
-
-
-def _returned(row):
-    records = _events(row, "returned")
-    return records[-1] if records else None
-
-
-def _resource_hold(*rows):
-    return any(row["result"].get("condition") == "resource_unverified_or_insufficient" for row in rows)
 
 
 def _reuse_result(previous, current):
@@ -382,27 +391,6 @@ def _cache_result(first, cached, following):
             and cached["before"]["operation_cursor"]["post_sequence"] == cached["after"]["operation_cursor"]["post_sequence"]):
         return "保留", "下流のみの変更でキャッシュヒット、推論・制御0件。残りの無効化条件は手動確認"
     return "FAIL", "キャッシュヒット時の推論・制御0件を確認できません"
-
-
-def _returned_at(snapshot, returned):
-    generation, pid, model, held = returned
-    runtime = snapshot["runtime"]
-    if not runtime or str(runtime[-1]["generation"]) != generation or runtime[-1]["error"]:
-        return False
-    last = runtime[-1]
-    if model == "Stopped":
-        runtime_ok = last["phase"] == "Stopped" and last["pid"] is None
-    else:
-        runtime_ok = (last["phase"] == "Ready" and str(last["pid"]) == pid
-                      and last["models"] and f"'{model}'" in last["models"]
-                      and last["external_sleep"] == held)
-    if not runtime_ok:
-        return False
-    compute = snapshot["memory"]["compute_mib"]
-    managed = {pid, *(str(row["pid"]) for row in snapshot["observed_processes"] if str(row["session"]) == pid)}
-    return compute is not None and all(
-        row["pid"] not in managed or row["used_gpu_memory"] == "0" for row in compute
-    )
 
 
 def _interrupt_case(trial, observations, config):
@@ -540,7 +528,10 @@ def exercise(trial, outcomes, observations, interrupt):
         else:
             outcomes["G06"] = ("FAIL", "指定コンテキストでの構成切替に失敗")
     second_context = config.get("second", {}).get("effective_context")
-    if config.get("second_model") and config.get("second_profile") and (
+    from .supplement import distinct_models
+
+    if (config.get("second_model") and config.get("second_profile")
+            and distinct_models(config["model"], config["second_model"])) and (
         second_context is None or config["max_tokens"] < second_context
     ):
         duplicate = run("managed_duplicate", second=True, model="duplicate.basalt")
@@ -597,51 +588,121 @@ def main():
     parser.add_argument("action", choices=("preflight", "run"))
     parser.add_argument("settings", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--external", action="store_true")
+    choose = parser.add_mutually_exclusive_group()
+    choose.add_argument("--group", nargs="+", choices=SUPPLEMENT, help="最終補足試験 A または B")
+    choose.add_argument("--only", nargs="+", choices=tuple(key for group in SUPPLEMENT.values() for key in group))
+    choose.add_argument("--external", action="store_true")
     parser.add_argument("--interrupt", action="store_true", help="試験専用 ComfyUI で長い推論を明示的に中断")
     args = parser.parse_args()
+    selected = tuple(dict.fromkeys(args.only or [key for group in args.group or () for key in SUPPLEMENT[group]]))
+    if selected and args.interrupt:
+        parser.error("最終補足試験と --interrupt は別の試行です")
     os.umask(0o077)
     if os.geteuid() == 0 or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         parser.error("通常ユーザーと Linux pidfd が必要です")
     args.output.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="b2-result-", dir=args.output))
-    record, observations = {}, {}
+    record = {"bridge_sha": evidence.sha(ROOT), "selected": selected}
+    observations = {}
     outcomes = {key: ("未実施", "別手順または未着手") for key in CASES}
     work = Path(tempfile.mkdtemp(prefix="b2-trial-"))
-    trial = None
+    trials = []
+    prior_signals = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         home = work / "home"
         home.mkdir()
         env = child_environment(home)
-        config, record = preflight(args.settings, env, external=args.external)
+        if "G13" in selected:
+            from .faults import exercise_faults
+            fault_config, versions = preflight(args.settings, env, selected=("G13",))
+            record.update(versions)
+            if args.action == "run":
+                outcomes["G13"] = ("保留", "障害注入の途中で停止")
+                outcomes["G13"] = exercise_faults(work, fault_config, env, observations, ROOT)
+                if outcomes["G13"][0] == "FAIL" or observations.get("faults", {}).get("cleanup_unverified"):
+                    raise Held("G13 の異常または回収未確認のため後続試行を停止しました")
+        managed = tuple(key for key in selected if key != "G13")
+        if not selected or managed:
+            config, versions = preflight(args.settings, env, external=args.external, selected=managed,
+                                         observations=observations)
+            record.update(versions)
         record["preflight"] = "完了"
-        if args.action == "run":
-            trial = Trial(work, config, env, record)
-            with trial:
-                exercise(trial, outcomes, observations, args.interrupt)
-            record["operation_cursor"] = trial.operations.scan(final=True)
-    except (OSError, ValueError, KeyboardInterrupt, Held, BasaltError, subprocess.SubprocessError) as error:
-        record["run_error"] = str(error) if isinstance(error, (Held, BasaltError)) else type(error).__name__
+        if args.action == "preflight":
+            for key, reason in observations.get("prerequisites", {}).items():
+                print(f"{key} {reason}")
+        elif not selected or managed:
+            from .supplement import exercise_selected
+            for key, reason in observations.get("prerequisites", {}).items():
+                outcomes[key] = ("保留", reason)
+            batches = (
+                [(name, tuple(key for key in managed if key in group and outcomes[key][0] == "未実施"))
+                 for name, group in SUPPLEMENT.items()]
+                if selected else [("original", ())]
+            )
+            for name, keys in batches:
+                if selected and not keys:
+                    continue
+                path = work / f"comfy-trial-{name}"
+                path.mkdir()
+                trial_record = record.setdefault("managed_trials", {}).setdefault(name, {}) if selected else record
+                trial = Trial(path, config, env, trial_record)
+                trials.append((name, keys, trial))
+                try:
+                    with trial:
+                        if selected:
+                            exercise_selected(trial, outcomes, observations, keys)
+                        else:
+                            exercise(trial, outcomes, observations, args.interrupt)
+                except Held as error:
+                    for key in keys:
+                        if outcomes[key][0] == "未実施":
+                            outcomes[key] = ("保留", str(error))
+                    raise
+                if any(outcomes[key][0] != "PASS" for key in keys):
+                    break
+    except (OSError, ValueError, KeyError, KeyboardInterrupt, Held, BasaltError, subprocess.SubprocessError) as error:
+        record["run_error"] = str(error) if isinstance(error, Held) else type(error).__name__
+        record["held_error"] = isinstance(error, Held)
         print(record["run_error"])
-        if isinstance(error, Held):
-            applicable = {"G11"} if args.external else CASES.keys() - {"G11"}
+        if isinstance(error, Held) and "preflight" not in record:
+            applicable = selected or ({"G11"} if args.external else CASES.keys() - {"G11"})
             for key in applicable:
                 if outcomes[key][0] == "未実施":
                     outcomes[key] = ("保留", record["run_error"])
     finally:
-        if trial and trial.operations.issues:
-            record["operation_log_issues"] = trial.operations.issues
-            for key in AUTOMATED:
-                if outcomes[key][0] == "PASS":
-                    outcomes[key] = ("保留", "操作証跡の連続性を確認できません")
-        termination = record.get("termination", {})
-        if trial and trial.host and (trial.host.poll() is None or termination.get("remaining_owned_processes")):
-            print(f"試験用作業領域を保全 {work}")
-        else:
-            shutil.rmtree(work)
-        write_report(directory, record, observations, outcomes)
-        print(f"証跡 {package(directory)}")
-    return 1 if "run_error" in record or any(status == "FAIL" for status, _ in outcomes.values()) else 0
+        with defer_interrupts():
+            preserve = bool(observations.get("faults", {}).get("cleanup_unverified"))
+            for name, keys, trial in trials:
+                trial.record["operation_cursor"] = trial.operations.scan(final=True)
+                if selected:
+                    observations.setdefault("operation_records", {})[name] = trial.operations.records
+                if trial.operations.issues:
+                    trial.record["operation_log_issues"] = trial.operations.issues
+                    for key in keys if selected else AUTOMATED:
+                        if outcomes[key][0] == "PASS":
+                            outcomes[key] = ("保留", "操作証跡の連続性を確認できません")
+                termination = trial.record.get("termination", {})
+                if trial.host and (trial.host.poll() is None or not termination
+                                   or termination.get("remaining_owned_processes")):
+                    preserve = True
+            if preserve:
+                print(f"試験用作業領域を保全 {work}")
+            else:
+                shutil.rmtree(work)
+            write_report(directory, record, observations, outcomes)
+            print(f"証跡 {package(directory)}")
+        for sig, handler in prior_signals.items():
+            signal.signal(sig, handler)
+    if record.get("run_error") == "KeyboardInterrupt":
+        return 130
+    if any(status == "FAIL" for status, _ in outcomes.values()):
+        return 1
+    if "run_error" in record:
+        return 2 if selected and record.get("held_error") else 1
+    if selected and (observations.get("prerequisites") or
+                     (args.action == "run" and any(outcomes[key][0] != "PASS" for key in selected))):
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

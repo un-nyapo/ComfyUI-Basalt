@@ -2,6 +2,8 @@
 
 PR #3 の再レビュー後、通常ユーザーの端末で実施する。基準モデルは [PRE](preflight.md) で動作確認した Qwen4-35B-A3B-Unbound v1.4 の Basalt 向け NVFP4（IQ4_NL PLE）と、手元の配布 JSON v2 Profile。初回の版候補は ComfyUI `7f20a415bf002e077efb04698fe8e49bf610a01c`、Frontend 1.61.13、Basalt `7bfd9828d1e3884098b591988b09e1d44c4429a0`。独立した Python 環境、Linux pidfd、NVIDIA GPU と ComfyUI の同時ワークフロー数 1 を用いる。
 
+最終補足は [残りの G02・G03・G06・G09・G13・G14 の手順](b-2-final-acceptance.md) に従う。
+
 ## 事前確認と実行
 
 1. [設定例](../tools/b2_acceptance.example.json) をコピーし、`expected_sha` を再レビュー対象の PR HEAD に合わせる。両方の root と専用 Python、`model` と対応する配布 `profile` の絶対パスを指定し、設定を `chmod 600` で保護する。Profile の相対参照は配布 JSON の配置場所で解決できる状態にする。

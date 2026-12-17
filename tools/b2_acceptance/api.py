@@ -45,9 +45,12 @@ def graph(model, *, profile=None, context=0, kv="auto", prompt="Say hello in one
     }
 
 
-def enqueue(api, workflow):
+def enqueue(api, workflow, *, targets=None):
     identifier = str(uuid.uuid4())
-    code, data = api("/prompt", {"prompt": workflow, "prompt_id": identifier})
+    request = {"prompt": workflow, "prompt_id": identifier}
+    if targets is not None:
+        request["partial_execution_targets"] = targets
+    code, data = api("/prompt", request)
     if code != 200 or data.get("prompt_id") != identifier:
         return code, None
     return code, identifier
@@ -63,15 +66,16 @@ def history(api, identifier, deadline):
     raise TimeoutError("ComfyUI execution did not reach terminal history")
 
 
-def result(entry):
+def result(entry, *, include_rejection=False, targets=None):
     outputs = entry.get("outputs", {})
-    text = outputs.get("3", {}).get("text", [])
-    reasoning = outputs.get("4", {}).get("text", [])
+    text_id, reasoning_id = targets if targets and len(targets) == 2 else ("3", "4")
+    text = outputs.get(text_id, {}).get("text", [])
+    reasoning = outputs.get(reasoning_id, {}).get("text", [])
     status = entry.get("status", {})
     cached = sorted({str(node) for event in status.get("messages", [])
                      if isinstance(event, list) and len(event) == 2 and event[0] == "execution_cached"
                      for node in event[1].get("nodes", [])
-                     if str(node) in ("1", "2", "3", "4")})
+                     if str(node) in ("1", "2", "3", "4", "5", "6", "7", "8")})
     events = status.get("messages", [])
     condition = None
     for name, value in events:
@@ -80,7 +84,25 @@ def result(entry):
             if re.match(r"unsupported: (Cannot verify Managed GPU/RAM|Managed Auto requires memory headroom|"
                         r"Managed Auto has insufficient RAM|The Basalt GPU has insufficient confirmed free VRAM)", message):
                 condition = "resource_unverified_or_insufficient"
+    details = {}
+    if include_rejection:
+        details["published_outputs"] = len(outputs)
+        details["generated_node_cached"] = any(node in cached for node in ("2", "6"))
+        for name, value in events:
+            if name != "execution_error" or not value.get("exception_type", "").endswith(".BasaltError"):
+                continue
+            message = value.get("exception_message", "")
+            for reason, pattern in (
+                ("kv_unsupported", r"unsupported: The registered model does not advertise the selected KV format\."),
+                ("registration", r"registration: Basalt rejected model registration\."),
+                ("gpu_release_unverified", r"stop: (?:Generate failed and )?Managed GPU release is unverified\."),
+                ("invalid_response", r"invalid_response: Invalid HTTP or JSON"),
+            ):
+                if re.match(pattern, message):
+                    details["rejection"] = reason
+                    break
     return {
+        **details,
         "success": status.get("status_str") == "success",
         "interrupted": any(event[0] == "execution_interrupted" for event in status.get("messages", [])),
         "text_present": len(text) == 1 and isinstance(text[0], str) and bool(text[0].strip()),

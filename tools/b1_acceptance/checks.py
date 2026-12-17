@@ -307,6 +307,45 @@ def g07(run):
     return "CLI の SIGTERM 後に監督自身が Basalt を回収。試験用の待受と監督の終了を確認"
 
 
+def startup_sigterm(run):
+    """Supplementary observation of G07 while model registration is in progress."""
+    run.event("supplementary_startup_sigterm")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, run.trial() as trial:
+        trial.start()
+        pending = pool.submit(trial.ask_raw, "start")
+
+        def registering():
+            if pending.done():
+                raise Held("登録中の SIGTERM は未捕捉")
+            state = trial.ask_raw("status").get("state", {})
+            if (state.get("phase") == "Starting" and type(state.get("generation")) is int
+                    and type(state.get("pid")) is int and type(state.get("port")) is int
+                    and trial.track_child(state["pid"], state["port"])):
+                code, body = http_get(state["port"], "/health", json_limit=65536)
+                if (code == 503 and isinstance(body, dict) and isinstance(body.get("startup"), dict)
+                        and body["startup"].get("state") == "starting"):
+                    return state
+
+        state = linux.wait_for(registering, 120, interval=0.03)
+        if not state or pending.done():
+            raise Held("登録中の SIGTERM は未捕捉")
+        run.event("registration_observed", state={name: state[name] for name in ("phase", "pid", "port", "generation")})
+        trial.snapshot("before_startup_sigterm", memory=False)
+        if pending.done():
+            raise Held("登録中の SIGTERM は未捕捉")
+        require(trial.checked_signal(signal.SIGTERM), "試験ホストへの SIGTERM 送信に失敗")
+        exited = linux.wait_for(trial.host_released, 35)
+        run.event("host_stop", trigger="startup_SIGTERM", exit_code=trial.exit_code())
+        recovered = trial.auto_recovered()
+        trial.snapshot("after_startup_sigterm")
+        if any(row["phase"] == "Ready" for row in trial.logs()["runtime"]):
+            raise Held("Ready が先に成立したため登録中の判定は保留")
+        require(exited and trial.exit_code() == -signal.SIGTERM and recovered,
+                "ホストの終了または監督自身の回収を確認できません")
+        run.event("startup_sigterm_observed")
+        raise Held("補足観測で登録中の SIGTERM と監督の回収を確認。通常の G07 は別試行")
+
+
 def check_supervisor_gpu(trial):
     sample = trial.supervisor_compute_gpu
     if sample is None or trial.supervisor_gpu_device is None:

@@ -107,6 +107,7 @@ class ReviewAcceptanceTests(unittest.TestCase):
             root = Path(area)
             directory = root / "trial"
             directory.mkdir()
+            (root / "main.py").touch()
             first, second = root / "first.basalt", root / "second.basalt"
             first.touch()
             second.touch()
@@ -212,3 +213,87 @@ class ReviewAcceptanceTests(unittest.TestCase):
                 self.assertEqual(interrupt_graph["2"]["inputs"]["max_tokens"], 2048)
                 if not leaked:
                     self.assertIs(trial.submit.call_args_list[1].kwargs["before"], pre_resume)
+
+
+class SupplementTests(unittest.TestCase):
+    def test_group_a_preflight_holds_missing_aliased_and_identical_inputs(self):
+        from tools.b2_acceptance.supplement import prerequisites
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            a = root / "a.basalt"
+            b = root / "b.basalt"
+            a.write_bytes(b"model-A")
+            b.symlink_to(a)
+            common = {"model": a, "profile": True, "max_tokens": 32,
+                      "baseline": {"profile": {"kv": "int8"}, "context": 0, "kv": "auto",
+                                   "effective_context": 8192}}
+            self.assertIn("second_profile", prerequisites(common, ("G02",), None)["G02"])
+            config = common | {"second_model": b, "second_profile": True, "second": common["baseline"]}
+            self.assertIn("内容が異なる", prerequisites(config, ("G02",), None)["G02"])
+            b.unlink()
+            b.write_bytes(a.read_bytes())
+            self.assertIn("内容が異なる", prerequisites(config, ("G02",), None)["G02"])
+            b.write_bytes(b"model-B")
+            self.assertEqual(prerequisites(config, ("G02",), None), {})
+            self.assertNotEqual(*[identity[:2] for identity in config["model_identities"]])
+
+    def test_kv_guard_keeps_resume_blocked_and_preflight_is_pinned(self):
+        from unittest.mock import Mock
+        from tools.b2_acceptance.supplement import group_kv, prerequisites
+        from tools.b1_acceptance.trial import Held
+
+        profile = {"profile": {"gpu": 0, "kv": "int8", "max-context": 8192},
+                   "context": 0, "kv": "auto", "effective_context": 8192}
+        config = {"model": Path(__file__), "profile": True, "baseline": profile, "max_tokens": 32}
+        self.assertIn("固定 SHA", prerequisites(config, ("G03",), "unverified")["G03"])
+        cursor = {"post_sequence": 3, "issues": [], "offset": 50}
+        snapshot = {"operation_cursor": cursor, "runtime": [{"phase": "Error", "pid": None}],
+                    "processes": [], "listeners": [], "observed_processes": [], "memory": {"compute_mib": None}}
+        bad = {"operations": [], "result": {"success": False, "published_outputs": 0,
+                                            "cached_nodes": [], "rejection": "registration"}, "after": snapshot}
+        baseline = {"after": snapshot}
+        for supported, submits in ((["int8", "f32"], 1), (["int8"], 2)):
+            with self.subTest(supported=supported):
+                trial = Mock(config=config)
+                trial.submit.side_effect = [baseline, bad]
+                trial.snapshot.return_value = snapshot
+                with (
+                    patch("tools.b2_acceptance.supplement.configuration"),
+                    patch("tools.b2_acceptance.supplement.advertised_kv", return_value=supported),
+                    self.assertRaises(Held),
+                ):
+                    group_kv(trial, {})
+                self.assertEqual(trial.submit.call_count, submits)
+
+    def test_rejection_evidence_preserves_only_fixed_classes_and_output_counts(self):
+        result = api.result({"status": {"messages": [["execution_error", {
+            "exception_type": "fixture.BasaltError",
+            "exception_message": "registration: Basalt rejected model registration. private value",
+        }]]}}, include_rejection=True)
+        self.assertEqual(result["rejection"], "registration")
+        self.assertEqual(result["published_outputs"], 0)
+        self.assertNotIn("private value", repr(result))
+
+    def test_fault_cases_use_real_http_without_any_external_process_control(self):
+        from tools.b2_acceptance.faults import external_case
+        from tests.test_external_recheck import InterruptProcessingException
+
+        with tempfile.TemporaryDirectory() as temporary:
+            rows = {}
+            for case in ("before_send", "disconnect", "invalid_response", "comfy_interrupt"):
+                with self.subTest(case=case):
+                    external_case(Path(temporary), rows, case, InterruptProcessingException)
+                    self.assertEqual(rows[case]["process_operations"], 0)
+                    self.assertNotIn("test-external-secret", repr(rows))
+
+    def test_failed_managed_release_has_stop_error_and_never_resumes(self):
+        from tools.b2_acceptance.faults import managed_unverified
+
+        with tempfile.TemporaryDirectory() as temporary:
+            rows = {}
+            managed_unverified(Path(temporary), rows)
+            attempt = rows["managed_release_unverified"]
+            self.assertEqual(attempt["code"], "stop")
+            self.assertFalse(attempt["resumed"])
+            self.assertIsNone(attempt["after_teardown"]["pid"])

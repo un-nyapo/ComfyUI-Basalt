@@ -2,6 +2,7 @@
 
 import csv
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -109,16 +110,24 @@ class Report:
         atomic(self.directory / filename, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
-def archive(directory):
+def fingerprint(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def archive(directory, *, prefix="b1-result-", files=FILES):
     directory = directory.resolve(strict=True)
-    if not (directory / "results.json").is_file() or not directory.name.startswith("b1-result-"):
+    if not (directory / "results.json").is_file() or not directory.name.startswith(prefix):
         raise ValueError("受入結果ディレクトリを指定してください")
     output = directory.with_suffix(".tar.gz")
-    with tempfile.NamedTemporaryFile(dir=directory.parent, prefix=".b1-", delete=False) as temp:
+    with tempfile.NamedTemporaryFile(dir=directory.parent, prefix=".acceptance-", delete=False) as temp:
         pending = Path(temp.name)
         try:
             with tarfile.open(fileobj=temp, mode="w:gz") as tar:
-                for name in sorted(FILES):
+                for name in sorted(files):
                     path = directory / name
                     if not path.exists():
                         continue
@@ -132,6 +141,7 @@ def archive(directory):
             pending.replace(output)
         finally:
             pending.unlink(missing_ok=True)
+    atomic(output.with_suffix(".gz.sha256"), f"{fingerprint(output)}  {output.name}\n")
     return output
 
 
