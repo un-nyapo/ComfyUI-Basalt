@@ -9,10 +9,10 @@ from dataclasses import dataclass, field
 
 from .config import ServerConfig, load_server_config
 from .generation import chat_result
-from .integration.http import BasaltClient, HTTPPolicy, PostRoute, ReadRoute
+from .integration.http import BasaltClient, ChatAttempt, HTTPPolicy, PostRoute, ReadRoute
 from .integration.memory import ManagedMemory
 from .integration.models import external_ids
-from .integration.observation import Observation, observe
+from .integration.observation import Observation, external_activity, observe
 from .integration.process import LOOPBACK, LaunchPlan, OwnedProcess, ProcessManager
 from .types import BasaltError, ErrorCode, Mode, ModelPhase, ModelSpec, ModelState, Phase, RuntimeState
 
@@ -33,6 +33,7 @@ class Timing:
     generate: float = 900.0
     park: float = 120.0
     settle: float = 15.0
+    external_recheck: float = 4.0
 
 
 @dataclass
@@ -85,6 +86,7 @@ class Runtime:
         self._memory_factory = memory
         self._gpu_owner = None
         self._gpu_fault = False
+        self._post_sequence = 0
 
     @property
     def _idle_phase(self):
@@ -402,9 +404,8 @@ class Runtime:
                 if model.mode is not self.config.mode:
                     raise BasaltError(ErrorCode.CONFIG, "Basalt mode changed. Re-evaluate the Model Loader.")
                 if self.config.mode is Mode.EXTERNAL:
-                    answer = self._external_generate(model, payload, operation)
-                else:
-                    answer = self._managed_generate(model, payload, operation, refresh)
+                    return self._external_generate(model, payload, operation)
+                answer = self._managed_generate(model, payload, operation, refresh)
                 with self._lock:
                     operation.check()
                     if self._stopping is not None or epoch != self._stop_epoch:
@@ -419,22 +420,64 @@ class Runtime:
 
     def _external_generate(self, model, payload, operation):
         client = BasaltClient(self.config.external_url, self.config.external_key, self._timing.http)
-        if model.model_id not in external_ids(client, time.monotonic() + self._timing.observation, check=operation.check):
-            raise BasaltError(ErrorCode.REGISTRATION, "The requested External model ID is no longer registered.")
-        if "thinking_temperature" in payload:
-            self._check_greedy(client, operation.check)
+        attempt = ChatAttempt()
         try:
-            code, result = self._chat(client, payload, operation.check)
-        except BasaltError as error:
-            if error.code in (ErrorCode.DEADLINE, ErrorCode.UNREACHABLE, ErrorCode.RESPONSE):
-                raise BasaltError(error.code, "External chat state is unconfirmed. Ask the operator to check that the request has ended.") from None
+            if model.model_id not in external_ids(client, time.monotonic() + self._timing.observation,
+                                                  check=operation.check):
+                raise BasaltError(ErrorCode.REGISTRATION, "The requested External model ID is no longer registered.")
+            if "thinking_temperature" in payload:
+                self._check_greedy(client, operation.check)
+            code, result = self._chat(client, payload, operation.check, attempt=attempt)
+            answer = chat_result(code, result, model.model_id)
+            operation.check()
+            return answer
+        except BaseException as error:
+            try:
+                self._external_failure(client, attempt, model.model_id, operation, error)
+            except BaseException:
+                # Diagnostics must never replace ComfyUI's interrupt or the original error.
+                pass
             raise
-        return chat_result(code, result, model.model_id)
 
-    def _chat(self, client, payload, check):
+    def _external_failure(self, client, attempt, model_id, operation, error):
+        code = (error.code if isinstance(error, BasaltError)
+                else ErrorCode.CANCELLED if operation.interruption is error or isinstance(error, KeyboardInterrupt)
+                else ErrorCode.RESPONSE)
+        if not attempt.may_have_sent:
+            _LOG.info("External chat failed before dispatch (%s).", code.value)
+            return
+        try:
+            status = external_activity(client, model_id, time.monotonic() + self._timing.external_recheck)
+        except BaseException:
+            status = "Status recheck failed."
+        if attempt.terminal:
+            message = "External chat ended according to its matching complete response."
+        else:
+            message = ("External chat state is unknown. Ask the server operator to check this request before retrying. "
+                       "Shared activity does not identify this request.")
+        if attempt.response_id:
+            message += f" Request ID {attempt.response_id}."
+        message += " " + status
+        with self._lock:
+            self._state = self._new_state(Phase.ERROR if attempt.terminal else Phase.UNKNOWN,
+                                          error=BasaltError(code, message))
+            # Keep this operation's diagnosis until another explicit connection check.
+            self._external_observed = False
+        _LOG.warning("External chat failed after possible dispatch (%s). %s", code.value, message)
+        if isinstance(error, BasaltError):
+            error.message += " " + message
+            error.args = (f"{error.code.value}: {error.message}",)
+
+    def _log_post(self, route):
+        # Generate is serialized, so a missing audit record leaves a sequence gap.
+        self._post_sequence += 1
+        _LOG.info("Basalt POST seq=%d mode=%s route=%s", self._post_sequence, self.config.mode.value, route.value)
+
+    def _chat(self, client, payload, check, *, attempt=None):
         start = time.monotonic()
-        _LOG.info("Basalt chat start mode=%s", self.config.mode.value)
-        code, result = client.post(PostRoute.CHAT, payload, start + self._timing.generate, check=check)
+        self._log_post(PostRoute.CHAT)
+        code, result = client.post(PostRoute.CHAT, payload, start + self._timing.generate,
+                                   check=check, attempt=attempt)
         _LOG.info("Basalt chat finish mode=%s http=%d elapsed_s=%.3f",
                   self.config.mode.value, code, time.monotonic() - start)
         return code, result
@@ -592,6 +635,7 @@ class Runtime:
                 if not memory.released(child.pid, time.monotonic() + self._timing.settle):
                     raise BasaltError(ErrorCode.STOP, "Owned Managed GPU memory remains after stop.")
                 self._gpu_owner = None
+                self._log_gpu_return(child.pid, self._generation, "Stopped", False)
             if self._stopping is None:
                 with self._lock:
                     if self._stopping is None:
@@ -635,10 +679,16 @@ class Runtime:
         raise BasaltError(ErrorCode.DEADLINE, "Managed model state or idle activity could not be verified.")
 
     def _control(self, client, route, payload, expected, timeout, check=None):
+        self._log_post(route)
         code, response = client.post(route, payload, time.monotonic() + timeout, check=check)
         _LOG.info("Managed Auto control route=%s http=%d", route.value, code)
         if code != 200 or not response or response.get("status") != expected:
             raise BasaltError(ErrorCode.UNSUPPORTED, f"Managed {route.value} did not confirm {expected} (HTTP {code}).")
+
+    @staticmethod
+    def _log_gpu_return(pid, generation, state, external_sleep):
+        _LOG.info("Managed Auto returned generation=%d pid=%d model=%s external_sleep=%s",
+                  generation, pid, state, external_sleep)
 
     def _return_gpu(self, client, child, generation, model_id, memory):
         def idle():
@@ -646,8 +696,12 @@ class Runtime:
 
         def released(state):
             phase = state.models[0].phase
-            return (phase is ModelPhase.UNLOADED or (phase is ModelPhase.ASLEEP and state.external_sleep is True)
-                    ) and memory.released(child.pid, time.monotonic() + self._timing.settle)
+            if phase is not ModelPhase.UNLOADED and not (phase is ModelPhase.ASLEEP and state.external_sleep is True):
+                return False
+            if not memory.released(child.pid, time.monotonic() + self._timing.settle):
+                return False
+            self._log_gpu_return(child.pid, generation, phase.value, state.external_sleep)
+            return True
 
         try:
             state = idle()

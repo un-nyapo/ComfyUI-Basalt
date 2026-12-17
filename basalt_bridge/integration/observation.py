@@ -258,3 +258,21 @@ def observe(client: BasaltClient, deadline: float, *, managed_model: str | None 
     caps = _capabilities(get, rows[selected], deadline) if capabilities else None
     return Observation(tuple(states), selected, external_sleep, caps, in_flight=in_flight,
                        queued=queued, transitioning=transitioning)
+
+
+def external_activity(client, model_id, deadline):
+    """Read diagnostic activity without treating it as the outcome of our request."""
+    try:
+        code, status = client.get(ReadRoute.STATUS, deadline)
+    except BasaltError:
+        return "Basalt status unavailable."
+    if code != 200 or status.get("service") != "basalt":
+        return "Basalt status unavailable."
+    if status.get("model") != model_id:
+        return "Basalt status covers another model."
+    activity, concurrency = status.get("activity"), status.get("concurrency")
+    if isinstance(activity, dict) and isinstance(concurrency, dict):
+        active, queued = activity.get("in_flight"), concurrency.get("queued")
+        if all(type(count) is int and 0 <= count <= 2**31 - 1 for count in (active, queued)):
+            return f"Basalt aggregate status in_flight={active}, queued={queued}."
+    return "Basalt aggregate activity unavailable."

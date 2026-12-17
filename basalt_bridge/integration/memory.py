@@ -185,8 +185,11 @@ class ManagedMemory:
                 self._management.free_memory(goal, self._device)
                 self._management.soft_empty_cache()
         available = self._card().free
+        ram_after = _ram_mib()
         _LOG.info("Managed Auto prepare gpu=%s vram_free_mib=%d ram_available_mib=%d wake_mib=%s",
-                  self.uuid, available, ram, required)
+                  self.uuid, available, ram_after, required)
+        if ram_after < _RAM_MARGIN:
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Managed Auto has insufficient RAM after GPU preparation. Load or Wake was refused.")
         if available < (required if required is not None else min(512, initial.total)):
             raise BasaltError(ErrorCode.UNSUPPORTED, "The Basalt GPU has insufficient confirmed free VRAM.")
 

@@ -4,6 +4,7 @@ import http.client
 import ipaddress
 import json
 import queue
+import re
 import socket
 import ssl
 import threading
@@ -39,6 +40,30 @@ class HTTPPolicy:
     read_timeout: float = 2.0
     request_timeout: float = 4.0
     max_body: int = 2 * 1024 * 1024
+
+
+# Basalt's response ID belongs to this connection. Its Monitor uses a
+# different identifier, and aggregate status cannot attribute a request.
+_CHAT_ID = re.compile(r"chatcmpl-[0-9a-f]{24}")
+
+
+@dataclass
+class ChatAttempt:
+    may_have_sent: bool = False
+    response_id: str | None = None
+    terminal: bool = False
+
+    def observe_terminal(self, code, data, model):
+        # Establish that this nonstreaming reply ended even if the node must
+        # reject its content. Apply the full output contract separately.
+        if (code != 200 or self.response_id is None or data.get("id") != self.response_id
+                or data.get("model") != model or data.get("object") != "chat.completion" or "error" in data):
+            return
+        choices = data.get("choices")
+        if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+            choice = choices[0]
+            self.terminal = (type(choice.get("index")) is int and choice["index"] == 0
+                             and choice.get("finish_reason") in ("stop", "length", "tool_calls"))
 
 
 def _remaining(deadline: float) -> float:
@@ -136,8 +161,8 @@ class BasaltClient:
         return self._request("GET", route, deadline, authenticated=authenticated, challenge=challenge,
                              status_only=status_only, check=check, idle=self._policy.read_timeout)
 
-    def post(self, route: PostRoute, payload: dict, deadline: float, *, check=None):
-        if not isinstance(route, PostRoute):
+    def post(self, route: PostRoute, payload: dict, deadline: float, *, check=None, attempt=None):
+        if not isinstance(route, PostRoute) or (attempt is not None and route is not PostRoute.CHAT):
             raise ValueError("Expected a fixed Basalt POST route")
         if route is not PostRoute.CHAT and self._verify_connection is None:
             raise BasaltError(ErrorCode.PERMISSION, "External mode does not allow Basalt control operations.")
@@ -147,10 +172,11 @@ class BasaltClient:
             raise BasaltError(ErrorCode.CONFIG, "Basalt request is not valid JSON.") from None
         if len(body) > self._policy.max_body:
             raise BasaltError(ErrorCode.CONFIG, "Basalt request exceeds the size limit.")
-        return self._request("POST", route, deadline, body=body, check=check)
+        return self._request("POST", route, deadline, body=body, check=check, attempt=attempt,
+                             chat_model=payload.get("model") if attempt is not None and payload.get("stream") is False else None)
 
     def _request(self, method, route, deadline, *, authenticated=True, challenge=None, status_only=False,
-                 body=None, check=None, idle=None):
+                 body=None, check=None, idle=None, attempt=None, chat_model=None):
         if check is not None:
             check()
         connection = http.client.HTTPConnection(self._url.hostname, self._url.port)
@@ -209,8 +235,17 @@ class BasaltClient:
                         else threading.Thread(target=watch, name="basalt-http-cancellation"))
             watchdog.daemon = True
             watchdog.start()
+            if check is not None:
+                check()
+            if attempt is not None:
+                # A failed write may have transmitted some or all of the request.
+                attempt.may_have_sent = True
             connection.request(method, self._url.path.rstrip("/") + route.value, body=body, headers=headers)
             with connection.getresponse() as response:
+                if attempt is not None:
+                    response_id = response.getheader("X-Request-Id", "")
+                    if _CHAT_ID.fullmatch(response_id):
+                        attempt.response_id = response_id
                 _remaining(deadline)
                 if 300 <= response.status < 400:
                     raise BasaltError(ErrorCode.UNSUPPORTED, f"Redirect rejected for {route.value}.")
@@ -241,6 +276,8 @@ class BasaltClient:
                     raise ValueError
                 if self._key is not None and _contains_key(data, self._key):
                     raise BasaltError(ErrorCode.RESPONSE, f"Credential echoed by {route.value}. Check the server.")
+                if attempt is not None and isinstance(chat_model, str):
+                    attempt.observe_terminal(response.status, data, chat_model)
                 _remaining(deadline)
                 return response.status, data
         except TimeoutError:

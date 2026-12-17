@@ -224,3 +224,18 @@ class ManagedGenerateTests(unittest.TestCase):
         self.assertIsNone(self.runtime.status().pid)
         self.install.behavior("b2_ready")
         self.assertTrue(self.generate()[0])
+
+
+    def test_r02_failed_gpu_preparation_never_dispatches_wake(self):
+        self.generate()
+        previous = self.routes()
+        self.assertEqual(previous[-1], "/sleep")
+
+        def shortfall(*, waking):
+            self.assertTrue(waking)
+            raise BasaltError(ErrorCode.UNSUPPORTED, "RAM after preparation is insufficient.")
+
+        self.memory.prepare = shortfall
+        with self.assertRaisesRegex(BasaltError, "RAM after preparation"):
+            self.generate()
+        self.assertEqual(self.routes(), previous)
