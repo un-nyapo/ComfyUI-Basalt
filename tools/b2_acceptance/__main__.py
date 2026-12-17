@@ -190,7 +190,7 @@ class Trial:
             (extra_model / "duplicate.basalt").symlink_to(config.get("second_model", config["model"]))
             (extra_model / "nested" / "sample.basalt").symlink_to(config["model"])
             if config.get("second_model"):
-                (extra_model / "second.basalt").symlink_to(config["second_model"])
+                (model_dir / "second.basalt").symlink_to(config["second_model"])
             extra = {"trial": {"basalt": str(extra_model)}}
             if config.get("profile"):
                 stage_profile(model_dir / "baseline.json", "sample.basalt", config["baseline"]["profile"])
@@ -553,7 +553,12 @@ def exercise(trial, outcomes, observations, interrupt):
                 outcomes["G02"] = ("PASS", "標準・追加・サブフォルダを列挙し、重複名で先頭ルートの実体を選択")
         else:
             outcomes["G02"] = ("FAIL", "重複名の優先実体を確認できません")
-        run("managed_second_model", second=True)
+        alternate = run("managed_second_model", second=True)
+        if _resource_hold(alternate) or alternate["operations"] is None:
+            if outcomes["G06"][0] != "FAIL":
+                outcomes["G06"] = ("保留", "2種類目の生成に必要なメモリ条件または操作記録が揃いません")
+        elif not _successful(alternate):
+            outcomes["G06"] = ("FAIL", "2種類目のモデルが指定Profileで生成できません")
     elif config.get("second_model"):
         observations["second_model_note"] = (
             "2種類目の基準ProfileがないかContextにmax_tokensが収まらないため実推論は見送った"

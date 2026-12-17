@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from basalt_bridge.integration.models import profile_load_settings
 from tools.b2_acceptance import api
 from tools.b2_acceptance.__main__ import (
     CASES, Trial, _cache_result, _interrupt_case, _model_settings, _reuse_result,
@@ -100,6 +101,29 @@ class ReviewAcceptanceTests(unittest.TestCase):
             self.assertEqual(managed_graph(config, second=True)["1"]["inputs"],
                              {"model": "second.basalt", "profile": "second.json",
                               "context_length": 2048, "kv_cache": "fp16"})
+
+    def test_r03_staged_second_profile_resolves_its_relative_model_path(self):
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area)
+            directory = root / "trial"
+            directory.mkdir()
+            first, second = root / "first.basalt", root / "second.basalt"
+            first.touch()
+            second.touch()
+            trial = Trial(directory, {
+                "model": first, "second_model": second, "basalt_root": root,
+                "basalt_python": Path("/test/python"), "comfy_root": root, "comfy_python": Path("/test/python"),
+                "profile": True, "second_profile": True,
+                "baseline": {"profile": {"kv": "nvfp4"}}, "second": {"profile": {"kv": "fp16"}},
+            }, {}, {})
+            with (
+                patch("tools.b2_acceptance.__main__.subprocess.Popen", side_effect=OSError("fixture launch")),
+                self.assertRaisesRegex(OSError, "fixture launch"),
+            ):
+                trial.__enter__()
+            models = directory / "models" / "basalt"
+            self.assertEqual(profile_load_settings(models / "baseline.json", first), {"kv": "nvfp4"})
+            self.assertEqual(profile_load_settings(models / "second.json", second), {"kv": "fp16"})
 
     def test_r04_operation_cursor_survives_more_than_100_records_and_large_log(self):
         with tempfile.TemporaryDirectory() as area:
