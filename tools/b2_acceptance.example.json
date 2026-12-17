@@ -4,6 +4,9 @@
   "comfy_python": "/opt/ComfyUI/.venv/bin/python",
   "basalt_root": "/opt/basalt",
   "basalt_python": "/opt/basalt/.venv/bin/python",
-  "model": "/models/existing.basalt",
-  "change_context": 4096
+  "model": "/models/Qwen4-35B-A3B-Unbound-v1.4-NVFP4.basalt",
+  "profile": "/models/unbound-distributed-profile.json",
+  "context_length": 0,
+  "kv_cache": "auto",
+  "max_tokens": 1024
 }

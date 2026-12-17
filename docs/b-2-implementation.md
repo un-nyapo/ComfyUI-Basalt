@@ -42,3 +42,14 @@ Basalt 0.7.3 と 0.8.0 の固定点は指示の `7bfd9828d1e3884098b591988b09e1d
 調査ソースは上記固定コミットの [ComfyUI 0.47.0 指定点](https://github.com/Comfy-Org/ComfyUI/tree/7f20a415bf002e077efb04698fe8e49bf610a01c)、[0.49.0 指定点](https://github.com/Comfy-Org/ComfyUI/tree/48fda4d98b8af6057f294cc2e41f2d1750149455)、[Basalt 0.7.3 指定点](https://github.com/jesdga95/basalt/tree/7bfd9828d1e3884098b591988b09e1d44c4429a0)、[0.8.0 指定点](https://github.com/jesdga95/basalt/tree/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7) を参照する。
 
 Chromium のヘッドレス試験を両 Frontend 版の配布アセットで実行した。BASALT_MODEL の型接続、Dynamic Combo の Custom 子ウィジェット、Seed 0・fixed の既定、4種類の標準制御の選択肢、グラフ保存・再読込での Custom と fixed の復元を確認した。実 Basalt 0.8.0 mock-engine でも External の3経路と試験専用 ComfyUI の受入ツール実行を確認した。
+
+## PR #3 再レビュー R01〜R04
+
+再レビュー開始点は `1d4d143c00a7d3dcb50c196deba5c8be82c618f0`。基準 main は冒頭の固定点。版候補は第1節を適用する。
+
+- **R01。** HTTPの送信を試みた時点を記録し、送信前の失敗と送信後の可能性がある失敗を区別する。送信後は元の中断や期限から独立した最大4秒の期限で `GET /v1/status` を読み、観測結果と状態不明の診断を記録する。元の例外の型・インスタンスとエラー種別は保持する。両固定Basaltの `serve/handler.py:end_headers` が返す `X-Request-Id` と、`serve/handler_chat.py:_openai` が収集後に送る完全な非ストリーム終端応答のID・モデルが一致すれば、その応答自体を終了根拠にできる。 `serve/monitor.py:begin` のIDは別系統で、`serve/service_status.py:v1_status` の件数は共有集計。完全な照合済み応答が無ければ、稼働数0でも当該リクエストの終了は不明とする。追加のPOSTや再送、停止、他者のリクエスト本文・履歴の取得は行わない。
+- **R02。** Managed Auto は退避前のRAM確認に続けて、退避後のドライバー可視VRAMとcgroupを考慮したRAMを採取してログへ記録する。退避によってRAMの余裕が失われた場合も、Load／Wakeの前に拒否する。
+- **R03。** GentooではPREのUnbound v1.4 NVFP4と配布Profileを正常系の基準にする。試験用Profileには製品の同じ解析で得た許可値を使う。同一実効値の比較、Contextのみの変更、別モデルのProfile、通常および中断用の上限を受入設定として扱う。
+- **R04。** 操作区間を追記ログのバイト位置で採取し、POSTの連番で欠落を照合する。ログの置換・切り詰め、不完全行、欠落した連番では完全な証跡として扱わない。G05は同じPID・世代に加えWakeとLoadの内訳を照合し、安全な代替後に必要なLoadを区別する。G09は前後の生成を対照にして区間内のPOST 0件を確認する。G12は中断後のRuntime状態と所有VRAMを採取し、再生成の直前にも確認する。
+
+追加のGPU不要試験は `python -B -m unittest discover -v` で実行する。 `tests.test_external_recheck` は送信前、ComfyUI中断、タイムアウト、切断、異常応答、終了確認可否、External非干渉を、`tests.test_memory` は退避前と退避後のメモリ条件を、`tests.test_b2_acceptance` はProfile継承、100件超のログ、証跡欠落、G05/G09/G12の判定を検証する。実ComfyUIのCPUジョブで標準の `InterruptProcessingException` を同じExternal試験に使用する。実Basaltの2版では前掲の上流3テスト群と、`python -B -m tests.upstream_basalt /path/to/basalt` でmock-engineの終端応答と読取再確認を検証する。実GPUの条件と保留の判定は [Gentoo実機手順](b-2-acceptance.md) を参照。

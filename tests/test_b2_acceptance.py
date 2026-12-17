@@ -7,7 +7,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.b2_acceptance import api
-from tools.b2_acceptance.__main__ import CASES, Trial, package, write_report
+from tools.b2_acceptance.__main__ import (
+    CASES, Trial, _cache_result, _interrupt_case, _model_settings, _reuse_result,
+    managed_graph, package, stage_profile, write_report,
+)
+from tools.b2_acceptance.operations import OperationLog
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -37,7 +41,7 @@ class AcceptanceTests(unittest.TestCase):
             "status": {"status_str": "success", "messages": [["execution_cached", {"nodes": ["1", "2"]}]]},
         })
         self.assertEqual(result, {"success": True, "interrupted": False, "text_present": True,
-                                  "reasoning_is_string": True, "cached_nodes": ["1", "2"]})
+                                  "reasoning_is_string": True, "cached_nodes": ["1", "2"], "condition": None})
 
     def test_c03_trial_requires_its_owned_loopback_listener(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -48,3 +52,139 @@ class AcceptanceTests(unittest.TestCase):
                 self.assertEqual(trial.identity_listeners(), [row])
             with patch("tools.b2_acceptance.__main__.linux.owned_listeners", return_value=[dict(row, owners=[43])]):
                 self.assertEqual(trial.identity_listeners(), [])
+
+
+def _post(sequence, route=api.CHAT):
+    return f"Basalt POST seq={sequence} mode=managed route={route}\n"
+
+
+def _event(kind, *fields):
+    return {"kind": kind, "fields": list(fields)}
+
+
+def _run(events, *, cache=False, interrupted=False):
+    status = {
+        "success": not interrupted, "interrupted": interrupted, "text_present": not interrupted,
+        "reasoning_is_string": not interrupted, "cached_nodes": ["2"] if cache else [],
+    }
+    cursor = {"offset": 0, "post_sequence": 2, "issues": []}
+    return {"operations": events, "result": status, "before": {"operation_cursor": cursor},
+            "after": {"operation_cursor": cursor}, "interrupt_dispatched": interrupted}
+
+
+class ReviewAcceptanceTests(unittest.TestCase):
+    def test_r03_profile_uses_shared_precedence_and_preserves_only_load_values(self):
+        with tempfile.TemporaryDirectory() as area:
+            root = Path(area)
+            model = root / "unbound.basalt"
+            model.touch()
+            profile = root / "distributed.json"
+            profile.write_text(json.dumps({"version": 2, "server": {"port": 9999},
+                                           "engine": {"gpu": "0", "max-context": 8192, "kv": "fp8"},
+                                           "models": [{"model": model.name, "kv": "nvfp4", "alias": "Unbound",
+                                                       "vision": 0}]}))
+            baseline = _model_settings({"context_length": 8192}, {"model": model, "profile": profile})
+            self.assertEqual(baseline, {"profile": {"gpu": "0", "max-context": 8192, "kv": "nvfp4"},
+                                        "context": 8192, "kv": "auto", "effective_context": 8192})
+            config = {"baseline": baseline, "second": {"context": 2048, "kv": "fp16"}, "max_tokens": 1024}
+            for name, alias in (("baseline.json", None), ("equivalent.json", "equivalent")):
+                stage_profile(root / name, "sample.basalt", baseline["profile"], alias=alias)
+            base = json.loads((root / "baseline.json").read_text())["models"][0]
+            equivalent = json.loads((root / "equivalent.json").read_text())["models"][0]
+            self.assertEqual(equivalent, base | {"alias": "equivalent"})
+            generated = managed_graph(config)
+            changed = managed_graph(config, context=4096)
+            self.assertEqual(changed["1"]["inputs"], generated["1"]["inputs"] | {"context_length": 4096})
+            self.assertEqual(changed["2"], generated["2"])
+            self.assertEqual(generated["2"]["inputs"]["max_tokens"], 1024)
+            self.assertEqual(managed_graph(config, second=True)["1"]["inputs"],
+                             {"model": "second.basalt", "profile": "second.json",
+                              "context_length": 2048, "kv_cache": "fp16"})
+
+    def test_r04_operation_cursor_survives_more_than_100_records_and_large_log(self):
+        with tempfile.TemporaryDirectory() as area:
+            log = Path(area) / "host.log"
+            log.write_text("".join(_post(n) for n in range(1, 131)))
+            reader = OperationLog(log)
+            before = reader.scan()
+            with log.open("a") as stream:
+                stream.write(_post(131, "/wake"))
+                stream.write(("private content " * 5000 + "\n") * 10)
+                stream.write(_post(132))
+            after = reader.scan(final=True)
+            self.assertFalse(after["issues"])
+            self.assertEqual([event["fields"][0] for event in reader.between(before, after)], ["131", "132"])
+            self.assertEqual(len(reader.records), 132)
+            self.assertNotIn("private content", repr(reader.records))
+            self.assertEqual(reader.between(after, reader.scan(final=True)), [])
+
+    def test_r04_truncation_replacement_and_sequence_gap_make_empty_untrustworthy(self):
+        for damage in ("truncate", "replace", "sequence_gap", "partial_line", "rewrite"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as area:
+                log = Path(area) / "host.log"
+                log.write_text(_post(1))
+                reader = OperationLog(log)
+                before = reader.scan()
+                if damage == "truncate":
+                    log.write_text("")
+                elif damage == "replace":
+                    moved = log.with_suffix(".old")
+                    log.rename(moved)
+                    log.write_text(_post(1))
+                elif damage == "rewrite":
+                    log.write_text(_post(9) + _post(10))
+                else:
+                    with log.open("a") as stream:
+                        stream.write(_post(3) if damage == "sequence_gap" else _post(2).strip())
+                after = reader.scan(final=True)
+                self.assertTrue(after["issues"])
+                self.assertIsNone(reader.between(before, after))
+
+    def test_r04_g05_rejects_reload_after_sleep_and_holds_for_safety_fallback(self):
+        previous = _run([_event("returned", "3", "22", "Asleep", "True")])
+        awakened = _run([_event("post", "3", "managed", "/wake"), _event("post", "4", "managed", api.CHAT),
+                         _event("returned", "3", "22", "Asleep", "True")])
+        loaded = _run([_event("post", "3", "managed", "/v1/load"), _event("post", "4", "managed", api.CHAT),
+                       _event("returned", "3", "22", "Asleep", "True")])
+        fallback = _run([_event("post", "2", "managed", "/v1/unload"),
+                         _event("returned", "3", "22", "Unloaded", "False")])
+        self.assertEqual(_reuse_result(previous, awakened)[0], "PASS")
+        self.assertEqual(_reuse_result(previous, loaded)[0], "FAIL")
+        self.assertEqual(_reuse_result(fallback, loaded)[0], "保留")
+        self.assertEqual(_reuse_result(previous, _run(None))[0], "保留")
+
+    def test_r04_g09_needs_zero_post_and_complete_positive_controls(self):
+        regular = _run([_event("post", "2", "managed", api.CHAT)])
+        self.assertIn("推論・制御0件", _cache_result(regular, _run([], cache=True), regular)[1])
+        self.assertEqual(_cache_result(regular, _run([_event("post", "3", "managed", "/sleep")], cache=True),
+                                       regular)[0], "FAIL")
+        self.assertIn("判定できません", _cache_result(regular, _run(None, cache=True), regular)[1])
+
+    def test_r04_g12_requires_vram_and_runtime_before_allowing_resume(self):
+        from unittest.mock import Mock
+
+        config = {"baseline": {"context": 8192, "kv": "nvfp4", "effective_context": 8192},
+                  "max_tokens": 1024, "interrupt_max_tokens": 2048}
+        cancelled = _run([_event("post", "2", "managed", api.CHAT),
+                          _event("returned", "3", "22", "Asleep", "True")], interrupted=True)
+        cancelled["after"].update(runtime=[{"generation": 3, "pid": 22, "phase": "Ready",
+                                            "error": None, "models": "[('Asleep', True, False)]",
+                                            "external_sleep": "True"}], memory={"compute_mib": []}, processes=[],
+                                  observed_processes=[{"pid": 24, "session": 22}])
+        resumed = _run([_event("post", "3", "managed", api.CHAT)])
+        for leaked in (True, False):
+            with self.subTest(leaked=leaked):
+                trial = Mock()
+                trial.submit.side_effect = [cancelled, resumed]
+                pre_resume = cancelled["after"] | {"memory": {"compute_mib": [
+                    {"pid": "24", "used_gpu_memory": "90"}] if leaked else []}}
+                trial.snapshot.return_value = pre_resume
+                observations = {}
+                result = _interrupt_case(trial, observations, config)
+                self.assertEqual(result[0], "保留" if leaked else "PASS")
+                self.assertEqual(trial.submit.call_count, 1 if leaked else 2)
+                interrupt_graph = trial.submit.call_args_list[0].args[0]
+                self.assertEqual(interrupt_graph["1"]["inputs"]["profile"], "baseline.json")
+                self.assertEqual(interrupt_graph["2"]["inputs"]["max_tokens"], 2048)
+                if not leaked:
+                    self.assertIs(trial.submit.call_args_list[1].kwargs["before"], pre_resume)

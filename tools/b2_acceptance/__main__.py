@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import signal
 import shutil
 import subprocess
@@ -15,13 +14,16 @@ import time
 from pathlib import Path
 
 from basalt_bridge.config import read_settings
+from basalt_bridge.generation import MAX_TOKENS
 from basalt_bridge.integration.memory import _ram_mib
+from basalt_bridge.integration.models import KV_FORMATS, MAX_CONTEXT, profile_load_settings
 from basalt_bridge.types import BasaltError
 from tools.b1_acceptance import evidence, linux
 from tools.b1_acceptance.__main__ import python_info
 from tools.b1_acceptance.trial import Held, child_environment, private_json
 
 from . import api
+from .operations import OperationLog
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
@@ -40,12 +42,8 @@ CASES = {
     "G13": "Invalid model and recovery",
     "G14": "B-1 regression and termination after generation",
 }
-_CHAT = re.compile(r"\bBasalt chat (start|finish) mode=(managed|external)(?: http=(\d{3}) elapsed_s=([\d.]+))?$")
-_CONTROL = re.compile(r"\bManaged Auto control route=(/wake|/sleep|/v1/load|/v1/unload) http=(\d{3})$")
-_CONFIG = re.compile(r"\bManaged Auto configuration generation=(\d+) model_dev=(\d+) model_inode=(\d+) "
-                     r"gpu=(\d+|None) context=(\d+|None) kv=(fp16|fp8|int8|nvfp4|k8v4|k8v5|f32|None)$")
-_MEMORY = re.compile(r"\bManaged Auto (prepare|sleep check|release) gpu=(gpu-[0-9a-f-]{36}) "
-                     r"((?:[a-z_]+=(?:\d+|None)(?: |$))+)$", re.IGNORECASE)
+# Delimit the cases whose full PASS criteria can be established by this runner.
+AUTOMATED = {"G02", "G05", "G07", "G12"}
 
 
 def _path(data, name, *, executable=False):
@@ -56,6 +54,26 @@ def _path(data, name, *, executable=False):
     if executable and (not path.is_file() or not os.access(path, os.X_OK)):
         raise Held(f"{name} に実行可能な Python を指定してください")
     return path if executable else path.resolve(strict=True)
+
+
+def _integer(data, name, default, minimum, maximum):
+    value = data.get(name, default)
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise Held(f"{name} に {minimum}〜{maximum} の整数を指定してください")
+    return value
+
+
+def _model_settings(data, config, *, prefix=""):
+    context = _integer(data, prefix + "context_length", 0, 0, MAX_CONTEXT)
+    kv = data.get(prefix + "kv_cache", "auto")
+    if not isinstance(kv, str) or kv not in ("auto", *KV_FORMATS):
+        raise Held(f"{prefix}kv_cache の値を確認してください")
+    profile = config.get(prefix + "profile")
+    model = config[prefix + "model"]
+    options = profile_load_settings(profile, model) if profile else {}
+    return {"profile": options, "context": context, "kv": kv,
+            "effective_context": context or options.get("max-context")}
+
 
 
 def preflight(settings, env, *, external=False):
@@ -74,6 +92,9 @@ def preflight(settings, env, *, external=False):
     if not recorded["gentoo"]:
         raise Held("この実機受入ツールは Gentoo を対象にしています")
     config = {"comfy_root": comfy, "comfy_python": comfy_python}
+    config["max_tokens"] = _integer(data, "max_tokens", 1024, 1, MAX_TOKENS)
+    config["interrupt_max_tokens"] = _integer(data, "interrupt_max_tokens", config["max_tokens"], 1, MAX_TOKENS)
+    recorded.update(max_tokens=config["max_tokens"], interrupt_max_tokens=config["interrupt_max_tokens"])
     if external:
         config["external"] = _path(data, "external_server_settings")
         if read_settings(config["external"], "External settings").get("mode") != "external":
@@ -88,18 +109,23 @@ def preflight(settings, env, *, external=False):
     if comfy_prefixes & basalt_prefixes or not os.access(basalt / "bin/basalt", os.X_OK):
         raise Held("Basalt の実行ファイルと独立 Python 環境を指定してください")
     config.update(basalt_root=basalt, basalt_python=basalt_python, model=_path(data, "model"))
-    for key, extension in (("model", ".basalt"), ("second_model", ".basalt"), ("profile", ".json")):
+    for key, extension in (("model", ".basalt"), ("second_model", ".basalt"), ("profile", ".json"), ("second_profile", ".json")):
         if key not in data:
             continue
         # Preserve the configuration's named position for its relative model refs.
+        if not isinstance(data[key], str):
+            raise Held(f"{key} のファイル形式とパスを確認してください")
         original = Path(data[key])
         if not original.is_absolute() or original.suffix.lower() != extension or not original.is_file():
             raise Held(f"{key} のファイル形式とパスを確認してください")
-        config[key] = original if key == "profile" else original.resolve(strict=True)
-    changes = data.get("change_context", 4096)
-    if type(changes) is not int or not 1 <= changes <= 2**31 - 1:
-        raise Held("change_context にモデルが対応する正のコンテキスト長を指定してください")
-    config["change_context"] = changes
+        config[key] = original if extension == ".json" else original.resolve(strict=True)
+    if not config.get("second_model") and data.keys() & {"second_profile", "second_context_length", "second_kv_cache"}:
+        raise Held("2種類目の設定には second_model が必要です")
+    config["baseline"] = _model_settings(data, config)
+    if config.get("second_model"):
+        config["second"] = _model_settings(data, config, prefix="second_")
+    if "change_context" in data:
+        config["change_context"] = _integer(data, "change_context", None, 1, MAX_CONTEXT)
     initial_ram = _ram_mib()
     gpus = evidence.gpu_rows("gpu", ("index", "uuid", "driver_version", "memory.free", "memory.total"))
     if initial_ram < 8192 or not gpus:
@@ -107,12 +133,14 @@ def preflight(settings, env, *, external=False):
     services = linux.related(basalt, comfy, linux.processes())
     if any(services.values()):
         raise Held("既存の ComfyUI/Basalt を検出しました。管理元で停止と資源を確認してから再実行してください")
-    paths = [config[key] for key in ("model", "profile", "second_model") if key in config]
+    sources = {key: config[key] for key in ("model", "profile", "second_model", "second_profile") if key in config}
     recorded.update(basalt_sha=evidence.sha(basalt), basalt_environment=version,
                     ram_available_with_cgroup_mib=initial_ram, gpus=gpus,
-                    inputs=[{"type": path.suffix.lower(), "device": path.stat().st_dev, "inode": path.stat().st_ino,
-                             "size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns,
-                             "ctime_ns": path.stat().st_ctime_ns} for path in paths])
+                    baseline_load=config["baseline"], second_load=config.get("second"),
+                    changed_context=config.get("change_context"),
+                    inputs={key: {"type": path.suffix.lower(), "device": path.stat().st_dev, "inode": path.stat().st_ino,
+                                  "size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns,
+                                  "ctime_ns": path.stat().st_ctime_ns} for key, path in sources.items()})
     return config, recorded
 
 
@@ -139,6 +167,7 @@ class Trial:
         self.directory, self.config, self.env, self.record = directory, config, env, record
         self.port = linux.loopback_candidate()
         self.log = directory / "private-comfy.log"
+        self.operations = OperationLog(self.log)
         self.host = self.handle = None
         self.observed = {}
         self.rescued = False
@@ -164,7 +193,11 @@ class Trial:
                 (extra_model / "second.basalt").symlink_to(config["second_model"])
             extra = {"trial": {"basalt": str(extra_model)}}
             if config.get("profile"):
-                extra["trial"]["basalt_profiles"] = str(config["profile"].parent)
+                stage_profile(model_dir / "baseline.json", "sample.basalt", config["baseline"]["profile"])
+                stage_profile(model_dir / "equivalent.json", "sample.basalt", config["baseline"]["profile"],
+                              alias="acceptance-equivalent")
+            if config.get("second_profile"):
+                stage_profile(model_dir / "second.json", "second.basalt", config["second"]["profile"])
             server = private_json(self.directory / "server.json", {
                 "mode": "managed", "basalt_python": str(config["basalt_python"]), "basalt_root": str(config["basalt_root"]),
             })
@@ -231,165 +264,327 @@ class Trial:
         self.close()
 
     def snapshot(self):
+        cursor = self.operations.scan(final=True)
         data = evidence.log_tail(self.log)
-        with self.log.open("rb") as stream:
-            stream.seek(max(0, stream.seek(0, os.SEEK_END) - 512 * 1024))
-            lines = stream.read(512 * 1024).decode(errors="replace").splitlines()
-        process_rows = linux.processes()
-        family = linux.family(process_rows, (self.handle.identity,))
-        for row in family:
-            self.observed[row.generation] = row
-        runtime = data["runtime"]
-        operations = []
-        for line in lines:
-            for kind, pattern in (("chat", _CHAT), ("control", _CONTROL), ("memory", _MEMORY),
-                                  ("config", _CONFIG)):
-                if match := pattern.search(line):
-                    operations.append([kind, *match.groups()])
-        return {"at": evidence.now(), "runtime": runtime, "operations": operations[-100:],
-                "processes": linux.records(family), "memory": evidence.memory({row.pid for row in family}),
-                "versions": data["versions"]}
+        family = linux.family(linux.processes(), (self.handle.identity,))
+        self.observed.update((row.generation, row) for row in family)
+        return {"at": evidence.now(), "runtime": data["runtime"], "operation_cursor": cursor,
+                "processes": linux.records(family),
+                "observed_processes": linux.records(self.observed.values()),
+                "memory": evidence.memory({row.pid for row in self.observed.values()}), "versions": data["versions"]}
 
-    def submit(self, workflow, *, interrupt=False):
+    def submit(self, workflow, *, interrupt=False, before=None):
         start = time.monotonic()
-        before = self.snapshot()
+        before = before or self.snapshot()
         status, identifier = api.enqueue(self.call, workflow)
         observed = False
         if identifier and interrupt:
-            count = sum(row[:2] == ["chat", "start"] for row in before["operations"])
-            observed = bool(linux.wait_for(lambda: sum(
-                row[:2] == ["chat", "start"] for row in self.snapshot()["operations"]) > count, 60))
-            if observed:
+            def chat_started():
+                current = self.operations.scan()
+                rows = self.operations.between(before["operation_cursor"], current)
+                return bool(rows and any(event["kind"] == "post" and event["fields"][2] == api.CHAT for event in rows))
+
+            if linux.wait_for(chat_started, 60):
                 code, _ = self.call("/interrupt", {"prompt_id": identifier})
                 observed = code == 200
         execution = api.result(api.history(self.call, identifier, time.monotonic() + 1200)) if identifier else {}
+        after = self.snapshot()
+        operations = self.operations.between(before["operation_cursor"], after["operation_cursor"])
         return {"submitted_at": before["at"], "http": status, "elapsed_s": round(time.monotonic() - start, 3),
-                "result": execution, "interrupt_dispatched": observed, "before": before, "after": self.snapshot()}
+                "result": execution, "interrupt_dispatched": observed, "before": before, "after": after,
+                "operations": operations}
+
+
+def stage_profile(path, model, settings, *, alias=None):
+    entry = {"model": model, **settings}
+    if alias:
+        entry["alias"] = alias
+    private_json(path, {"version": 2, "models": [entry]})
+
+
+def managed_graph(config, *, second=False, profile=None, **overrides):
+    settings = config["second" if second else "baseline"]
+    values = {"profile": profile or ("second.json" if second else "baseline.json"),
+              "context": settings["context"], "kv": settings["kv"], "max_tokens": config["max_tokens"]}
+    return api.graph(overrides.pop("model", "second.basalt" if second else "sample.basalt"),
+                     **(values | overrides))
 
 
 def write_report(directory, record, observations, outcomes):
     report = ["# B-2 Gentoo 実機受入", "", f"- 対象 SHA `{record.get('bridge_sha', '不明')}`",
               f"- 事前確認 {record.get('preflight', '未完了')}", "",
-              "| ID | 対象 | 判定 | 根拠 |", "| --- | --- | --- | --- |"]
+              "| ID | 対象 | 判定範囲 | 判定 | 根拠 |", "| --- | --- | --- | --- | --- |"]
     for key, subject in CASES.items():
         status, reason = outcomes[key]
-        report.append(f"| {key} | {subject} | {status} | {reason} |")
+        boundary = "自動確定可" if key in AUTOMATED else "手動確認を含む"
+        report.append(f"| {key} | {subject} | {boundary} | {status} | {reason} |")
     for name, content in (("environment", record), ("results", outcomes), ("observations", observations)):
         evidence.atomic(directory / (name + ".json"), json.dumps(content, ensure_ascii=False, indent=2) + "\n")
     evidence.atomic(directory / "report.md", "\n".join(report) + "\n")
+
+
+def _successful(row):
+    data = row["result"]
+    return data.get("success") and data.get("text_present") and data.get("reasoning_is_string")
+
+
+def _events(row, kind):
+    return [event["fields"] for event in row["operations"] or () if event["kind"] == kind]
+
+
+def _routes(row):
+    return [fields[2] for fields in _events(row, "post")]
+
+
+def _returned(row):
+    records = _events(row, "returned")
+    return records[-1] if records else None
+
+
+def _resource_hold(*rows):
+    return any(row["result"].get("condition") == "resource_unverified_or_insufficient" for row in rows)
+
+
+def _reuse_result(previous, current):
+    if any(row["operations"] is None for row in (previous, current)):
+        return "保留", "操作記録に欠落があり再Loadを判定できません"
+    if _resource_hold(current):
+        return "保留", "メモリ観測または空き容量が不足し、同一構成の生成を実施できません"
+    prior = _returned(previous)
+    subsequent = _returned(current)
+    if not prior or not subsequent:
+        return "保留", "前後のGPU返却状態と起動世代を比較できません"
+    routes = _routes(current)
+    if not _successful(current) or routes.count(api.CHAT) != 1:
+        return "FAIL", "同一実効値で1回の推論が成立しません"
+    if prior[2] == "Stopped" or (prior[2] == "Unloaded" and "/v1/unload" in _routes(previous)):
+        needs_restart = prior[2] == "Stopped" or prior[3] == "True"
+        expected_instance = (prior[0:2] != subsequent[0:2]) if needs_restart else (prior[0:2] == subsequent[0:2])
+        if routes.count("/v1/load") == 1 and expected_instance:
+            return "保留", "安全のための前回のUnloaded／停止に伴う必要なLoadを確認。Sleepからの再利用は未確認"
+        return "FAIL", "安全フォールバック後のLoad回数または起動世代が整合しません"
+    if (prior[2] == "Asleep" and prior[:2] == subsequent[:2] and not _events(current, "config")
+            and routes.count("/wake") == 1 and "/v1/load" not in routes):
+        return "PASS", "同一実効値の別Profileで同一PID・世代をWakeし、再Loadは0件"
+    return "FAIL", "同一PID・世代のWakeと不要な再Load 0件を確認できません"
+
+
+def _cache_result(first, cached, following):
+    if any(row["operations"] is None for row in (first, cached, following)):
+        return "保留", "操作記録に欠落があり推論・制御0件を判定できません"
+    if _resource_hold(first, cached, following):
+        return "保留", "メモリ条件によりキャッシュ対照試行が成立しません"
+    if _routes(first).count(api.CHAT) != 1 or _routes(following).count(api.CHAT) != 1:
+        return "保留", "前後の生成でPOST計数が機能することを確認できません"
+    if (_successful(cached) and "2" in cached["result"]["cached_nodes"]
+            and not _routes(cached) and not _events(cached, "config")
+            and not _events(cached, "returned")
+            and cached["before"]["operation_cursor"]["post_sequence"] == cached["after"]["operation_cursor"]["post_sequence"]):
+        return "保留", "下流のみの変更でキャッシュヒット、推論・制御0件。残りの無効化条件は手動確認"
+    return "FAIL", "キャッシュヒット時の推論・制御0件を確認できません"
+
+
+def _returned_at(snapshot, returned):
+    generation, pid, model, held = returned
+    runtime = snapshot["runtime"]
+    if not runtime or str(runtime[-1]["generation"]) != generation or runtime[-1]["error"]:
+        return False
+    last = runtime[-1]
+    if model == "Stopped":
+        runtime_ok = last["phase"] == "Stopped" and last["pid"] is None
+    else:
+        runtime_ok = (last["phase"] == "Ready" and str(last["pid"]) == pid
+                      and last["models"] and f"'{model}'" in last["models"]
+                      and last["external_sleep"] == held)
+    if not runtime_ok:
+        return False
+    compute = snapshot["memory"]["compute_mib"]
+    managed = {pid, *(str(row["pid"]) for row in snapshot["observed_processes"] if str(row["session"]) == pid)}
+    return compute is not None and all(
+        row["pid"] not in managed or row["used_gpu_memory"] == "0" for row in compute
+    )
+
+
+def _interrupt_case(trial, observations, config):
+    limit = config["interrupt_max_tokens"]
+    context = config["baseline"]["effective_context"]
+    if context is not None and limit >= context:
+        return "保留", "中断用max_tokensが基準コンテキスト以上です。収まる値で再試行してください"
+    workflow = managed_graph(config, prompt="List 1000 short items.", max_tokens=limit, seed=12)
+    cancelled = observations["mid_inference_cancel"] = trial.submit(workflow, interrupt=True)
+    pre_resume = observations["after_interrupt_before_resume"] = trial.snapshot()
+    returned = _returned(cancelled)
+    if (cancelled["operations"] is None or pre_resume["operation_cursor"]["issues"] or not returned
+            or not _returned_at(cancelled["after"], returned) or not _returned_at(pre_resume, returned)):
+        return "保留", "中断直後と次回生成前のGPU返却・Runtime状態を確認できません。再生成は見送ります"
+    if (cancelled["after"]["operation_cursor"]["post_sequence"] != pre_resume["operation_cursor"]["post_sequence"]):
+        return "保留", "中断後から再生成直前までの間に別のPOSTを検出しました"
+    if not cancelled["interrupt_dispatched"] or not cancelled["result"].get("interrupted"):
+        return "保留", "安全な返却は確認しました。推論中の中断は捕捉できませんでした"
+    if cancelled["result"].get("success") or cancelled["result"].get("text_present"):
+        return "FAIL", "中断した推論の出力が採用されました"
+    if _routes(cancelled).count(api.CHAT) != 1:
+        return "FAIL", "中断区間の推論POSTが1件と一致しません"
+    resume = observations["after_cancel"] = trial.submit(managed_graph(config, seed=13), before=pre_resume)
+    if resume["operations"] is None or _resource_hold(resume):
+        return "保留", "復帰生成の操作証跡またはメモリ条件が揃いません"
+    if _successful(resume) and _routes(resume).count(api.CHAT) == 1:
+        return "PASS", "中断と出力非採用、再生成前のRuntimeと所有VRAM返却、1回の復帰生成を確認"
+    return "FAIL", "返却を確認した後の復帰生成が成立しません"
 
 
 def exercise(trial, outcomes, observations, interrupt):
     config = trial.config
 
     def run(name, **kwargs):
-        model = kwargs.pop("model", config.get("external_id", "sample.basalt"))
-        profile = None if "external" in config else kwargs.pop("profile", "default")
-        row = trial.submit(api.graph(model, profile=profile, **kwargs))
-        observations[name] = row
+        if "external" in config:
+            model = kwargs.pop("model", config["external_id"])
+            workflow = api.graph(model, max_tokens=config["max_tokens"], **kwargs)
+        else:
+            workflow = managed_graph(config, **kwargs)
+        row = observations[name] = trial.submit(workflow)
         return row
-
-    def success(row):
-        data = row["result"]
-        return data.get("success") and data.get("text_present") and data.get("reasoning_is_string")
-
-    def new_operations(row, kind):
-        before, after = (value["operations"] for value in (row["before"], row["after"]))
-        return [item for item in after[len(before):] if item[0] == kind]
 
     schemas = {name: trial.call("/object_info/" + name)[1].get(name)
                for name in ("BasaltModelLoader", "BasaltGenerate")}
     observations["schemas"] = {name: bool(data) for name, data in schemas.items()}
-    observations["before_generate"] = trial.snapshot()
-    loader = schemas["BasaltModelLoader"]
-    generated = schemas["BasaltGenerate"]
+    before = observations["before_generate"] = trial.snapshot()
+    loader, generated = schemas.values()
     if not loader or loader["output"] != ["BASALT_MODEL"] or not generated or generated["output_name"] != ["text", "reasoning"]:
         outcomes["G01"] = ("FAIL", "V3 型または出力順の照合に失敗")
         return
     if "external" in config:
         first, repeat = run("external_first"), run("external_repeat")
         unknown = run("external_unknown", model="bridge-acceptance-unknown-unregistered")
-        valid = (all(success(row) and "2" not in row["result"]["cached_nodes"] for row in (first, repeat))
-                 and unknown["http"] == 400 and not observations["external_repeat"]["after"]["runtime"])
-        outcomes["G11"] = ("保留", "登録ID・反復・未知IDを確認。外部側の権限監査と認証失敗は手順に従う") if valid else (
-            "FAIL", "External の応答、再推論または未知ID拒否を確認できません")
+        if any(row["operations"] is None for row in (first, repeat, unknown)):
+            outcomes["G11"] = ("保留", "Externalの操作記録に欠落があります")
+        elif (all(_successful(row) and "2" not in row["result"]["cached_nodes"]
+                  and _routes(row) == [api.CHAT] for row in (first, repeat))
+              and unknown["http"] == 400 and not _routes(unknown)):
+            outcomes["G11"] = ("保留", "登録ID・反復・未知IDとローカルの操作記録を確認。外部側の監査と認証失敗は手動確認")
+        else:
+            outcomes["G11"] = ("FAIL", "External の応答、再推論、権限または未知ID拒否を確認できません")
         return
-    models = loader["input"]["required"]["model"][1]["options"]
+
+    inputs = loader["input"]["required"]
+    profile_widget = inputs["profile"][1]
+    observations["profile_default"] = profile_widget.get("default", profile_widget["options"][0]) == "default"
     outcomes["G01"] = ("保留", "実APIで2ノードと遅延起動を観測。ブラウザ確認待ち")
-    if observations["before_generate"]["runtime"]:
-        outcomes["G01"] = ("FAIL", "生成前に Runtime のライフサイクルを観測")
+    if before["operation_cursor"]["issues"]:
+        outcomes["G01"] = ("保留", "起動前のログの連続性を確認できません")
+    elif before["runtime"] or before["operation_cursor"]["post_sequence"]:
+        outcomes["G01"] = ("FAIL", "生成前に Runtime のライフサイクルまたはPOSTを観測")
         return
-    outcomes["G02"] = ("保留", "標準・追加の選択候補を観測。重複時の選択実体は手順に従う") if {
+    if not observations["profile_default"]:
+        outcomes["G03"] = ("FAIL", "Profile未指定の既定値を確認できません")
+    models = inputs["model"][1]["options"]
+    outcomes["G02"] = ("保留", "標準・追加の選択候補を観測。異なる実体の重複選択は保留") if {
         "sample.basalt", "nested/sample.basalt", "duplicate.basalt"
     } <= set(models) else ("FAIL", "標準または追加ルートの選択候補がありません")
 
+    if not config.get("profile"):
+        for key in ("G03", "G04", "G05", "G06", "G07", "G09", "G12", "G13", "G14"):
+            if outcomes[key][0] != "FAIL":
+                outcomes[key] = ("保留", "基準Profile未指定。Loaderの既定値のみ確認し、Profileなしの実推論は見送った")
+        return
+
+    baseline_context = config["baseline"]["effective_context"]
+    if baseline_context is not None and config["max_tokens"] >= baseline_context:
+        for key in ("G04", "G05", "G06", "G07", "G09", "G12", "G13", "G14"):
+            outcomes[key] = ("保留", "基準Contextに通常試験のmax_tokensが収まりません。生成を見送った")
+        return
     initial = run("managed_default")
+    if not _successful(initial):
+        status = "保留" if _resource_hold(initial) or initial["operations"] is None else "FAIL"
+        outcomes["G04"] = (status, "基準構成の推論が成立しません。メモリ条件と操作記録を確認してください")
+        for key in ("G05", "G06", "G07", "G09", "G12", "G13", "G14"):
+            outcomes[key] = ("保留", "基準構成が成立しないため後続試行を見送った")
+        return
+
     unchanged = run("managed_cache_hit", output="basalt/changed-downstream")
     custom = run("managed_custom", prompt="日本語で短い挨拶を一つ返してください。", sampling="custom")
     greedy = run("managed_greedy", sampling="greedy")
-    if all(success(row) for row in (initial, custom, greedy)):
+    if _resource_hold(custom, greedy):
+        outcomes["G04"] = ("保留", "メモリ観測または空き容量が不足し、一部のSamplingを実施できません")
+    elif all(_successful(row) for row in (custom, greedy)):
         outcomes["G04"] = ("保留", "日英の入力と3経路で本文・reasoning 型を確認。実機で本文を確認する")
     else:
-        outcomes["G04"] = ("FAIL", "基本テキスト生成に失敗")
-    release_rows = [row for row in new_operations(initial, "memory") if row[1] == "release"]
-    outcomes["G07"] = ("PASS", "後続GPUノードなしで出力前の所有VRAM解放を確認") if (
-        success(initial) and release_rows and any("owned_vram_mib=0" in row[-1] for row in release_rows)
-    ) else ("FAIL", "結果確定前のGPU返却を確認できません")
-    if (success(unchanged) and "2" in unchanged["result"]["cached_nodes"]
-            and not new_operations(unchanged, "chat") and not new_operations(unchanged, "control")):
-        outcomes["G09"] = ("保留", "下流フィールドのみの変更で推論・制御0。残りの無効化条件は手順に従う")
+        outcomes["G04"] = ("FAIL", "CustomまたはGreedyのテキスト生成に失敗")
+    returned = _returned(initial)
+    if initial["operations"] is None or not returned or initial["after"]["memory"]["compute_mib"] is None:
+        outcomes["G07"] = ("保留", "初回生成の操作記録またはGPU観測が揃いません")
+    elif _returned_at(initial["after"], returned):
+        outcomes["G07"] = ("PASS", "後続GPUノードなしで結果公開前の返却記録と所有VRAMを確認")
     else:
-        outcomes["G09"] = ("FAIL", "標準キャッシュの再利用を確認できません")
-    model_directory = trial.directory / "models" / "basalt"
-    private_json(model_directory / "equivalent.json", {
-        "version": 2, "models": [{"model": "sample.basalt", "alias": "profile-metadata"}],
-    })
-    equivalent = run("same_settings_profile", profile="equivalent.json", seed=11)
-    pids = [row["pid"] for row in equivalent["before"]["runtime"] if row["phase"] == "Ready"]
-    later = [row["pid"] for row in equivalent["after"]["runtime"] if row["phase"] == "Ready"]
-    outcomes["G05"] = ("PASS", "別Profileの同一実効値で同じ管理子を再利用") if (
-        success(equivalent) and pids and later and pids[-1] == later[-1] and not new_operations(equivalent, "config")
-    ) else ("FAIL", "同一実効値で管理子の再利用を確認できません")
+        outcomes["G07"] = ("FAIL", "GPU返却記録と生成直後のRuntimeまたは所有VRAMが整合しません")
+    outcomes["G09"] = _cache_result(initial, unchanged, custom)
 
-    changed = run("managed_context", context=config["change_context"])
-    if success(changed) and new_operations(changed, "config"):
-        outcomes["G06"] = ("保留", "コンテキスト変更による新規構成と出力を確認。旧子回収は証跡で照合")
+    equivalent = run("same_settings_profile", profile="equivalent.json", seed=11)
+    outcomes["G05"] = _reuse_result(greedy, equivalent)
+
+    change_context = config.get("change_context")
+    initial_context = config["baseline"]["effective_context"]
+    if change_context is None or initial_context is None or change_context == initial_context:
+        outcomes["G06"] = ("保留", "基準の実効Contextと異なる、対応確認済みの変更先を指定してください")
+    elif change_context <= config["max_tokens"]:
+        outcomes["G06"] = ("保留", "変更先Contextに通常試験のmax_tokensが収まりません")
     else:
-        outcomes["G06"] = ("FAIL", "指定コンテキストでの構成切替に失敗")
-    if config.get("second_model"):
-        duplicate = run("managed_duplicate", model="duplicate.basalt")
-        actual = new_operations(duplicate, "config")
-        expected = config["second_model"].stat()
-        if success(duplicate) and actual and actual[-1][2:4] == [str(expected.st_dev), str(expected.st_ino)]:
-            outcomes["G02"] = ("PASS", "両ルートとサブフォルダを列挙し、重複名で先頭追加ルートの実体を選択")
+        changed = run("managed_context", context=change_context)
+        configurations = _events(changed, "config")
+        original_config = _events(initial, "config")
+        if not original_config or _resource_hold(changed) or changed["operations"] is None:
+            outcomes["G06"] = ("保留", "変更後のメモリ条件または操作記録が揃いません")
+        elif (_successful(changed) and configurations
+              and configurations[-1][1:] == original_config[-1][1:4] + [str(change_context), original_config[-1][5]]):
+            outcomes["G06"] = ("保留", "基準Profileを維持しContextだけを変更。旧子回収と実効値は証跡で照合")
         else:
-            outcomes["G02"] = ("FAIL", "重複名で先頭追加ルートのモデル実体を確認できません")
-        run("managed_second_model", model="second.basalt")
-    if config.get("profile"):
-        selected = config["profile"].name
-        inherited = run("profile_inherited", profile=selected)
-        explicit = run("profile_override", profile=selected, context=config["change_context"])
-        outcomes["G03"] = ("保留", "継承と明示上書きの生成を観測。Loader 独立性を証跡で照合") if (
-            success(inherited) and success(explicit)) else ("FAIL", "指定Profileの継承または明示上書きに失敗")
+            outcomes["G06"] = ("FAIL", "指定コンテキストでの構成切替に失敗")
+    second_context = config.get("second", {}).get("effective_context")
+    if config.get("second_model") and config.get("second_profile") and (
+        second_context is None or config["max_tokens"] < second_context
+    ):
+        duplicate = run("managed_duplicate", second=True, model="duplicate.basalt")
+        actual = _events(duplicate, "config")
+        expected = config["second_model"].stat()
+        if duplicate["operations"] is None or _resource_hold(duplicate):
+            outcomes["G02"] = ("保留", "重複名試行の操作記録またはメモリ条件が揃いません")
+        elif _successful(duplicate) and actual and actual[-1][1:3] == [str(expected.st_dev), str(expected.st_ino)]:
+            if outcomes["G02"][0] != "FAIL":
+                outcomes["G02"] = ("PASS", "標準・追加・サブフォルダを列挙し、重複名で先頭ルートの実体を選択")
+        else:
+            outcomes["G02"] = ("FAIL", "重複名の優先実体を確認できません")
+        run("managed_second_model", second=True)
+    elif config.get("second_model"):
+        observations["second_model_note"] = (
+            "2種類目の基準ProfileがないかContextにmax_tokensが収まらないため実推論は見送った"
+        )
+
+    # A wrong Profile exercises Loader validation without loading the wrong model.
+    model_directory = trial.directory / "models" / "basalt"
     bad_model = model_directory / "invalid.basalt"
     bad_model.write_bytes(b"B-2 acceptance invalid model fixture")
-    private_json(model_directory / "mismatched.json", {"models": [{"model": "invalid.basalt"}]})
+    stage_profile(model_directory / "mismatched.json", "invalid.basalt", config["baseline"]["profile"])
     mismatch = run("mismatched_profile", profile="mismatched.json")
-    if success(mismatch) or new_operations(mismatch, "config"):
-        outcomes["G03"] = ("FAIL", "別モデル用 Profile を拒否できません")
-    invalid = run("invalid_model", model="invalid.basalt")
+    if _successful(mismatch) or _routes(mismatch) or _events(mismatch, "config"):
+        outcomes["G03"] = ("FAIL", "別モデル用 Profile が拒否されませんでした")
+    elif outcomes["G03"][0] != "FAIL":
+        outcomes["G03"] = ("保留", "基準Profileと別モデル用Profileの拒否を観測。実効値とLoader独立性は手動確認")
+
+    # Use an isolated bad pack and keep the approved load options for the trial.
+    stage_profile(model_directory / "invalid.json", "invalid.basalt", config["baseline"]["profile"])
+    invalid = run("invalid_model", model="invalid.basalt", profile="invalid.json")
     recovered = run("after_invalid", seed=9)
-    outcomes["G13"] = ("保留", "無効モデルからの回復を確認。通信異常と所有境界は追加証跡が必要") if (
-        not success(invalid) and success(recovered)) else ("FAIL", "無効モデルの拒否または次回回復に失敗")
+    if _resource_hold(invalid, recovered) or any(row["operations"] is None for row in (invalid, recovered)):
+        outcomes["G13"] = ("保留", "異常試行と復帰の操作記録またはメモリ条件が揃いません")
+    elif not _successful(invalid) and api.CHAT not in _routes(invalid) and _successful(recovered):
+        outcomes["G13"] = ("保留", "無効モデルから基準構成への回復を確認。通信異常と所有境界は手動確認")
+    else:
+        outcomes["G13"] = ("FAIL", "無効モデルの拒否または次回回復に失敗")
     if interrupt:
-        work = api.graph("sample.basalt", profile="default", prompt="List 1000 short items.", max_tokens=4096, seed=12)
-        cancelled = observations["mid_inference_cancel"] = trial.submit(work, interrupt=True)
-        resume = run("after_cancel", seed=13)
-        outcomes["G12"] = ("PASS", "中断、本文非採用、次の生成とGPUの回復を観測") if (
-            cancelled["interrupt_dispatched"] and cancelled["result"].get("interrupted")
-            and not cancelled["result"].get("text_present") and success(resume)
-        ) else ("保留", "推論中断または回復の成立を完全には捕捉できません")
-    outcomes["G14"] = ("保留", "本試験の終了時の記録と別実行の B-1 G01〜G10 を照合してください")
+        outcomes["G12"] = _interrupt_case(trial, observations, config)
+    else:
+        outcomes["G12"] = ("未実施", "--interrupt 未指定")
+    outcomes["G14"] = ("保留", "試験ホストの終了観測と別実行のB-1 G01〜G10を照合してください")
 
 
 def main():
@@ -419,10 +614,21 @@ def main():
             trial = Trial(work, config, env, record)
             with trial:
                 exercise(trial, outcomes, observations, args.interrupt)
+            record["operation_cursor"] = trial.operations.scan(final=True)
     except (OSError, ValueError, KeyboardInterrupt, Held, BasaltError, subprocess.SubprocessError) as error:
         record["run_error"] = str(error) if isinstance(error, (Held, BasaltError)) else type(error).__name__
         print(record["run_error"])
+        if isinstance(error, Held):
+            applicable = {"G11"} if args.external else CASES.keys() - {"G11"}
+            for key in applicable:
+                if outcomes[key][0] == "未実施":
+                    outcomes[key] = ("保留", record["run_error"])
     finally:
+        if trial and trial.operations.issues:
+            record["operation_log_issues"] = trial.operations.issues
+            for key in AUTOMATED:
+                if outcomes[key][0] == "PASS":
+                    outcomes[key] = ("保留", "操作証跡の連続性を確認できません")
         termination = record.get("termination", {})
         if trial and trial.host and (trial.host.poll() is None or termination.get("remaining_owned_processes")):
             print(f"試験用作業領域を保全 {work}")

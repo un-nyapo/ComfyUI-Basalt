@@ -91,6 +91,24 @@ def _section(value, allowed):
 
 def _profile(folders, name, target, *, report):
     path, actual, identity = _resolve(folders, PROFILE_FOLDER, name, ".json")
+    return _read_profile(path, actual, identity, target, report=report)
+
+
+def profile_load_settings(path: Path, target: Path):
+    """Read the load settings for an explicitly configured Profile path."""
+    try:
+        actual = path.resolve(strict=True)
+        if actual.suffix.lower() != ".json":
+            raise OSError
+        identity = _identity(actual.stat())
+    except (OSError, RuntimeError, ValueError):
+        raise _profile_error("must name an accessible JSON file.") from None
+    settings, _, _ = _read_profile(path, actual, identity, target, report=False)
+    _normalize_profile(settings)
+    return settings
+
+
+def _read_profile(path, actual, identity, target, *, report):
     try:
         with os.fdopen(os.open(actual, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as file:
             before = os.fstat(file.fileno())
@@ -145,6 +163,15 @@ def _gpu(value):
     return _integer(value, "Profile gpu (single device)", 0, MAX_CONTEXT)
 
 
+def _normalize_profile(settings):
+    gpu = _gpu(settings["gpu"]) if "gpu" in settings else None
+    context = _integer(settings["max-context"], "Profile max-context", 1, MAX_CONTEXT) if "max-context" in settings else None
+    kv = settings.get("kv")
+    if "kv" in settings and (not isinstance(kv, str) or kv not in KV_FORMATS):
+        raise _profile_error("kv must name a Basalt KV format.")
+    return gpu, context, kv
+
+
 def model_spec(folders, config: ServerConfig, model, profile="default", context_length=0, kv_cache="auto", *, report=True):
     context = _integer(context_length, "context_length", 0, MAX_CONTEXT)
     if not isinstance(kv_cache, str) or kv_cache not in ("auto", *KV_FORMATS):
@@ -158,11 +185,7 @@ def model_spec(folders, config: ServerConfig, model, profile="default", context_
     settings, digest, profile_identity = (
         ({}, None, None) if profile == "default" else _profile(folders, profile, path, report=report)
     )
-    gpu = _gpu(settings["gpu"]) if "gpu" in settings else None
-    inherited_context = _integer(settings["max-context"], "Profile max-context", 1, MAX_CONTEXT) if "max-context" in settings else None
-    inherited_kv = settings.get("kv")
-    if "kv" in settings and (not isinstance(inherited_kv, str) or inherited_kv not in KV_FORMATS):
-        raise _profile_error("kv must name a Basalt KV format.")
+    gpu, inherited_context, inherited_kv = _normalize_profile(settings)
     internal_id = "basalt-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:32]
     return ModelSpec(internal_id, str(path), gpu, context or inherited_context,
                      inherited_kv if kv_cache == "auto" else kv_cache,

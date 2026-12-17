@@ -2,9 +2,11 @@
 
 import http.client
 import json
+import re
 import time
 import uuid
 
+CHAT = "/v1/chat/completions"
 _LIMIT = 4 * 1024 * 1024
 
 
@@ -24,7 +26,7 @@ def call(port, path, data=None):
 
 
 def graph(model, *, profile=None, context=0, kv="auto", prompt="Say hello in one sentence.", seed=0,
-          max_tokens=128, sampling="model_default", output="basalt/text"):
+          max_tokens=1024, sampling="model_default", output="basalt/text"):
     loader = {"model": model}
     if profile is not None:
         loader.update(profile=profile, context_length=context, kv_cache=kv)
@@ -70,10 +72,19 @@ def result(entry):
                      if isinstance(event, list) and len(event) == 2 and event[0] == "execution_cached"
                      for node in event[1].get("nodes", [])
                      if str(node) in ("1", "2", "3", "4")})
+    events = status.get("messages", [])
+    condition = None
+    for name, value in events:
+        if name == "execution_error" and value.get("exception_type", "").endswith(".BasaltError"):
+            message = value.get("exception_message", "")
+            if re.match(r"unsupported: (Cannot verify Managed GPU/RAM|Managed Auto requires memory headroom|"
+                        r"Managed Auto has insufficient RAM|The Basalt GPU has insufficient confirmed free VRAM)", message):
+                condition = "resource_unverified_or_insufficient"
     return {
         "success": status.get("status_str") == "success",
         "interrupted": any(event[0] == "execution_interrupted" for event in status.get("messages", [])),
         "text_present": len(text) == 1 and isinstance(text[0], str) and bool(text[0].strip()),
         "reasoning_is_string": len(reasoning) == 1 and isinstance(reasoning[0], str),
         "cached_nodes": cached,
+        "condition": condition,
     }
