@@ -15,10 +15,11 @@ from .http import BasaltClient, ReadRoute
 MODEL_FOLDER = "basalt"
 PROFILE_FOLDER = "basalt_profiles"
 KV_FORMATS = ("fp16", "fp8", "int8", "nvfp4", "k8v4", "k8v5", "f32")
+VISION_OPTIONS = ("auto", "off", "dynamic")
 MAX_CONTEXT = 2**31 - 1
 _MAX_PROFILE = 1024 * 1024
 _LOG = logging.getLogger(__name__)
-_PROFILE_KEYS = {"gpu", "max-context", "kv"}
+_PROFILE_KEYS = {"gpu", "max-context", "kv", "vision"}
 _UNSUPPORTED_GPU = {"gpu-mode", "gpu-share"}
 _SELECT_EXTERNAL_MODEL = "(Select an External model)"
 _NO_EXTERNAL_MODEL = "(External models unavailable)"
@@ -146,7 +147,7 @@ def _read_profile(path, actual, identity, target, *, report):
     if document.get("server"):
         ignored.append("server")
     if report and ignored:
-        _LOG.warning("Basalt Profile skipped settings outside the B-2 load allowlist: %s.",
+        _LOG.warning("Basalt Profile skipped settings outside the load allowlist: %s.",
                      ", ".join(sorted(set(ignored))))
     return common | entry, hashlib.sha256(data).hexdigest(), (str(actual), identity)
 
@@ -172,13 +173,26 @@ def _normalize_profile(settings):
     return gpu, context, kv
 
 
-def model_spec(folders, config: ServerConfig, model, profile="default", context_length=0, kv_cache="auto", *, report=True):
+def _profile_vision(value):
+    if value is None:
+        return "off"
+    setting = str(value).strip().lower()
+    if setting in ("off", "dynamic"):
+        return setting
+    if setting == "cpu" or re.fullmatch(r"[0-9]+", setting):
+        raise BasaltError(ErrorCode.UNSUPPORTED, "Managed lazy Vision supports off or dynamic. Override the Profile's sidecar setting in the Loader.")
+    raise _profile_error("vision must name a Basalt Vision mode or a device index.")
+
+
+def model_spec(folders, config: ServerConfig, model, profile="default", context_length=0, kv_cache="auto", vision="auto", *, report=True):
     context = _integer(context_length, "context_length", 0, MAX_CONTEXT)
     if not isinstance(kv_cache, str) or kv_cache not in ("auto", *KV_FORMATS):
         raise BasaltError(ErrorCode.CONFIG, "Select auto or a supported Basalt KV format.")
+    if not isinstance(vision, str) or vision not in VISION_OPTIONS:
+        raise BasaltError(ErrorCode.CONFIG, "Select auto, off or dynamic for Vision.")
     if config.mode is Mode.EXTERNAL:
-        if profile != "default" or context or kv_cache != "auto":
-            raise BasaltError(ErrorCode.PERMISSION, "External uses the operator's Profile, Context, KV and GPU configuration.")
+        if profile != "default" or context or kv_cache != "auto" or vision != "auto":
+            raise BasaltError(ErrorCode.PERMISSION, "External uses the operator's Profile, Context, KV, GPU and Vision configuration.")
         valid_external_id(model)
         return ModelSpec(model, None, mode=Mode.EXTERNAL)
     _, path, identity = _resolve(folders, MODEL_FOLDER, model, ".basalt")
@@ -186,11 +200,12 @@ def model_spec(folders, config: ServerConfig, model, profile="default", context_
         ({}, None, None) if profile == "default" else _profile(folders, profile, path, report=report)
     )
     gpu, inherited_context, inherited_kv = _normalize_profile(settings)
+    selected_vision = _profile_vision(settings["vision"]) if vision == "auto" and "vision" in settings else vision
     internal_id = "basalt-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:32]
     return ModelSpec(internal_id, str(path), gpu, context or inherited_context,
                      inherited_kv if kv_cache == "auto" else kv_cache,
-                     identity=identity, selection=(model, profile, context, kv_cache),
-                     profile_digest=digest, profile_identity=profile_identity)
+                     identity=identity, selection=(model, profile, context, kv_cache, vision),
+                     profile_digest=digest, profile_identity=profile_identity, vision=selected_vision)
 
 
 def valid_external_id(model):
@@ -199,13 +214,13 @@ def valid_external_id(model):
         raise BasaltError(ErrorCode.CONFIG, "Select a valid registered External model ID.")
 
 
-def external_ids(client, deadline, **kwargs):
+def external_model_rows(client, deadline, **kwargs):
     status, data = client.get(ReadRoute.MODELS, deadline, **kwargs)
     if status in (401, 403):
         raise BasaltError(ErrorCode.AUTH, "External model listing rejected authentication.")
     if status != 200 or data.get("object") != "list" or not isinstance(data.get("data"), list):
         raise BasaltError(ErrorCode.RESPONSE, "External model listing is unavailable or invalid.")
-    result = []
+    result = {}
     seen = set()
     for row in data["data"]:
         model = row.get("id") if isinstance(row, dict) else None
@@ -216,8 +231,20 @@ def external_ids(client, deadline, **kwargs):
         state = row.get("status")
         if isinstance(state, dict) and state.get("value") in ("starting", "failed"):
             continue
-        result.append(model)
-    return tuple(result)
+        result[model] = row
+    return result
+
+
+def external_ids(client, deadline, **kwargs):
+    return tuple(external_model_rows(client, deadline, **kwargs))
+
+
+def input_modalities(row):
+    architecture = row.get("architecture")
+    values = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+    if isinstance(values, list) and all(isinstance(value, str) for value in values):
+        return tuple(values)
+    return None
 
 
 def model_choices(folders, config):

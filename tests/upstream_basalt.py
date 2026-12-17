@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from basalt_bridge.config import ServerConfig
 from basalt_bridge.generation import chat_payload
-from basalt_bridge.integration.http import BasaltClient, ReadRoute
+from basalt_bridge.integration.http import BasaltClient, ReadRoute, prepare_chat
+from basalt_bridge.integration.images import EncodedImage
 from basalt_bridge.integration.models import external_ids
 from basalt_bridge.runtime import Runtime
 from basalt_bridge.types import BasaltError, ErrorCode, Mode, ModelSpec, Phase
@@ -56,6 +57,25 @@ def run(root):
                 text, reasoning, _ = runtime.generate(model, payload, refresh=None, interrupt=lambda: None)
                 assert text.strip() and isinstance(reasoning, str)
 
+            images = (EncodedImage(b"cpu-fixture-a", 1), EncodedImage(b"cpu-fixture-b", 1))
+            vision = prepare_chat(payload, images, 2 * 1024 * 1024, lambda: None)
+            # Both upstream mocks deliberately advertise text only. Separately
+            # exercise the real OpenAI adapter's ordered conversion of image parts.
+            subprocess.run([
+                sys.executable, "-B", "-c",
+                "import json, sys; from serve.frontend import images_of, openai_to_messages; "
+                "m, _, _ = openai_to_messages(json.load(sys.stdin)); "
+                "assert images_of(m) == ['data:image/png;base64,Y3B1LWZpeHR1cmUtYQ==', "
+                "'data:image/png;base64,Y3B1LWZpeHR1cmUtYg==']; "
+                "assert m[-1]['content'][-1]['text'] == 'Say hello.'",
+            ], input=vision.body, cwd=root, check=True, timeout=10)
+            try:
+                runtime.generate(model, payload, refresh=None, interrupt=lambda: None, images=images)
+            except BasaltError as raised:
+                assert raised.code is ErrorCode.UNSUPPORTED
+            else:
+                raise AssertionError("The text-only mock accepted an image request.")
+
             error = BasaltError(ErrorCode.RESPONSE, "Test output validation failure.")
             with (
                 patch("basalt_bridge.runtime.chat_result", side_effect=error),
@@ -73,7 +93,7 @@ def run(root):
                     raise AssertionError("The original response error was not propagated.")
                 assert posts.call_count == 1
                 assert [args.args[1] for args in calls.call_args_list][-1] is ReadRoute.STATUS
-            print("Basalt mock: all three External modes and correlated terminal response with read-only recheck passed")
+            print("Basalt mock: External modes, ordered image parts, Vision refusal and read-only recheck passed")
         except Exception:
             print(log.read_text()[-8000:], file=sys.stderr)
             raise

@@ -71,6 +71,8 @@ def _model_settings(data, config, *, prefix=""):
     profile = config.get(prefix + "profile")
     model = config[prefix + "model"]
     options = profile_load_settings(profile, model) if profile else {}
+    # B-2 replays its original text-only load settings.
+    options.pop("vision", None)
     return {"profile": options, "context": context, "kv": kv,
             "effective_context": context or options.get("max-context")}
 

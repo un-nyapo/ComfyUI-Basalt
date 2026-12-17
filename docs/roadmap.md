@@ -6,8 +6,8 @@
 | B-0A〜D | ノード、サーバー／モデル、VRAM／RAM管理、内部・テスト設計 | ユーザー合意済み。 |
 | B-0E | 正式資料、現行上流の確認、開発規約、B-1開始条件 | PRのChatGPT設計レビューとユーザー確認。 |
 | B-1 | 接続、能力・状態、サーバー自動起動と終了、所有権 | **正式受入済み。** Gentoo の G01〜G10 と GPU 不要の自動テスト・CI が成功。[正式受入記録](b-1-server-management.md#b-1-正式受入記録) |
-| B-2 | モデル探索・Loader・基本テキストGenerate・基本キャッシュ | **正式受入済み。** Gentoo の累積 G01〜G14 が全件 PASS。共有 GPU は標準の直列実行で確認。PR #3 は最終レビュー待ち。[正式受入記録](b-2-acceptance-record.md) |
-| B-3 | Vision、画像バッチ、複数回答・Messages | 着手条件の確定後に、モデル別の能力、画像順・回答順・Seed と会話履歴を検証。[B-3 への引継ぎ](#b-2-完了と-b-3-への引継ぎ) |
+| B-2 | モデル探索・Loader・基本テキストGenerate・基本キャッシュ | **正式受入・統合済み。** Gentoo の累積 G01〜G14 が全件 PASS。共有 GPU は標準の直列実行で確認。[正式受入記録](b-2-acceptance-record.md) |
+| B-3 | Vision、一括画像入力、専用 Batch Generate、Messages | モデル別の能力、画像順と Seed、標準 list、会話履歴を検証。[B-3 の工程](#b-3-の工程) |
 | B-4 | Autoメモリ管理の拡張、明示制御、ComfyUI実機連携 | MOSS Imageとの双方向切替を含むVRAM／RAMの受け渡しを実測。 |
 | B-5 | 詳細Sampling／モデル設定、Thinking、統計、キャッシュ拡張 | 上流対応と明示設定の扱い、分離・計測、キャッシュを検証。 |
 | B-6 | 環境設定UI、Profile／モデル管理、エラー表示 | 設定手順と利用者が操作できる回復案を確認。 |
@@ -95,7 +95,17 @@ B-2 の工程別の記録は [実装・検証記録](b-2-implementation.md)、G0
 | ゲート | 状態 |
 | --- | --- |
 | B-2 正式受入 | 先行と最終試験を累積し、B-2 G01〜G14、B-1 回帰 G01〜G10、起動途中 SIGTERM 補足観測を受入。対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。[正式受入記録](b-2-acceptance-record.md) |
-| B-2 の統合 | [PR #3](https://github.com/un-nyapo/ComfyUI-Basalt/pull/3) の最終レビューとユーザーによるマージを待つ。 |
-| B-3 着手 | PR #3 のマージを反映した `main` を実装基準にする。設計レビューとユーザー確認で、Vision のモデル別対応、画像バッチ、複数回答と Messages の責務・受入条件を確定する。 |
+| B-2 の統合 | [PR #3](https://github.com/un-nyapo/ComfyUI-Basalt/pull/3) を `main` に反映済み。 |
+| B-3 着手 | 承認済みの再設計に沿い、B-2 統合後の `main` `8ea96f3acf1a2a79d4dca835ba5954448fa75791` から開始。 |
 
 JSON 設定のエラー表示は受入ツールの今後の改善事項として追跡する。[試験ツールの改善事項](b-2-final-acceptance.md#試験ツールの改善事項)
+
+## B-3 の工程
+
+| 工程 | レビュー範囲 |
+| --- | --- |
+| B-3A | Vision の実効構成、画像上限、Generate の Autogrow 一括入力、単一 Chat と GPU 返却。[実装と確認](b-3a-vision.md) |
+| B-3B | 専用 Batch Generate。フレーム順・Seed 展開、標準 list、全件を一つのトランザクションで扱う。B-3A レビュー後に開始。 |
+| B-3C | Messages と両 Generate の統合、会話・画像履歴、実機受入手順とサンプル。 |
+
+旧案の Generate 内 Individual／Together 切替は、一括認識の Generate と独立認識の Batch Generate に改めた。同一入力の複数回答は、用途と専用ノードの責務が具体化するまで延期する。

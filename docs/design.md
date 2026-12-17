@@ -11,7 +11,8 @@ ComfyUIをワークフローの主体とし、Basaltは独立した外部推論�
 | 表示名（仮称） | 責務 |
 | --- | --- |
 | Basalt Model Loader | モデル選択、基本ロード設定、Memory Policy、任意のProfile |
-| Basalt Generate | テキスト・Vision推論、一般的なSampling、Seed、Thinking、バッチ |
+| Basalt Generate | テキスト・Vision推論。複数画像を一つの会話リクエストで扱う |
+| Basalt Batch Generate | 一つのIMAGEバッチをフレーム順に独立推論する（B-3B） |
 | Basalt Advanced Sampling Settings | 基本Generate以外の専門的推論設定 |
 | Basalt Advanced Model Settings | GPU配置やエンジン固有の専門的ロード設定 |
 | Basalt Memory Control | Sleep、Wake、Unload、Shutdownの明示実行 |
@@ -26,7 +27,7 @@ Advanced Model Settingsの候補はGPU選択・予備VRAM・GPU mode・PLE配置
 
 ### Generate
 
-`BASALT_MODEL` を必須とし、`image`（`IMAGE`）、`messages`、`advanced_settings`、`system_prompt`、`prompt` は任意。System PromptとPromptは標準の文字列ウィジェットと外部接続を両立させる。基本設定の候補は `max_tokens`、`thinking`、`sampling_mode`、`temperature`、`top_k`、`top_p`、`min_p`、`repetition_penalty`、`presence_penalty`、`frequency_penalty`、`seed`、ComfyUI標準Seed制御、`image_batch_mode`、`num_generations`。
+`BASALT_MODEL` を必須とする。任意の IMAGE 接続は V3 Autogrow の `image_1` から `image_16` を使用する。System Prompt と Prompt は標準の文字列ウィジェットと外部接続を両立する。B-2 の生成設定と Seed 制御を引き継ぐ。Thinking の明示指定は B-5 の検討項目。[B-3A の公開契約](b-3a-vision.md)
 
 | Sampling mode | 挙動 |
 | --- | --- |
@@ -42,10 +43,10 @@ ThinkingはAuto / Off / On。結果の本文とreasoningを別の `STRING` と�
 
 ### バッチと会話
 
-- **Individual（初期値）** では画像バッチの各画像を独立して推論する。**Together** では同じリクエストで複数画像を処理する。Togetherを要求したモデルまたはサーバーが非対応の場合は明示エラーを返す。
-- `num_generations` の初期値は1。同じ入力で指定数の回答を得る。Greedyなどでは同じ結果になり得る。Managed Autoでは、画像バッチと複数回答を含むGenerate全体でGPUの確保と解放を一度ずつ行う。
-- 基本出力は `text`、`reasoning`、`messages`、`statistics`。画像順、生成順、および対応する出力の整合を維持する。`BASALT_MESSAGES` と `BASALT_STATS` は独自型の仮称。Individualと複数回答を併用したときの具体的な並び、Seed展開とComfyUIリストの接続規則はB-2/B-3で定義する。
-- 履歴はMessagesと前のGenerateの出力を使い、ユーザーが接続で明示する。System Prompt・履歴・新規Prompt・画像の合成規則をB-3の実装前に文書化する。
+- B-3 の承認済み再設計で Generate 内の Individual／Together 切替を専用ノード方式に変更した。Generate は画像端子の番号順、各 IMAGE の B 軸順に一括送信し、Seed をそのまま使う。B-3A の出力は既存の `text`、`reasoning` の順で通常の非 list。
+- B-3B の Batch Generate は必須の IMAGE 1 端子を持つ。フレームごとに Seed を 32 ビットで加算し、一つの Runtime トランザクションで直列に生成する。全件成功し GPU 返却を確認した時点で標準 list を返す。外側の ComfyUI list は各論理実行として標準 mapping に従う。
+- 同一入力からの複数回答と `num_generations`／`num_responses` は延期した。反復には ComfyUI 標準の Batch Count を使う。専用の複数回答機能は用途が具体化した段階で検討する。
+- B-3C で `BASALT_MESSAGES` を両 Generate の任意入力と末尾出力に追加し、Messages ノードで履歴を構築する。履歴は不変で分岐ごとに明示接続し、画像は user メッセージ内で順序を持つ。空の System Prompt は継承し、非空なら先頭を置換する。既存末尾 user と新規 user の衝突を拒否し、応答本文を履歴に加える。
 - 統計はprompt/completion tokens、prefill/decode速度、finish reason、推論・ロード・Sleep・Wakeの所要時間、VRAM/RAMなど。API値、クライアントの経過時間、OS計測を区別し、取得できない値は欠損として伝える。
 
 ## B-0B サーバー・モデル管理

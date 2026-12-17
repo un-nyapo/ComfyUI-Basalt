@@ -9,9 +9,9 @@ from dataclasses import dataclass, field
 
 from .config import ServerConfig, load_server_config
 from .generation import chat_result
-from .integration.http import BasaltClient, ChatAttempt, HTTPPolicy, PostRoute, ReadRoute
+from .integration.http import BasaltClient, ChatAttempt, HTTPPolicy, PostRoute, ReadRoute, prepare_chat
 from .integration.memory import ManagedMemory
-from .integration.models import external_ids
+from .integration.models import external_model_rows, input_modalities
 from .integration.observation import Observation, external_activity, observe
 from .integration.process import LOOPBACK, LaunchPlan, OwnedProcess, ProcessManager
 from .types import BasaltError, ErrorCode, Mode, ModelPhase, ModelSpec, ModelState, Phase, RuntimeState
@@ -335,7 +335,8 @@ class Runtime:
                 raise BasaltError(ErrorCode.EXITED, "Basalt exited before the read completed. Check its dedicated environment.")
             return None
         client = self._managed_client(child)
-        snapshot = observe(client, deadline, managed_model=request.plan.model_id, lazy=lazy, check=request.check)
+        snapshot = observe(client, deadline, managed_model=request.plan.model_id,
+                           managed_vision=request.plan.vision, lazy=lazy, check=request.check)
         if not child.verify_listener():
             raise BasaltError(ErrorCode.OWNERSHIP, "Basalt's managed listener disappeared during the read.")
         return snapshot
@@ -377,10 +378,12 @@ class Runtime:
         return BasaltClient(f"http://{LOOPBACK}:{child.port}", child.key, self._timing.http,
                             verify_peer=child.verify_listener, verify_connection=getattr(child, "verify_connection", None))
 
-    def generate(self, model, payload, *, refresh, interrupt):
+    def generate(self, model, payload, *, refresh, interrupt, images=()):
         """Serialize each transaction through the final cancellation and GPU checks."""
         with self._lock:
             epoch = self._stop_epoch
+        interrupt()
+        request = prepare_chat(payload, images, self._timing.http.max_body, interrupt)
         until = time.monotonic() + self._timing.generate
         while not self._queue.acquire(timeout=0.1):
             interrupt()
@@ -404,8 +407,8 @@ class Runtime:
                 if model.mode is not self.config.mode:
                     raise BasaltError(ErrorCode.CONFIG, "Basalt mode changed. Re-evaluate the Model Loader.")
                 if self.config.mode is Mode.EXTERNAL:
-                    return self._external_generate(model, payload, operation)
-                answer = self._managed_generate(model, payload, operation, refresh)
+                    return self._external_generate(model, request, operation)
+                answer = self._managed_generate(model, request, operation, refresh)
                 with self._lock:
                     operation.check()
                     if self._stopping is not None or epoch != self._stop_epoch:
@@ -422,13 +425,15 @@ class Runtime:
         client = BasaltClient(self.config.external_url, self.config.external_key, self._timing.http)
         attempt = ChatAttempt()
         try:
-            if model.model_id not in external_ids(client, time.monotonic() + self._timing.observation,
-                                                  check=operation.check):
+            rows = external_model_rows(client, time.monotonic() + self._timing.observation, check=operation.check)
+            if model.model_id not in rows:
                 raise BasaltError(ErrorCode.REGISTRATION, "The requested External model ID is no longer registered.")
-            if "thinking_temperature" in payload:
+            if payload.vision and "image" not in (input_modalities(rows[model.model_id]) or ()):
+                raise BasaltError(ErrorCode.UNSUPPORTED, "The requested External model does not advertise image input. Check its Vision configuration with the operator.")
+            if payload.greedy:
                 self._check_greedy(client, operation.check)
             code, result = self._chat(client, payload, operation.check, attempt=attempt)
-            answer = chat_result(code, result, model.model_id)
+            answer = chat_result(code, result, model.model_id, vision=payload.vision)
             operation.check()
             return answer
         except BaseException as error:
@@ -497,10 +502,10 @@ class Runtime:
                 raise BasaltError(ErrorCode.OWNERSHIP, "Lost the Managed child or supervisor during generation.")
 
         def check_model():
-            if model != refresh() or plan != self._processes.prepare(model):
+            if model != refresh() or plan != self._processes.prepare(model, images=payload.vision):
                 raise BasaltError(ErrorCode.CONFLICT, "Model or launch configuration changed. Re-queue the workflow.")
 
-        plan = self._processes.prepare(model)
+        plan = self._processes.prepare(model, images=payload.vision)
         check_model()
         with self._lock:
             old = self._child
@@ -531,13 +536,13 @@ class Runtime:
                 raise self._cancelled()
             self._gpu_owner = (child, memory)
             if cold_prepared:
-                self._log_load_configuration(model, generation)
+                self._log_load_configuration(model, generation, plan.vision)
             client = self._managed_client(child)
             live = self._idle(client, child, generation, model.model_id, time.monotonic() + self._timing.settle,
                               check=check_live, include_caps=model.kv is not None)
             if model.kv is not None and (not live.capabilities or model.kv not in (live.capabilities.kv_formats or ())):
                 raise BasaltError(ErrorCode.UNSUPPORTED, "The registered model does not advertise the selected KV format.")
-            if "thinking_temperature" in payload:
+            if payload.greedy:
                 self._check_greedy(client, check_live)
             phase = live.models[0].phase
             if phase is ModelPhase.UNLOADED and live.external_sleep:
@@ -556,7 +561,7 @@ class Runtime:
                 if child is None or generation != state.generation:
                     raise self._cancelled()
                 self._gpu_owner = (child, memory)
-                self._log_load_configuration(model, generation)
+                self._log_load_configuration(model, generation, plan.vision)
                 client = self._managed_client(child)
                 live = self._idle(client, child, generation, model.model_id, time.monotonic() + self._timing.settle,
                                   check=check_live)
@@ -579,13 +584,19 @@ class Runtime:
                 raise BasaltError(ErrorCode.INCONSISTENT, "Managed Basalt did not reach the awake state.")
             check_model()
             attempted = True
+            if plan.vision == "dynamic":
+                memory.used(child.pid)
             code, result = self._chat(client, payload, check_live)
-            answer = chat_result(code, result, model.model_id)
+            answer = chat_result(code, result, model.model_id, vision=payload.vision)
+            if plan.vision == "dynamic":
+                memory.used(child.pid)
         except BaseException as error:
             failure = operation.interruption or error
-            if (isinstance(failure, BasaltError) and failure.code is ErrorCode.REGISTRATION
-                    and (model.kv is not None or model.max_context is not None or model.gpu is not None)):
-                failure = BasaltError(ErrorCode.REGISTRATION, "Basalt rejected model registration. Check model support for the selected KV, context and GPU settings.")
+            if isinstance(failure, BasaltError) and failure.code is ErrorCode.REGISTRATION:
+                if plan.vision == "dynamic":
+                    failure = BasaltError(ErrorCode.REGISTRATION, "Basalt rejected registration with dynamic Vision. Check the model's Vision support and the selected KV, context and GPU settings.")
+                elif model.kv is not None or model.max_context is not None or model.gpu is not None:
+                    failure = BasaltError(ErrorCode.REGISTRATION, "Basalt rejected model registration. Check model support for the selected KV, context and GPU settings.")
             if child is None and old is not None and old is self._child:
                 self._stop_gpu_owner(old)
 
@@ -610,10 +621,11 @@ class Runtime:
             raise failure
         return answer
 
-    def _log_load_configuration(self, model, generation):
+    def _log_load_configuration(self, model, generation, vision):
         if model.identity is not None:
             _LOG.info("Managed Auto configuration generation=%d model_dev=%d model_inode=%d gpu=%s context=%s kv=%s",
                       generation, model.identity[0], model.identity[1], model.gpu, model.max_context, model.kv)
+        _LOG.info("Managed Vision generation=%d mode=%s", generation, vision)
 
     def _stop_gpu_owner(self, child):
         with self._lock:
@@ -653,7 +665,12 @@ class Runtime:
             raise error from None
 
     def _live(self, client, child, generation, model_id, deadline, check, include_caps):
-        observation = observe(client, deadline, managed_model=model_id, lazy=False, check=check, capabilities=include_caps)
+        with self._lock:
+            if child is not self._child or generation != self._generation:
+                raise self._cancelled()
+            vision = self._plan.vision
+        observation = observe(client, deadline, managed_model=model_id, managed_vision=vision,
+                              lazy=False, check=check, capabilities=include_caps)
         if not child.verify_listener():
             raise BasaltError(ErrorCode.OWNERSHIP, "Managed listener vanished during generation.")
         with self._lock:

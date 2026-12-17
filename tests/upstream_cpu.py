@@ -1,6 +1,7 @@
 """Exercise real ComfyUI prompt validation and caching with a supervised Basalt fixture."""
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,6 +35,22 @@ class NoiseSink:
     def execute(self, text, noise):
         return ()
 
+class VisionFixture:
+    RETURN_TYPES = ("IMAGE",)
+    OUTPUT_IS_LIST = (True,)
+    FUNCTION = "execute"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"fixture": (["pair", "blue", "outer"],)}}
+
+    def execute(self, fixture):
+        import torch
+
+        pair = torch.tensor([[1., 0., 0.], [0., 1., 0.]])[:, None, None, :].expand(-1, 2, 3, -1)
+        blue = torch.tensor([0., 0., 1.]).expand(1, 4, 1, 3)
+        return ({"pair": [pair], "blue": [blue], "outer": [pair, blue]}[fixture],)
+
 class Memory:
     wake_mib = None
 
@@ -56,11 +74,11 @@ def install_adapter(data):
     return data
 
 PromptServer.instance.add_on_prompt_handler(install_adapter)
-NODE_CLASS_MAPPINGS = {"B2CpuNoiseSink": NoiseSink}
+NODE_CLASS_MAPPINGS = {"B2CpuNoiseSink": NoiseSink, "B3CpuVisionFixture": VisionFixture}
 '''
 
 
-def run(comfy, directory):
+def run(comfy, directory, chromium=None):
     install_dir = directory / "basalt"
     install_dir.mkdir()
     installation = Installation(install_dir)
@@ -107,13 +125,22 @@ def run(comfy, directory):
         assert schema["seed"][1] == {"default": 0, "min": 0, "max": 4294967295, "control_after_generate": "fixed"}
         assert [item["key"] for item in schema["sampling_mode"][1]["options"]] == ["model_default", "custom", "greedy"]
         assert generate["output_name"] == ["text", "reasoning"]
+        assert generate["output_is_list"] == [False, False]
+        vision_schema = loader["input"]["optional"]["vision"][1]
+        assert vision_schema["options"] == ["auto", "off", "dynamic"] and vision_schema["default"] == "auto"
+        assert generate["input"]["optional"]["images"][1]["template"]["min"] == 0
         assert not installation.starts()
+        if chromium:
+            from .frontend_vision import run_frontend
+            run_frontend(port, chromium)
 
-        def submit(workflow):
+        def submit(workflow, *, mapped=False):
             status, identifier = api.enqueue(call, workflow)
             assert status == 200 and identifier, status
             outcome = api.result(api.history(call, identifier, time.monotonic() + 15))
-            assert outcome["success"] and outcome["text_present"] and outcome["reasoning_is_string"], outcome
+            assert outcome["success"], outcome
+            if not mapped:
+                assert outcome["text_present"] and outcome["reasoning_is_string"], outcome
             return outcome
 
         def chat_count():
@@ -178,10 +205,12 @@ def run(comfy, directory):
         replacement.replace(installation.model_file)
         assert "2" not in submit(workflow)["cached_nodes"]
         assert chat_count() == 7 and len(installation.starts()) == 2
+        run_vision(call, submit, install_dir)
+        count = chat_count()
         model.unlink()
         assert api.enqueue(call, workflow)[0] == 400
-        assert chat_count() == 7
-        print("V3 schemas, raw API seed validation, linked cache ancestry and invalidation passed")
+        assert chat_count() == count
+        print("V3 schemas, legacy API, validation, standard cache and Vision Autogrow/LIST passed")
     except Exception:
         print(log.read_text()[-12000:], file=sys.stderr)
         raise
@@ -193,6 +222,69 @@ def run(comfy, directory):
             except subprocess.TimeoutExpired:
                 child.terminate()
                 child.wait(timeout=30)
+
+
+def run_vision(call, submit, install_dir):
+    from basalt_bridge.integration.images import encode_images
+    from tests.vision_cpu import frame_batch
+
+    def graph(*links):
+        workflow = api.graph("test.basalt", profile="test.json", seed=2**32 - 1)
+        workflow["5"] = {"class_type": "B3CpuVisionFixture", "inputs": {"fixture": "pair"}}
+        workflow["6"] = {"class_type": "B3CpuVisionFixture", "inputs": {"fixture": "blue"}}
+        for name, source in links:
+            workflow["2"]["inputs"]["images." + name] = [source, 0]
+        return workflow
+
+    def hashes(*frames):
+        return [hashlib.sha256(image.png).hexdigest()
+                for image in encode_images({f"image_{i}": frame for i, frame in enumerate(frames, 1)}, lambda: None)]
+
+    def requests():
+        events = [json.loads(line) for line in (install_dir / "operations").read_text().splitlines()]
+        return [payload for route, payload in events if route == "/v1/chat/completions"]
+
+    def sent(payload):
+        assert payload["seed"] == 2**32 - 1
+        parts = payload["messages"][-1]["content"]
+        assert parts[-1] == {"type": "text"}
+        assert all(part["prefix"] == "data:image/png;base64" for part in parts[:-1])
+        return [part["sha256"] for part in parts[:-1]]
+
+    pair = frame_batch([(1, 0, 0), (0, 1, 0)], 2, 3)
+    blue = frame_batch([(0, 0, 1)], 4, 1)
+    first = len(requests())
+    one = graph(("image_1", "6"))
+    assert "2" not in submit(one)["cached_nodes"]
+    assert [sent(request) for request in requests()[first:]] == [hashes(blue)]
+    together = graph(("image_10", "6"), ("image_2", "5"))
+    assert "2" not in submit(together)["cached_nodes"]
+    assert [sent(request) for request in requests()[first + 1:]] == [hashes(pair, blue)]
+    together["3"]["inputs"]["filename_prefix"] = "vision-cache"
+    assert "2" in submit(together)["cached_nodes"]
+    assert len(requests()) == first + 2
+    swapped = graph(("image_2", "6"), ("image_10", "5"))
+    assert "2" not in submit(swapped)["cached_nodes"]
+    assert sent(requests()[-1]) == hashes(blue, pair)
+    outer = graph(("image_1", "5"), ("image_2", "6"))
+    outer["5"]["inputs"]["fixture"] = "outer"
+    assert "2" not in submit(outer, mapped=True)["cached_nodes"]
+    assert [sent(request) for request in requests()[first + 3:]] == [hashes(pair, blue), hashes(blue, blue)]
+    invalid = graph()
+    invalid["2"]["inputs"]["images.image_1"] = {"url": "fixture"}
+    assert api.enqueue(call, invalid)[0] == 400
+    rejected = graph(("image_1", "6"))
+    rejected["1"]["inputs"]["vision"] = "off"
+    rejected["2"]["inputs"]["prompt"] = "synthetic visibility marker"
+    _, job = api.enqueue(call, rejected)
+    entry = api.history(call, job, time.monotonic() + 15)
+    assert not api.result(entry)["success"]
+    errors = [event for name, event in entry["status"]["messages"] if name == "execution_error"]
+    assert len(errors) == 1
+    assert "synthetic visibility marker" not in errors[0]["exception_message"]
+    assert errors[0]["current_inputs"]["prompt"] == ["synthetic visibility marker"]
+    assert "data:image/png;base64" not in json.dumps(errors)
+    assert len(requests()) == first + 5
 
 
 def real_interrupt_exception(comfy):
@@ -262,10 +354,14 @@ def run_supplements(comfy, directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("comfy", type=Path)
+    parser.add_argument("--chromium", type=Path, help="Also check the installed frontend using Playwright.")
     args = parser.parse_args()
+    suite = unittest.defaultTestLoader.loadTestsFromName("tests.vision_cpu")
+    if not unittest.TextTestRunner().run(suite).wasSuccessful():
+        sys.exit(1)
     with tempfile.TemporaryDirectory(prefix="basalt-upstream-cpu-") as temporary:
         comfy = args.comfy.resolve()
-        run(comfy, Path(temporary))
+        run(comfy, Path(temporary), args.chromium)
         real_interrupt_exception(comfy)
         supplements = Path(temporary) / "supplements"
         supplements.mkdir()

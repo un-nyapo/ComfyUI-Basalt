@@ -95,13 +95,30 @@ class ModelTests(unittest.TestCase):
             inherited = self.spec(profile="nested/config.json")
         self.assertEqual((inherited.path, inherited.gpu, inherited.max_context, inherited.kv),
                          (str(model), 0, 4096, "int8"))
-        self.assertTrue(all(key in logs.output[0] for key in ("alias", "vision", "server")))
+        self.assertEqual(inherited.vision, "dynamic")
+        self.assertTrue(all(key in logs.output[0] for key in ("alias", "server")))
         self.assertNotIn("value", logs.output[0])
         explicit = self.spec(profile="nested/config.json", context_length=2048, kv_cache="fp8", report=False)
         self.assertEqual((explicit.max_context, explicit.kv, explicit.model_id), (2048, "fp8", inherited.model_id))
         self.assertEqual((inherited.max_context, inherited.kv), (4096, "int8"))
         with self.assertRaises(dataclasses.FrozenInstanceError):
             inherited.gpu = 1
+
+    def test_vision_profile_inheritance_and_sidecar_override(self):
+        self.put(self.extra, "same.basalt")
+        for value in ("cpu", "1", 0, "off", None, "dynamic"):
+            with self.subTest(value=value):
+                self.put(self.extra, "vision.json", json.dumps({
+                    "engine": {"vision": "dynamic"},
+                    "models": [{"model": "same.basalt", "vision": value}],
+                }).encode())
+                if value in ("cpu", "1", 0):
+                    with self.assertRaisesRegex(BasaltError, "Override the Profile"):
+                        self.spec(profile="vision.json")
+                else:
+                    self.assertEqual(self.spec(profile="vision.json").vision, value or "off")
+                self.assertEqual(self.spec(profile="vision.json", vision="off").vision, "off")
+                self.assertEqual(self.spec(profile="vision.json", vision="dynamic").vision, "dynamic")
 
     def test_a04_bad_profile_and_explicit_types(self):
         self.put(self.extra, "same.basalt")

@@ -8,7 +8,8 @@ from comfy_api.latest import ComfyExtension, io
 
 from .config import load_server_config
 from .generation import FLOAT_MAX, MAX_SEED, MAX_TOKENS, SAMPLING_DEFAULTS, chat_payload
-from .integration.models import KV_FORMATS, MAX_CONTEXT, PROFILE_FOLDER, model_choices, model_spec, register_folders
+from .integration.images import IMAGE_NAMES, encode_images
+from .integration.models import KV_FORMATS, MAX_CONTEXT, PROFILE_FOLDER, VISION_OPTIONS, model_choices, model_spec, register_folders
 from .types import BasaltError, ErrorCode, Mode, ModelSpec
 
 BasaltModel = io.Custom("BASALT_MODEL")
@@ -35,6 +36,7 @@ class BasaltModelLoader(io.ComfyNode):
                 io.Combo.Input("profile", options=["default", *profiles]),
                 io.Int.Input("context_length", default=0, min=0, max=MAX_CONTEXT),
                 io.Combo.Input("kv_cache", options=["auto", *KV_FORMATS]),
+                io.Combo.Input("vision", options=list(VISION_OPTIONS), default="auto", optional=True),
             ])
         return io.Schema(
             node_id="BasaltModelLoader", display_name="Basalt Model Loader", category="Basalt",
@@ -42,15 +44,15 @@ class BasaltModelLoader(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, profile="default", context_length=0, kv_cache="auto", **unsupported):
+    def execute(cls, model, profile="default", context_length=0, kv_cache="auto", vision="auto", **unsupported):
         if unsupported:
-            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Model Loader received a load setting outside B-2.")
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Model Loader received an unsupported load setting.")
         config = load_server_config()
-        return io.NodeOutput(model_spec(folder_paths, config, model, profile, context_length, kv_cache))
+        return io.NodeOutput(model_spec(folder_paths, config, model, profile, context_length, kv_cache, vision))
 
 
     @classmethod
-    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto", **unsupported):
+    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto", vision="auto", **unsupported):
         from .integration.process import ProcessManager
         from .runtime import cache_available
 
@@ -58,10 +60,10 @@ class BasaltModelLoader(io.ComfyNode):
             config = load_server_config()
             if unsupported or config.mode is Mode.EXTERNAL or not cache_available(config):
                 return float("nan")
-            spec = model_spec(folder_paths, config, model, profile, context_length, kv_cache, report=False)
+            spec = model_spec(folder_paths, config, model, profile, context_length, kv_cache, vision, report=False)
             plan = ProcessManager(config).prepare(spec)
             inputs = (plan.root, plan.executable, plan.python, plan.port, config.stop_on_exit,
-                      plan.config_json, plan.files, plan.environment, spec.profile_digest, spec.profile_identity)
+                      plan.config_json, plan.files, plan.environment, spec.vision, spec.profile_digest, spec.profile_identity)
             return hashlib.sha256(repr(inputs).encode("utf-8", errors="backslashreplace")).hexdigest()
         except (BasaltError, OSError):
             # Missing or linked selectors cannot authorize an older cached value.
@@ -93,19 +95,22 @@ class BasaltGenerate(io.ComfyNode):
                     io.DynamicCombo.Option("greedy", []),
                 ]),
                 io.Int.Input("seed", default=0, min=0, max=MAX_SEED, control_after_generate=io.ControlAfterGenerate.fixed),
+                io.Autogrow.Input("images", io.Autogrow.TemplateNames(
+                    io.Image.Input("image"), names=list(IMAGE_NAMES), min=0), optional=True,
+                    tooltip="Send all connected images together in input and batch order."),
             ],
             outputs=[io.String.Output(display_name="text"), io.String.Output(display_name="reasoning")],
             accept_all_inputs=True,
         )
 
     @classmethod
-    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, **extra):
+    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, images=None, **extra):
         from comfy.model_management import throw_exception_if_processing_interrupted
 
         from .runtime import get_runtime
 
         if extra.keys() - {"sampling_mode." + key for key in SAMPLING_DEFAULTS}:
-            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Generate received an input outside basic text generation.")
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Generate received an unsupported input.")
         if not isinstance(model, ModelSpec) or (model.mode is Mode.MANAGED and model.selection is None):
             raise BasaltError(ErrorCode.CONFIG, "Connect a Basalt Model Loader output.")
         payload = chat_payload(model, system_prompt, prompt, max_tokens, sampling_mode, seed)
@@ -117,8 +122,9 @@ class BasaltGenerate(io.ComfyNode):
         def refresh():
             return model_spec(folder_paths, config, *model.selection, report=False)
 
+        encoded = encode_images(images, throw_exception_if_processing_interrupted)
         text, reasoning, limited = runtime.generate(
-            model, payload, refresh=refresh, interrupt=throw_exception_if_processing_interrupted)
+            model, payload, refresh=refresh, interrupt=throw_exception_if_processing_interrupted, images=encoded)
         if limited:
             _LOG.warning("Basalt reached the output or context token limit.")
         return io.NodeOutput(text, reasoning)
@@ -134,9 +140,17 @@ def _validate_prompt_types(data):
             continue
         inputs = node["inputs"]
         if node.get("class_type") == "BasaltModelLoader":
-            types = {"context_length": (int,)}
+            types = {"context_length": (int,), "vision": (str,)}
         elif node.get("class_type") == "BasaltGenerate":
             types = {"seed": (int,), "max_tokens": (int,), "prompt": (str,), "system_prompt": (str,)}
+            # Autogrow groups are built by ComfyUI from typed, flat input links.
+            if "images" in inputs:
+                del inputs["images"]
+                inputs["invalid_basalt_image_input"] = True
+            for name in IMAGE_NAMES:
+                key = "images." + name
+                if key in inputs and not isinstance(inputs[key], list):
+                    inputs[key] = []
             if inputs.get("sampling_mode") == "custom":
                 types.update({"sampling_mode." + key: (int,) if key == "top_k" else (int, float)
                               for key in SAMPLING_DEFAULTS})

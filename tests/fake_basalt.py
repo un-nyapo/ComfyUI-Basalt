@@ -1,6 +1,8 @@
 """A real child/listener with the Basalt GPU-free test contract."""
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import signal
@@ -52,11 +54,13 @@ def main():
     args = parser.parse_args()
     behavior = (Path.cwd() / "behavior").read_text().strip()
     token = args.api_key_file.read_text().strip()
-    model = json.loads(args.config.read_text())["models"][0]["alias"]
+    entry = json.loads(args.config.read_text())["models"][0]
+    model = entry["alias"]
+    images_enabled = entry["vision"] == "dynamic" and behavior != "b2_no_vision"
     meta = {
         "pid": os.getpid(), "cwd": os.getcwd(), "argv": sys.argv,
         "python": sys.executable, "prefix": sys.prefix,
-        "launch": str(args.config), "key_file": str(args.api_key_file),
+        "launch": str(args.config), "key_file": str(args.api_key_file), "vision": entry["vision"],
         "env": {key: os.environ.get(key) for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
                                                     "CUDA_VISIBLE_DEVICES", "LD_LIBRARY_PATH", "PYTHONNOUSERSITE")},
     }
@@ -117,11 +121,15 @@ for _ in range(300):
             if behavior.startswith("b2_"):
                 if route in ("/health", "/v1/status"):
                     body["swap"] = None
+                if route == "/health":
+                    body["images"] = images_enabled
                 if route == "/v1/status":
                     body.update(external_sleep=hold_gpu, activity={"in_flight": int(lost_chat)},
                                 concurrency={"running": 0, "queued": 0, "preempted": 0})
                 for row in body.get("models", []):
                     row["kv"] = {"supported": ["fp16", "int8"]}
+                    if images_enabled:
+                        row["architecture"]["input_modalities"].append("image")
             if behavior == "starting":
                 if probes == 1 and route in ("/v1/status", "/v1/models"):
                     code, body = 503, {"error": {"type": "server_error"}}
@@ -146,8 +154,21 @@ for _ in range(300):
             if self.headers.get("Authorization") != "Bearer " + token:
                 return self.reply(401, {})
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            recorded = payload
+            messages = payload.get("messages")
+            if messages and isinstance(messages[-1]["content"], list):
+                parts = []
+                for item in messages[-1]["content"]:
+                    if item["type"] == "image_url":
+                        prefix, data = item["image_url"]["url"].split(",", 1)
+                        png = base64.b64decode(data, validate=True)
+                        parts.append({"prefix": prefix, "sha256": hashlib.sha256(png).hexdigest()})
+                    else:
+                        parts.append({"type": item["type"]})
+                recorded = payload | {"messages": [{"role": m["role"]} for m in messages[:-1]]
+                                      + [{"role": "user", "content": parts}]}
             with (Path.cwd() / "operations").open("a") as stream:
-                print(json.dumps([self.path, payload]), file=stream)
+                print(json.dumps([self.path, recorded]), file=stream)
             if self.path == "/v1/load" and not hold_gpu:
                 phase = "loaded"
                 return self.reply(200, {"status": "loaded"})

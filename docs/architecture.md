@@ -50,7 +50,7 @@ Loaderは不変の `ModelSpec` を生成する。ローカルモデルはComfyUI
 
 1. 排他取得後に状態、対象GPU、空きVRAM・RAM、およびBasaltの能力を確認する。
 2. 必要な場合はComfyUIが管理するモデルを既存の手段で解放する。CPUへの退避やピン留め済みRAM、物理GPUと各プロセスのデバイス番号の対応を考慮する。
-3. Managedでは必要な起動、Load、Wake、再利用、切替を行う。AutoはGPUを一度確保し、画像バッチと複数回答を含むGenerate全体を処理する。Externalでは許可された推論経路を利用する。
+3. Managedでは必要な起動、Load、Wake、再利用、切替を行う。Auto は各論理実行の中で GPU を確保する。Generate は一つの Chat、B-3B の Batch Generate は複数の独立 Chat を同じトランザクションで処理する。Externalでは許可された推論経路を利用する。
 4. 初期のManaged Autoでは、Generate全体の推論完了時にGPUを原則として解放する。全体Sleepを優先し、安全に実行できない場合はRAMと観測済みの状態に基づきUnload等を選ぶ。この後処理はGenerate全体に対して一度行う。明示方針は選択どおりに処理し、SleepやUnloadの失敗時はその操作のエラーを返す。[メモリ方針](design.md#b-0c-メモリ方針)
 5. 返却の確認を伴う方針では、操作結果、再照会、必要なOS計測を照合する。解放を確認してから出力を返し、確認できなければ理由付きエラーで終了する。上流のRAM guardとLinuxの `MemAvailable` などを利用できるが、計測は時点情報である。退避後のComfyUI側のRAM使用量も受入で観測する。
 
@@ -63,3 +63,9 @@ Loader は標準ルートから解決し、モデルのファイル識別情報�
 生成応答を検証しても、Managed の対象 GPU の返却を先に照合する。確認できない場合は所有子の停止を試み、回収未確認なら出力と後続の Basalt キャッシュ利用を抑止する。Explicit stop は通信を中断し同じ所有子の回収と整合させる。
 
 標準キャッシュは Loader の fingerprint と祖先の入力シグネチャを利用する。モデル・Profile・実行構成の変更を取り込み、同一実効構成の起動世代や Sleep/Wake をキーから除く。External はモデル ID が実体のリビジョンを表さないため各要求で再評価する。[実装・検証記録](b-2-implementation.md)
+
+## B-3A の画像リクエスト
+
+Presentation は V3 Autogrow の型付きリンクを受け、Integration が端子番号、B 軸の順で検証・変換する。HTTP 層で画像パートを組み立て、JSON の実送信バイト列を GPU 操作の前に確定する。Managed は実効 Vision を LaunchPlan の設定と再利用判定に含める。Auto の off／dynamic は画像リンクと祖先の標準キャッシュ署名に対応し、Loader の fingerprint は Profile、実体、設定を含む。External は毎回対象モデル行の画像能力を確認する。
+
+Managed dynamic は認証済みの登録状態、モデルの画像能力、`/health` の画像有効状態を照合してから Load／Wake へ進む。推論の前後は所有プロセス群の GPU 計測を行い、既存の Auto 返却確認を通過してから結果を公開する。External の送信後障害では既存の読み取りによる再確認経路を使う。[上限・検証範囲](b-3a-vision.md)

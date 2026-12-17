@@ -1,4 +1,4 @@
-"""Validate the text-only Basalt chat request and its single structured result."""
+"""Validate Basalt chat settings and a single structured result."""
 
 import struct
 
@@ -57,9 +57,13 @@ def chat_payload(model: ModelSpec, system_prompt, prompt, max_tokens, sampling_m
     return payload
 
 
-def chat_result(code, data, model_id):
+def chat_result(code, data, model_id, *, vision=False):
     if code in (401, 403):
         raise BasaltError(ErrorCode.AUTH, "Basalt rejected chat authentication.")
+    if vision and code == 413:
+        raise BasaltError(ErrorCode.RESPONSE, "Basalt rejected the Vision request size (HTTP 413). Check the server's payload limit.")
+    if vision and code == 400:
+        raise BasaltError(ErrorCode.RESPONSE, "Basalt rejected the Vision request (HTTP 400). Check model image support and available context.")
     if code != 200:
         raise BasaltError(ErrorCode.RESPONSE, f"Basalt chat returned HTTP {code}. Check the server and request settings.")
     if not data or data.get("object") != "chat.completion" or "error" in data:
