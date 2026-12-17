@@ -13,6 +13,7 @@ from unittest.mock import patch
 from basalt_bridge.config import ServerConfig
 from basalt_bridge.generation import chat_payload
 from basalt_bridge.integration.http import BasaltClient, ReadRoute
+from basalt_bridge.integration.models import external_ids
 from basalt_bridge.runtime import Runtime
 from basalt_bridge.types import BasaltError, ErrorCode, Mode, ModelSpec, Phase
 from tools.b1_acceptance import linux
@@ -42,7 +43,8 @@ def run(root):
             if child.poll() is not None:
                 raise RuntimeError("Basalt mock engine exited")
             try:
-                return client.get(ReadRoute.MODELS, time.monotonic() + 1)[0] == 200
+                # Basalt can answer 200 with "starting" model placeholders.
+                return model.model_id in external_ids(client, time.monotonic() + 1)
             except BasaltError:
                 return False
 
