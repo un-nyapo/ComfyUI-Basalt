@@ -109,6 +109,12 @@ NODE_CLASS_MAPPINGS = {"B2CpuNoiseSink": NoiseSink, "B3CpuVisionFixture": Vision
 
 
 def run(comfy, directory, chromium=None):
+    from tools.b3_fixtures import IMAGE_DIR, make_graphs, make_images
+
+    cases = directory / "cases"
+    cases.mkdir()
+    make_images(directory / "input" / IMAGE_DIR)
+    make_graphs(cases, "test.basalt", "test.json", "test.basalt", "test.json", "sample")
     install_dir = directory / "basalt"
     install_dir.mkdir()
     installation = Installation(install_dir)
@@ -131,6 +137,10 @@ def run(comfy, directory, chromium=None):
     env = dict(os.environ, COMFYUI_BASALT_CONFIG=str(server), COMFYUI_BASALT_TEST_SOCKET_DIR=str(control))
     log = directory / "comfy.log"
     with log.open("wb") as output:
+        from tools.b1_acceptance.evidence import sha
+
+        output.write(f"B3 acceptance Bridge SHA {sha(ROOT)}\n".encode("ascii"))
+        output.flush()
         child = subprocess.Popen([sys.executable, "-B", "main.py", "--cpu", "--disable-auto-launch",
                                   "--base-directory", str(directory), "--port", str(port)],
                                  cwd=comfy, env=env, stdout=output, stderr=subprocess.STDOUT,
@@ -249,7 +259,8 @@ def run(comfy, directory, chromium=None):
         run_batch(call, stop, installation)
         stop()
         run_history(call, installation)
-        run_evidence_sample(comfy, directory, port, log)
+        run_evidence_sample(comfy, directory, port, log, child.pid)
+        run_vision_fixtures(comfy, cases, directory, port, log, child.pid)
         count = chat_count()
         model.unlink()
         assert api.enqueue(call, workflow)[0] == 400
@@ -407,15 +418,18 @@ def run_batch(call, stop, installation):
     assert run_prompt(graph("empty"), success=False)[0] is None
     assert len(operations()) == length
 
-    stop()
-    installation.behavior("b2_batch_fail_second")
-    failing = graph("triple", seed=12)
-    assert run_prompt(failing, success=False)[0] is None
-    assert [route for route, _ in operations()[length:]] == ["/v1/load", api.CHAT, api.CHAT, "/sleep"]
     triple = pngs([red, green, blue], 2, 3)
-    recovered, cached = run_prompt(failing)
-    assert "2" not in cached and recovered == rows([12, 13, 14], triple)
-    assert_batch(operations()[length + 4:], "/wake", [12, 13, 14], triple)
+    for behavior, seed in (("b2_batch_fail_second", 12), ("b2_batch_invalid_utf8", 15)):
+        stop()
+        installation.behavior(behavior)
+        failing = graph("triple", seed=seed)
+        length = len(operations())
+        assert run_prompt(failing, success=False)[0] is None
+        assert [route for route, _ in operations()[length:]] == ["/v1/load", api.CHAT, api.CHAT, "/sleep"]
+        recovered, cached = run_prompt(failing)
+        seeds = [seed, seed + 1, seed + 2]
+        assert "2" not in cached and recovered == rows(seeds, triple)
+        assert_batch(operations()[length + 4:], "/wake", seeds, triple)
 
     stop()
     installation.behavior("b2_batch_hold_second")
@@ -507,7 +521,7 @@ def run_history(call, installation):
     print("Messages pending user, history-only Vision, branch System, cache and independent batch history passed")
 
 
-def run_evidence_sample(comfy, directory, port, log):
+def run_evidence_sample(comfy, directory, port, log, host_pid):
     from types import SimpleNamespace
 
     from tools.b1_acceptance.evidence import sha
@@ -519,11 +533,35 @@ def run_evidence_sample(comfy, directory, port, log):
     write_json(graph_file, graph)
     assert capture(SimpleNamespace(
         api_graph=graph_file, output=output, expected_sha=sha(ROOT), comfy_root=comfy,
-        log=log, port=port, timeout=20, expect="success", chats=2)) == 0
+        log=log, port=port, host_pid=host_pid, timeout=20, expect="success", chats=2,
+        seeds=["0", "1"], image_counts=["0", "0"])) == 0
     report = json.loads(output.read_text())
     inputs = [row["fields"][1:3] for row in report["operations"] if row["kind"] == "chat_input"]
     assert inputs == [["0", "0"], ["1", "0"]], inputs
     assert "Name a planet" not in output.read_text()
+
+
+def run_vision_fixtures(comfy, cases, directory, port, log, host_pid):
+    from types import SimpleNamespace
+
+    from tools.b1_acceptance.evidence import sha
+    from tools.b3_acceptance import capture
+
+    for case, outcome, seeds, images in (
+        ("G03-auto", "success", ["31"], ["1"]),
+        ("G04-limit", "execution_error", [], []),
+        ("G05", "success", ["51"], ["2"]),
+        ("G06", "success", ["61"], ["3"]),
+        ("G07", "success", ["4294967295", "0", "1"], ["1", "1", "1"]),
+        ("G08", "success", ["81", "81", "81"], ["1", "1", "1"]),
+        ("G10", "success", ["101", "102"], ["1", "1"]),
+    ):
+        output = directory / f"{case}-evidence.json"
+        status = capture(SimpleNamespace(api_graph=cases / f"{case}.json", output=output, expected_sha=sha(ROOT),
+                                         comfy_root=comfy, log=log, port=port, host_pid=host_pid, timeout=25,
+                                         expect=outcome, chats=len(seeds), seeds=seeds, image_counts=images))
+        assert status == 0, json.loads(output.read_text())["automated"]
+    print("Gentoo fixture graphs, image ordering, seeds and sanitized evidence passed on CPU")
 
 
 def real_interrupt_exception(comfy):

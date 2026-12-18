@@ -86,4 +86,9 @@ def chat_result(code, data, model_id, *, vision=False):
     reasoning = message.get("reasoning_content", "")
     if not isinstance(content, str) or not content.strip() or not isinstance(reasoning, str):
         raise BasaltError(ErrorCode.RESPONSE, "Basalt returned no valid assistant text or invalid structured reasoning.")
+    try:
+        content.encode("utf-8")
+        reasoning.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BasaltError(ErrorCode.RESPONSE, "Basalt returned invalid UTF-8 in assistant text or reasoning.") from None
     return content, reasoning, finish == "length"

@@ -92,5 +92,18 @@ def run_frontend(port, chromium):
                 throw Error("Conversation sample should preserve both messages links after reload")
             }
         }""", conversation)
+        batch_workflow = json.loads((ROOT / "examples/b-3-batch-workflow.json").read_text())
+        page.evaluate("""async (workflow) => {
+            const { app } = await import('/scripts/app.js')
+            await app.loadGraphData(workflow)
+            await app.loadGraphData(JSON.parse(JSON.stringify(app.graph.serialize())))
+            const graph = (await app.graphToPrompt()).output
+            if (graph["7"].class_type !== "BasaltBatchGenerate" ||
+                graph["7"].inputs.seed !== 4294967295 ||
+                JSON.stringify(graph["7"].inputs.images) !== '["6",0]' ||
+                graph["4"].inputs.image !== "basalt-b3/green.png") {
+                throw Error("Batch fixture must retain its saved images, seed, and typed links")
+            }
+        }""", batch_workflow)
         browser.close()
     print("Frontend legacy workflow, Autogrow and Batch ports, save/reload and API export passed")

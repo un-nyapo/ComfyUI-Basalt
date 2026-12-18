@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from basalt_bridge.config import ServerConfig
-from basalt_bridge.generation import MAX_SEED, chat_payload
+from basalt_bridge.generation import MAX_SEED, chat_payload, chat_result
 from basalt_bridge.integration.http import PostRoute, prepare_chat
 from basalt_bridge.integration.images import EncodedImage
 from basalt_bridge.runtime import Runtime
@@ -31,6 +31,19 @@ def no_interrupt():
 
 def payload_for(model, seed=MAX_SEED, sampling="model_default"):
     return chat_payload(model, "system", "Describe this image.", 32, {"sampling_mode": sampling}, seed)
+
+
+class ChatUnicodeTests(unittest.TestCase):
+    def test_valid_text_and_reasoning_preserved_and_surrogates_rejected(self):
+        message = {"role": "assistant", "content": "  日本語 🌍 e\u0301", "reasoning_content": "<think>α</think> "}
+        reply = {"id": "chat-one", "object": "chat.completion", "model": "sample",
+                 "choices": [{"index": 0, "finish_reason": "stop", "message": message}]}
+        self.assertEqual(chat_result(200, reply, "sample"), (message["content"], message["reasoning_content"], False))
+        for field, surrogate in (("content", 0xD800), ("reasoning_content", 0xDFFF)):
+            with self.subTest(field=field), patch.dict(message, {field: chr(surrogate)}):
+                with self.assertRaisesRegex(BasaltError, "invalid UTF-8") as failure:
+                    chat_result(200, reply, "sample")
+                self.assertEqual(failure.exception.code, ErrorCode.RESPONSE)
 
 
 class ManagedBatchTests(unittest.TestCase):
@@ -100,6 +113,16 @@ class ManagedBatchTests(unittest.TestCase):
         self.install.behavior("b2_batch_fail_second")
         with self.assertRaisesRegex(BasaltError, "HTTP 400"):
             self.batch()
+        self.assertEqual(self.routes(), ["/v1/load", CHAT, CHAT, "/sleep"])
+        self.assertEqual(self.events[-1][0], "release")
+        self.assertEqual(len(self.batch()), 3)
+        self.assertEqual(self.routes()[4:], ["/wake", CHAT, CHAT, CHAT, "/sleep"])
+
+    def test_invalid_utf8_second_frame_stops_and_releases_before_recovery(self):
+        self.install.behavior("b2_batch_invalid_utf8")
+        with self.assertRaisesRegex(BasaltError, "invalid UTF-8") as failure:
+            self.batch()
+        self.assertEqual(failure.exception.code, ErrorCode.RESPONSE)
         self.assertEqual(self.routes(), ["/v1/load", CHAT, CHAT, "/sleep"])
         self.assertEqual(self.events[-1][0], "release")
         self.assertEqual(len(self.batch()), 3)
@@ -227,7 +250,8 @@ class ExternalBatchTests(unittest.TestCase):
 
     def test_recheck_attribution_belongs_to_the_failed_frame(self):
         model = self.model
-        for terminal in (False, True):
+        for fault in ("http", "empty", "invalid_text", "invalid_reasoning"):
+            terminal = fault != "http"
             posts = 0
 
             def reply(path, auth):
@@ -237,21 +261,31 @@ class ExternalBatchTests(unittest.TestCase):
                     identifier = f"chatcmpl-{posts:024x}"
                     if posts == 2 and not terminal:
                         return 400, {"error": {}}, {"X-Request-Id": identifier}
+                    message = {"role": "assistant", "content": "ok"}
+                    if posts == 2:
+                        if fault == "empty":
+                            message["content"] = ""
+                        elif fault == "invalid_text":
+                            message["content"] = chr(0xD800)
+                        elif fault == "invalid_reasoning":
+                            message["reasoning_content"] = chr(0xDFFF)
                     answer = {"object": "chat.completion", "id": identifier, "model": model.model_id,
-                              "choices": [{"index": 0, "finish_reason": "stop", "message": {
-                                  "role": "assistant", "content": "ok" if posts == 1 else ""}}]}
+                              "choices": [{"index": 0, "finish_reason": "stop", "message": message}]}
                     return 200, answer, {"X-Request-Id": identifier}
                 status, body = sample_response(path)
                 if path == "/v1/models":
                     body["data"][0]["architecture"]["input_modalities"].append("image")
                 return status, body, {}
 
-            with self.subTest(terminal=terminal), http_server(reply) as (port, requests):
+            with self.subTest(fault=fault), http_server(reply) as (port, requests):
                 runtime = Runtime(ServerConfig(mode=Mode.EXTERNAL, external_url=f"http://127.0.0.1:{port}"),
                                   timing=FAST, processes=object(), memory=None)
                 with self.assertRaises(BasaltError) as caught:
                     runtime.generate_batch(model, payload_for(model), images=IMAGES, refresh=None, interrupt=no_interrupt)
                 detail = caught.exception.message
+                self.assertEqual(caught.exception.code, ErrorCode.RESPONSE)
+                if fault.startswith("invalid_"):
+                    self.assertIn("invalid UTF-8", detail)
                 self.assertIn(f"chatcmpl-{2:024x}", detail)
                 self.assertNotIn(f"chatcmpl-{1:024x}", detail)
                 self.assertEqual(runtime.status().phase, Phase.ERROR if terminal else Phase.UNKNOWN)

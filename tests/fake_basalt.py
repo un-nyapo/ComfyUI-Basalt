@@ -216,11 +216,13 @@ for _ in range(300):
                     time.sleep(1.4)
                 if behavior.startswith("b2_batch"):
                     seed = payload["seed"]
+                    message = {"role": "assistant", "content": f"frame {seed}", "reasoning_content": f"thought {seed}"}
+                    if chat_count == 2 and behavior == "b2_batch_invalid_utf8":
+                        message["reasoning_content"] = chr(0xD800)
                     return self.reply(200, {"object": "chat.completion", "id": f"batch-{chat_count}",
                                            "model": model, "choices": [{
                                                "index": 0, "finish_reason": "length" if seed == 0 else "stop",
-                                               "message": {"role": "assistant", "content": f"frame {seed}",
-                                                           "reasoning_content": f"thought {seed}"},
+                                               "message": message,
                                            }]})
                 return self.reply(200, {"object": "chat.completion", "id": "chatcmpl-mock",
                                        "model": "different" if behavior == "b2_wrong_model" else model,

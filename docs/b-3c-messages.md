@@ -16,6 +16,8 @@ B-3B-R01 の承認 HEAD は `3c717cd7958dc1d88d62b9060cd98788892c099b`。B-3C �
 
 出力履歴は先頭の任意 System を含め最大34メッセージ、UTF-8 本文は合計10 MiBまで。Chat に送る時点で応答1件分を確保するため、最大33メッセージ、本文8 MiBで事前検査する。これは従来の2 Mi文字の入力がUTF-8で最大8 MiBとなることと、2 MiBの応答上限に基づく。JSON の実バイト上限は別途適用する。最大16フレームで新たに保持する応答は通信量換算で最大32 MiB。上限超過、文脈不足、能力不一致はエラーとして扱う。
 
+応答本文と reasoning は各 Chat の完了時点で UTF-8 として表現できることを確認する。妥当な文字列はそのまま保持する。不正な文字列は応答エラーとなり、バッチでは残りの Chat を中止して既存の GPU 返却または External 診断へ進む。
+
 ## 固定版の回帰
 
 - `python -B -m unittest discover -v` で役割、合成順序、分岐、履歴保持上限、送信サイズ、途中失敗、中断、返却を確認する。
@@ -24,28 +26,4 @@ B-3B-R01 の承認 HEAD は `3c717cd7958dc1d88d62b9060cd98788892c099b`。B-3C �
 
 ## Gentoo 統合受入
 
-ComfyUI と Basalt の専用 Python を分離し、共有 GPU は標準の直列ワークフロー実行で試験する。対象の Bridge SHA、ComfyUI／Frontend／Basalt の版、GPU・RAM、モデルの配布版、Profile の非機密設定、Vision の実効値を記録する。テキスト比較用の既存モデルと、確認済みの Vision 対応モデルを用意する。実機の一括比較には色・形・個数の異なる合成画像を使い、ファイル名・画像数・寸法を別途記録する。
-
-ComfyUI を通常手順で起動し、Bridge の INFO ログをセッション単位で保存する。[会話ワークフロー](../examples/b-3-conversation-workflow.json) を読み込んで Loader を既存モデルに合わせる。API 試験では [サンプル JSON](../examples/b-3-conversation-api.json) のモデル名を変更するか、Frontend から試験グラフを API 形式で保存する。次のコマンドは2 Chat のサンプルを再現し、時刻・Chat順・Seed・画像数・送信バイト数・GPU返却と前後の VRAM／RAM を記録する。各試験で新しい出力ファイル名を使う。バッチや障害の試験では `--chats` と `--expect` をシナリオに合わせる。
-
-```sh
-python -B -m tools.b3_acceptance /path/to/conversation-api.json G09-evidence.json \
-  --expected-sha "$(git rev-parse HEAD)" --comfy-root /path/to/ComfyUI \
-  --log /path/to/comfyui-session.log --port 8188 --chats 2
-```
-
-| ID | 試験 | 合格条件 |
-| --- | --- | --- |
-| G01 | 従来の B-2 グラフと API | テキスト・reasoning が既存 index にあり、Vision off で生成できる。 |
-| G02 | 単一画像 | 1 Chat で画像内容に即した本文と reasoning を返す。 |
-| G03 | auto／off／dynamic | Profile 優先、Loader 上書き、履歴のみで dynamic、off 拒否、同一構成再利用を照合する。 |
-| G04 | 非対応と上限 | 非対応モデル、不正 IMAGE、過大な画像または履歴を明示拒否する。 |
-| G05/G06 | Autogrow と IMAGE バッチ一括 | 異サイズ・異なるバッチ長を一つに送り、端子・フレーム順で各画像の内容を回答から識別できる。 |
-| G07/G08 | 専用バッチと外側 list | 独立した回答・履歴・Seed の対応と、ComfyUI の list 連結順、短い入力の再利用を確認する。 |
-| G09/G10 | テキスト会話と画像会話 | System 継承・置換、末尾 user への応答、ロール拒否、過去画像の再言及を確認する。 |
-| G11/G12 | 分岐とキャッシュ | 元履歴の維持、構造化 reasoning の分離、画像・履歴・Seed 変更時の再生成、下流だけの変更時の再利用を確認する。 |
-| G13/G14 | GPU 確保・返却 | バッチ全体の確保と返却が各1回。Vision 後の VRAM／RAM、対象プロセスの残留と後続 GPU 処理を確認する。 |
-| G15/G16 | 途中失敗・中断と External | 2件目の失敗や中断で後続 Chat と部分出力が止まり、再実行で復帰する。External は画像対応とフレームごとの送信前確認を照合し、制御 POST は0件。 |
-| G17/G18 | 終了と UI | 所有子・待受の回収、所有外の無影響、旧グラフと新ノードの接続・保存・再読込・API 化を確認する。 |
-
-終了や故障注入は試験専用のセッションで行い、所有子・ポート確認は [B-1](b-1-server-management.md)、従来テキストの回帰と障害の補足確認は [B-2](b-2-acceptance.md) と併用する。JSON 記録の終了コードは API の結果、Chat 回数、ログの連続性を示す。認識内容、上流に送った画像の対応、返却、目視の受入判定は表の条件と照合して記録する。ユーザー画像・本文・API キーや、入力を含む ComfyUI の生エラーイベントは共有用証跡から外す。
+[Gentoo 正式受入手順](b-3-gentoo.md) で、再レビュー承認 SHA の固定から G01〜G18 の実行、所有 PID と GPU の証跡、結果返却までを確認する。

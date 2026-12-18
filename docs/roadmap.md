@@ -106,6 +106,6 @@ JSON 設定のエラー表示は受入ツールの今後の改善事項として
 | --- | --- |
 | B-3A | Vision の実効構成、画像上限、Generate の Autogrow 一括入力。段階レビュー合格。実機正式受入は B-3C 統合後。[実装と確認](b-3a-vision.md) |
 | B-3B | 専用 Batch Generate、標準 list、バッチ単位のトランザクション。R01 再レビューを含め段階承認済み。[実装と確認](b-3b-batch.md) |
-| B-3C | Messages と両 Generate の統合、会話・画像履歴。段階レビュー後に Gentoo 正式受入。[実装と受入手順](b-3c-messages.md) |
+| B-3C | Messages と両 Generate の統合、会話・画像履歴。R01 の再レビュー後に、承認済み SHA で Gentoo 正式受入。[実装と受入手順](b-3c-messages.md) |
 
 旧案の Generate 内 Individual／Together 切替は、一括認識の Generate と独立認識の Batch Generate に改めた。同一入力の複数回答は、用途と専用ノードの責務が具体化するまで延期する。
