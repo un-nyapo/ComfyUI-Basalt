@@ -4,6 +4,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -28,8 +29,8 @@ def no_interrupt():
     pass
 
 
-def payload_for(model, seed=MAX_SEED):
-    return chat_payload(model, "system", "Describe this image.", 32, {"sampling_mode": "model_default"}, seed)
+def payload_for(model, seed=MAX_SEED, sampling="model_default"):
+    return chat_payload(model, "system", "Describe this image.", 32, {"sampling_mode": sampling}, seed)
 
 
 class ManagedBatchTests(unittest.TestCase):
@@ -151,8 +152,81 @@ class ManagedBatchTests(unittest.TestCase):
 
 
 class ExternalBatchTests(unittest.TestCase):
+    model = ModelSpec("sample", None, mode=Mode.EXTERNAL)
+
+    @contextmanager
+    def changing_server(self, mutation=None):
+        posts = 0
+
+        def restore():
+            nonlocal mutation
+            mutation = None
+
+        def reply(path, auth):
+            nonlocal posts
+            changed = mutation if posts == 1 else None
+            if path == "/v1/models":
+                models = [{"id": "other", "architecture": {"input_modalities": ["text", "image"]}}]
+                if changed != "model_removed":
+                    modalities = ["text"] if changed == "vision_removed" else ["text", "image"]
+                    models.append({"id": self.model.model_id, "architecture": {"input_modalities": modalities}})
+                return 200, {"object": "list", "data": models}, {}
+            if path == "/openapi.json":
+                fields = {} if changed == "greedy_removed" else {"thinking_temperature": {"type": "number"}}
+                return 200, {"components": {"schemas": {"ChatRequest": {"properties": fields}}}}, {}
+            if path == CHAT:
+                posts += 1
+                answer = {"object": "chat.completion", "id": f"chatcmpl-{posts:024x}", "model": self.model.model_id,
+                          "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                              "role": "assistant", "content": f"reply {posts}"}}]}
+                return 200, answer, {"X-Request-Id": answer["id"]}
+            status, body = sample_response(path)
+            return status, body, {}
+
+        with http_server(reply) as (port, requests):
+            runtime = Runtime(ServerConfig(mode=Mode.EXTERNAL, external_url=f"http://127.0.0.1:{port}"),
+                              timing=FAST, processes=object(), memory=None)
+            yield runtime, requests, restore
+
+    def test_checks_current_capabilities_before_every_successful_chat(self):
+        for mode in ("model_default", "greedy"):
+            with self.subTest(mode=mode), self.changing_server() as (runtime, requests, _):
+                answers = runtime.generate_batch(self.model, payload_for(self.model, sampling=mode), images=IMAGES,
+                                                 refresh=None, interrupt=no_interrupt)
+                self.assertEqual(answers, [(f"reply {index}", "", False) for index in range(1, 4)])
+                reads = [("GET", "/v1/models")]
+                if mode == "greedy":
+                    reads.append(("GET", "/openapi.json"))
+                self.assertEqual([(method, path) for method, path, _ in requests], (reads + [("POST", CHAT)]) * 3)
+
+    def test_mid_batch_preflight_refusal_stops_dispatch_and_allows_fresh_run_after_restore(self):
+        for change, code, message in (
+            ("model_removed", ErrorCode.REGISTRATION, "no longer registered"),
+            ("vision_removed", ErrorCode.UNSUPPORTED, "does not advertise image input"),
+            ("greedy_removed", ErrorCode.UNSUPPORTED, "Greedy requires Basalt chat support"),
+        ):
+            with self.subTest(change=change), self.changing_server(change) as (runtime, requests, restore):
+                greedy = change == "greedy_removed"
+                payload = payload_for(self.model, sampling="greedy" if greedy else "model_default")
+                with self.assertLogs("basalt_bridge.runtime", level="INFO") as logs, self.assertRaises(BasaltError) as error:
+                    runtime.generate_batch(self.model, payload, images=IMAGES, refresh=None, interrupt=no_interrupt)
+                self.assertEqual(error.exception.code, code)
+                self.assertIn(message, error.exception.message)
+                self.assertNotIn("Request ID", error.exception.message)
+                self.assertIn("External chat failed before dispatch", logs.output[-1])
+                self.assertEqual(runtime.status().phase, Phase.DISCONNECTED)
+                reads = [("GET", "/v1/models")]
+                if greedy:
+                    reads.append(("GET", "/openapi.json"))
+                self.assertEqual([(method, path) for method, path, _ in requests], reads + [("POST", CHAT)] + reads)
+                requests.clear()
+                restore()
+                answers = runtime.generate_batch(self.model, payload, images=IMAGES, refresh=None, interrupt=no_interrupt)
+                self.assertEqual(answers, [(f"reply {index}", "", False) for index in range(2, 5)])
+                self.assertEqual([(method, path) for method, path, _ in requests], (reads + [("POST", CHAT)]) * 3)
+
     def test_recheck_attribution_belongs_to_the_failed_frame(self):
-        model = ModelSpec("sample", None, mode=Mode.EXTERNAL)
+        model = self.model
         for terminal in (False, True):
             posts = 0
 
@@ -182,4 +256,4 @@ class ExternalBatchTests(unittest.TestCase):
                 self.assertNotIn(f"chatcmpl-{1:024x}", detail)
                 self.assertEqual(runtime.status().phase, Phase.ERROR if terminal else Phase.UNKNOWN)
                 self.assertEqual([(method, path) for method, path, _ in requests],
-                                 [("GET", "/v1/models"), ("POST", CHAT), ("POST", CHAT), ("GET", "/v1/status")])
+                                 [("GET", "/v1/models"), ("POST", CHAT)] * 2 + [("GET", "/v1/status")])

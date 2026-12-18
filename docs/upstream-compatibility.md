@@ -293,3 +293,7 @@ B-2 の正式対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。
 ## B-3B の固定版確認
 
 2026-12-18 に B-3A と同じ SHA の ComfyUI 0.47.0／0.49.0 を照合した。V3 の各出力の `is_output_list=True` が `OUTPUT_IS_LIST` となり、標準実行が論理実行順に list を連結する。短い入力 list は最後の要素を再利用する。CPU の API 試験で異なるフレーム数の外側 list を流し、3出力の連結順とチャット回数を照合する。Basalt 0.7.3／0.8.0 には従来どおり単一応答の Chat をフレーム単位で直列に送り、各応答を検証する。[0.47.0 の V3 schema](https://github.com/Comfy-Org/ComfyUI/blob/7f20a415bf002e077efb04698fe8e49bf610a01c/comfy_api/latest/_io.py#L1977-L2009) · [0.47.0 の mapping と連結](https://github.com/Comfy-Org/ComfyUI/blob/7f20a415bf002e077efb04698fe8e49bf610a01c/execution.py#L253-L351) · [0.49.0 の list 連結][comfy-list-output] · [Basalt の選択数][basalt-chat-n]
+
+### B-3B-R01 の送信前確認
+
+2026-12-18 に Basalt 0.7.3／0.8.0 の固定 SHA を再照合した。両版とも、単一モデル構成では未知の非空 ID を現在のモデルにフォールバックする経路がある。応答のモデル ID の照合に加え、External は各 Chat の直前に登録・画像対応と、Greedy 使用時の API 対応を確認する。フレーム間に変わる登録・能力は HTTP fixture で再現し、上流 mock では従来の応答・能力確認・送信後診断を再検証する。[0.7.3 のモデルルーティング](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/handler.py#L747-L762) · [0.8.0 のモデルルーティング][basalt-route-model] · [モデル行][basalt-model-entry] · [Chat スキーマ][basalt-chat-schema]

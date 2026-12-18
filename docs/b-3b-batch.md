@@ -13,10 +13,12 @@ B-3A 段階レビュー対象 `535dd87f6d3e0047919bd4381246ba4858634e08` を基�
 
 画像の検証・PNG 変換・保持上限は B-3A と共通。最大16枚、16,777,216 pixels／32 MiB PNG（1枚）、67,108,864 pixels／64 MiB PNG（合計）。1 Chat は1枚で、実 UTF-8 JSON は64 MiBまで、応答は既存の2 MiBまで。各バッチが保持する回答本文と reasoning は最大16応答、応答の通信量にして最大32 MiBから得られる範囲。会話出力は既存の PNG・プロンプト・応答本文を共有する。[B-3A の画像上限](b-3a-vision.md#画像と通信の上限)
 
-全 Chat の送信サイズを先に検証し、実送信 JSON は1件ずつ組み立てる。Managed Auto はフレーム間でモデルを保持し、全件成功と最終 GPU 返却を確認してから全出力を返す。失敗・中断が発生した時点で後続 Chat を止め、自動再送を行わず既存の回復経路を使う。External は失敗した Chat の応答識別子と読み取り結果を照合する。全件公開の単位は各論理実行で、外側 list の実行と出力連結は ComfyUI の標準動作に従う。
+全 Chat の送信サイズを先に検証し、実送信 JSON は1件ずつ組み立てる。Managed Auto はフレーム間でモデルを保持し、全件成功と最終 GPU 返却を確認してから全出力を返す。失敗・中断が発生した時点で後続 Chat を止め、自動再送を行わず既存の回復経路を使う。全件公開の単位は各論理実行で、外側 list の実行と出力連結は ComfyUI の標準動作に従う。
+
+External では各フレームの Chat 直前に `/v1/models` で対象 ID の登録とそのモデル自身の画像入力対応を確認する。Greedy では同じタイミングに `/openapi.json` の `thinking_temperature` を確認する。送信前確認で拒否した場合、そのフレーム以降の Chat を中止し、バッチは結果を返さない。送信を試みた後の失敗は、該当フレームの応答識別子と読み取り結果で診断する。確認と送信は別の HTTP リクエストなので、その間に外部オペレーターが構成を変更する可能性は残る。[上流のルーティング](upstream-compatibility.md#b-3b-r01-の送信前確認)
 
 ## 検証
 
-- `python -B -m unittest discover -v` は Managed の GPU 準備・返却回数、Seed の折り返し、全件事前検証、途中失敗・中断・モデル変更・返却未確認を検証する。External では失敗した Chat のみに再確認が帰属することを照合する。
+- `python -B -m unittest discover -v` は Managed の GPU 準備・返却回数、Seed の折り返し、全件事前検証、途中失敗・中断・モデル変更・返却未確認を検証する。External は通常と Greedy の全フレームを試し、1件目の成功後に対象 ID、画像対応、または Greedy 対応が失われる各ケースで、2件目以降の Chat が0件となることを照合する。復旧後の再実行に加え、送信後の再確認が失敗した Chat のみに帰属することも確認する。
 - `python -B -m tests.upstream_cpu /path/to/ComfyUI` は 0.47.0／0.49.0 の実 API で、3出力の順序、外側 list、標準キャッシュ、失敗・中断・返却未確認で後続に出力が渡らないこと、復旧後の再実行を確認する。Playwright 環境の `--chromium /path/to/chromium` は Frontend の IMAGE 接続と保存・再読込も確認する。[上流の固定点と参照箇所](upstream-compatibility.md#b-3b-の固定版確認)
 - Gentoo の実 GPU とネイティブ Basalt では B-3C 統合後に試験し、画像ごとの認識内容、VRAM／RAM、GPU 返却と後続の処理を証跡で確認する。

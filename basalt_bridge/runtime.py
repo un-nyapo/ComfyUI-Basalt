@@ -433,7 +433,7 @@ class Runtime:
                 else:
                     requests = (request,)
                 if self.config.mode is Mode.EXTERNAL:
-                    return self._external_generate(model, requests, operation, vision=vision, greedy=greedy)
+                    return self._external_generate(model, requests, operation, greedy=greedy)
                 answers = self._managed_generate(model, requests, operation, refresh, vision=vision, greedy=greedy)
                 with self._lock:
                     operation.check()
@@ -447,19 +447,19 @@ class Runtime:
         finally:
             self._queue.release()
 
-    def _external_generate(self, model, requests, operation, *, vision, greedy):
+    def _external_generate(self, model, requests, operation, *, greedy):
         client = BasaltClient(self.config.external_url, self.config.external_key, self._timing.http)
         attempt = None
         answers = []
         try:
-            rows = external_model_rows(client, time.monotonic() + self._timing.observation, check=operation.check)
-            if model.model_id not in rows:
-                raise BasaltError(ErrorCode.REGISTRATION, "The requested External model ID is no longer registered.")
-            if vision and "image" not in (input_modalities(rows[model.model_id]) or ()):
-                raise BasaltError(ErrorCode.UNSUPPORTED, "The requested External model does not advertise image input. Check its Vision configuration with the operator.")
-            if greedy:
-                self._check_greedy(client, operation.check)
             for request in requests:
+                rows = external_model_rows(client, time.monotonic() + self._timing.observation, check=operation.check)
+                if model.model_id not in rows:
+                    raise BasaltError(ErrorCode.REGISTRATION, "The requested External model ID is no longer registered.")
+                if request.vision and "image" not in (input_modalities(rows[model.model_id]) or ()):
+                    raise BasaltError(ErrorCode.UNSUPPORTED, "The requested External model does not advertise image input. Check its Vision configuration with the operator.")
+                if greedy:
+                    self._check_greedy(client, operation.check)
                 attempt = ChatAttempt()
                 answers.append(self._reply(client, request, model.model_id, operation.check, attempt=attempt))
                 operation.check()
