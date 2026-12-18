@@ -63,11 +63,15 @@ def run(root):
             # exercise the real OpenAI adapter's ordered conversion of image parts.
             subprocess.run([
                 sys.executable, "-B", "-c",
-                "import json, sys; from serve.frontend import images_of, openai_to_messages; "
+                "import json, sys; from serve.frontend import images_of, openai_to_messages, mark_think_literals; "
                 "m, _, _ = openai_to_messages(json.load(sys.stdin)); "
                 "assert images_of(m) == ['data:image/png;base64,Y3B1LWZpeHR1cmUtYQ==', "
                 "'data:image/png;base64,Y3B1LWZpeHR1cmUtYg==']; "
-                "assert m[-1]['content'][-1]['text'] == 'Say hello.'",
+                "assert m[-1]['content'][-1]['text'] == 'Say hello.'; "
+                "m, _, _ = openai_to_messages({'messages': "
+                "[{'role':'assistant', 'content':'<think>body</think> answer'}]}); "
+                "assert 'reasoning_content' not in m[0]; "
+                "assert mark_think_literals(m, None)[0][0]['content'].startswith('<think>body</think>')",
             ], input=vision.body, cwd=root, check=True, timeout=10)
             try:
                 runtime.generate(model, payload, refresh=None, interrupt=lambda: None, images=images)

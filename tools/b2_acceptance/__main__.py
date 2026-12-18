@@ -440,7 +440,7 @@ def exercise(trial, outcomes, observations, interrupt):
     observations["schemas"] = {name: bool(data) for name, data in schemas.items()}
     before = observations["before_generate"] = trial.snapshot()
     loader, generated = schemas.values()
-    if not loader or loader["output"] != ["BASALT_MODEL"] or not generated or generated["output_name"] != ["text", "reasoning"]:
+    if not loader or loader["output"] != ["BASALT_MODEL"] or not api.legacy_generate_outputs(generated):
         outcomes["G01"] = ("FAIL", "V3 型または出力順の照合に失敗")
         return
     if "external" in config:

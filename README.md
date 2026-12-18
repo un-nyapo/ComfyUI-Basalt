@@ -6,7 +6,9 @@ BasaltをComfyUIの外部推論エンジンとして利用するカスタムノ�
 
 **B-3A の段階レビューは合格しました。** Basalt Generate の `image_1` 以降に画像を接続すると、全端子の全フレームを一つのリクエストで処理します。Managed の Loader では `vision` の既定値 `auto` が Profile と画像の有無から起動構成を選びます。[B-3A の利用条件と検証](docs/b-3a-vision.md)
 
-**B-3B はレビュー段階です。** 画像ごとに独立したキャプションや分類結果が必要な場合は、Basalt Batch Generate の `images` に IMAGE バッチを接続します。フレーム順に生成し、出力を標準 list で返します。Gentoo の正式受入は B-3C までの統合後に行います。[B-3B の使い方と検証](docs/b-3b-batch.md)
+**B-3B の段階レビューは合格しました。** 画像ごとに独立したキャプションや分類結果が必要な場合は、Basalt Batch Generate の `images` に IMAGE バッチを接続します。フレーム順に生成し、出力を標準 list で返します。[B-3B の使い方と検証](docs/b-3b-batch.md)
+
+**B-3C はレビュー段階です。** 会話を続けるには Generate の `messages` を次の Generate へ接続します。Basalt Messages で System や few-shot の各ターンを組み立てられます。Gentoo の正式受入は B-3C レビュー後に行います。[会話ワークフロー](examples/b-3-conversation-workflow.json) · [API サンプル](examples/b-3-conversation-api.json) · [会話の仕様と受入手順](docs/b-3c-messages.md)
 
 B-1 のサーバー管理・終了回収は正式受入済みです。2026-12-16 の Gentoo で G01〜G10 がすべて PASS し、PR #2 で `main` に反映されました。[正式受入記録](docs/b-1-server-management.md#b-1-正式受入記録)
 

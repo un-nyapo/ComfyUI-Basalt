@@ -19,6 +19,23 @@ class EncodedImage:
     pixels: int
 
 
+def image_storage(images):
+    pixels = size = 0
+    seen = set()
+    for image in images:
+        if (type(image) is not EncodedImage or type(image.png) is not bytes or not image.png
+                or type(image.pixels) is not int or not 1 <= image.pixels <= MAX_IMAGE_PIXELS
+                or len(image.png) > MAX_PNG):
+            raise BasaltError(ErrorCode.CONFIG, "Invalid or oversized encoded Basalt image.")
+        if id(image.png) not in seen:
+            seen.add(id(image.png))
+            pixels += image.pixels
+            size += len(image.png)
+    if pixels > MAX_TOTAL_PIXELS or size > MAX_TOTAL_PNG:
+        raise BasaltError(ErrorCode.CONFIG, "Images exceed the total retained Basalt pixel or PNG size limit.")
+    return pixels, size
+
+
 class _PngBuffer(BytesIO):
     def __init__(self, remaining):
         super().__init__()
@@ -33,26 +50,27 @@ class _PngBuffer(BytesIO):
         return super().write(data)
 
 
-def encode_images(inputs, check):
+def encode_images(inputs, check, *, retained=()):
     if inputs is None:
         return ()
     if not isinstance(inputs, dict) or inputs.keys() - set(IMAGE_NAMES):
         raise BasaltError(ErrorCode.CONFIG, "Connect IMAGE tensors to Basalt's image_1 through image_16 inputs.")
-    return _encode_batches([inputs[name] for name in IMAGE_NAMES if name in inputs], check)
+    return _encode_batches([inputs[name] for name in IMAGE_NAMES if name in inputs], check, retained)
 
 
-def encode_batch(images, check):
-    return _encode_batches((images,), check)
+def encode_batch(images, check, *, retained=()):
+    return _encode_batches((images,), check, retained)
 
 
-def _encode_batches(batches, check):
+def _encode_batches(batches, check, retained):
     if not batches:
         return ()
 
     import torch
     from PIL import Image
 
-    count = pixels = 0
+    pixels, retained_size = image_storage(retained)
+    count = 0
     for batch in batches:
         check()
         if (not isinstance(batch, torch.Tensor) or batch.layout != torch.strided or batch.is_nested
@@ -70,7 +88,7 @@ def _encode_batches(batches, check):
             raise BasaltError(ErrorCode.CONFIG, "Images exceed the total retained Basalt pixel limit.")
 
     images = []
-    remaining = MAX_TOTAL_PNG
+    remaining = MAX_TOTAL_PNG - retained_size
     for batch in batches:
         _, height, width, _ = batch.shape
         for frame in batch:

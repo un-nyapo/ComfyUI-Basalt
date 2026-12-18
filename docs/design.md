@@ -46,7 +46,7 @@ ThinkingはAuto / Off / On。結果の本文とreasoningを別の `STRING` と�
 - B-3 の承認済み再設計で Generate 内の Individual／Together 切替を専用ノード方式に変更した。Generate は画像端子の番号順、各 IMAGE の B 軸順に一括送信し、Seed をそのまま使う。B-3A の出力は既存の `text`、`reasoning` の順で通常の非 list。
 - B-3B の Batch Generate は必須の IMAGE 1 端子を持つ。フレームごとに Seed を 32 ビットで加算し、一つの Runtime トランザクションで直列に生成する。全件成功し、Managed では GPU 返却を確認した時点で `text`、`reasoning`、`messages` を標準 list で返す。外側の ComfyUI list は各論理実行として標準 mapping に従う。[B-3B の公開契約](b-3b-batch.md)
 - 同一入力からの複数回答と `num_generations`／`num_responses` は延期した。反復には ComfyUI 標準の Batch Count を使う。専用の複数回答機能は用途が具体化した段階で検討する。
-- B-3C で `BASALT_MESSAGES` を両 Generate の任意入力とし、通常の Generate に末尾出力を追加する。Messages ノードで履歴を構築する。履歴は不変で分岐ごとに明示接続し、画像は user メッセージ内で順序を持つ。空の System Prompt は継承し、非空なら先頭を置換する。既存末尾 user と新規 user の衝突を拒否し、応答本文を履歴に加える。
+- B-3C の `BASALT_MESSAGES` は両 Generate の任意入力で、通常 Generate の出力 index 2 にも追加した。Messages ノードで履歴を構築する。履歴は不変で分岐ごとに明示接続し、画像は user メッセージ内で順序を持つ。空または空白だけの System Prompt は継承し、それ以外は先頭を置換する。既存末尾 user と新規 user の衝突を拒否し、応答本文を履歴に加える。[会話の詳細](b-3c-messages.md)
 - 統計はprompt/completion tokens、prefill/decode速度、finish reason、推論・ロード・Sleep・Wakeの所要時間、VRAM/RAMなど。API値、クライアントの経過時間、OS計測を区別し、取得できない値は欠損として伝える。
 
 ## B-0B サーバー・モデル管理

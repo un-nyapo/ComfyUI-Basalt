@@ -157,17 +157,25 @@ for _ in range(300):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             recorded = payload
             messages = payload.get("messages")
-            if messages and isinstance(messages[-1]["content"], list):
-                parts = []
-                for item in messages[-1]["content"]:
-                    if item["type"] == "image_url":
-                        prefix, data = item["image_url"]["url"].split(",", 1)
-                        png = base64.b64decode(data, validate=True)
-                        parts.append({"prefix": prefix, "sha256": hashlib.sha256(png).hexdigest()})
-                    else:
-                        parts.append({"type": item["type"]})
-                recorded = payload | {"messages": [{"role": m["role"]} for m in messages[:-1]]
-                                      + [{"role": "user", "content": parts}]}
+            if messages and (len(messages) > 2 or any(isinstance(turn["content"], list) for turn in messages)):
+                turns = []
+                for message in messages:
+                    content = message["content"]
+                    turn = {"role": message["role"]}
+                    if isinstance(content, list):
+                        parts = []
+                        for item in content:
+                            if item["type"] == "image_url":
+                                prefix, data = item["image_url"]["url"].split(",", 1)
+                                png = base64.b64decode(data, validate=True)
+                                parts.append({"prefix": prefix, "sha256": hashlib.sha256(png).hexdigest()})
+                            else:
+                                parts.append({"type": item["type"]})
+                        turn["content"] = parts
+                    elif len(messages) > 2:
+                        turn["text_sha256"] = hashlib.sha256(content.encode()).hexdigest()
+                    turns.append(turn)
+                recorded = payload | {"messages": turns}
             with (Path.cwd() / "operations").open("a") as stream:
                 print(json.dumps([self.path, recorded]), file=stream)
             if self.path == "/v1/load" and not hold_gpu:

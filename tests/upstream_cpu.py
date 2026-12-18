@@ -154,8 +154,9 @@ def run(comfy, directory, chromium=None):
         schema = generate["input"]["required"]
         assert schema["seed"][1] == {"default": 0, "min": 0, "max": 4294967295, "control_after_generate": "fixed"}
         assert [item["key"] for item in schema["sampling_mode"][1]["options"]] == ["model_default", "custom", "greedy"]
-        assert generate["output_name"] == ["text", "reasoning"]
-        assert generate["output_is_list"] == [False, False]
+        assert api.legacy_generate_outputs(generate)
+        assert generate["output_name"] == ["text", "reasoning", "messages"]
+        assert generate["output_is_list"] == [False, False, False]
         batch = call("/object_info/BasaltBatchGenerate")[1]["BasaltBatchGenerate"]
         assert batch["input"]["required"]["images"][0] == "IMAGE"
         assert {name: spec for name, spec in batch["input"]["required"].items() if name != "images"} == schema
@@ -246,6 +247,9 @@ def run(comfy, directory, chromium=None):
         assert chat_count() == 7 and len(installation.starts()) == 2
         run_vision(call, submit, install_dir)
         run_batch(call, stop, installation)
+        stop()
+        run_history(call, installation)
+        run_evidence_sample(comfy, directory, port, log)
         count = chat_count()
         model.unlink()
         assert api.enqueue(call, workflow)[0] == 400
@@ -445,6 +449,83 @@ def run_batch(call, stop, installation):
     assert "2" not in cached and recovered == rows([30, 31, 32], triple)
 
 
+def run_history(call, installation):
+    def operations():
+        return [payload for route, payload in map(json.loads, (installation.root / "operations").read_text().splitlines())
+                if route == api.CHAT]
+
+    def submit(graph, *, success=True):
+        status, job = api.enqueue(call, graph)
+        assert status == 200 and job, status
+        result = api.result(api.history(call, job, time.monotonic() + 20))
+        assert result["success"] == success, result
+        return result
+
+    graph = api.graph("test.basalt", profile="test.json", prompt="", seed=20)
+    graph["2"]["inputs"]["messages"] = ["7", 0]
+    graph["5"] = {"class_type": "B3CpuVisionFixture", "inputs": {"fixture": "blue"}}
+    graph["6"] = {"class_type": "BasaltMessages", "inputs": {"role": "user", "content": "pending", "images.image_1": ["5", 0]}}
+    graph["7"] = {"class_type": "BasaltMessages", "inputs": {"role": "system", "content": "original", "messages": ["6", 0]}}
+    graph["8"] = {"class_type": "BasaltGenerate", "inputs": graph["2"]["inputs"] | {
+        "messages": ["2", 2], "system_prompt": "override", "prompt": "follow-up", "seed": 21}}
+    graph["3"]["inputs"]["text"] = ["8", 0]
+    graph["4"]["inputs"]["text"] = ["8", 1]
+    start = len(operations())
+    submit(graph)
+    assert installation.metadata()["vision"] == "dynamic"
+    initial, followup = operations()[start:]
+    assert [turn["role"] for turn in initial["messages"]] == ["system", "user"]
+    initial_png = initial["messages"][1]["content"][0]
+    assert initial_png["prefix"] == "data:image/png;base64"
+    turns = followup["messages"]
+    assert [turn["role"] for turn in turns] == ["system", "user", "assistant", "user"]
+    assert turns[0]["text_sha256"] == hashlib.sha256(b"override").hexdigest()
+    assert turns[1]["content"][0] == initial_png
+    assert all("reasoning_content" not in turn for turn in turns)
+    graph["3"]["inputs"]["filename_prefix"] = "conversation-cache"
+    assert "8" in submit(graph)["cached_nodes"]
+    assert len(operations()) == start + 2
+
+    # Attach the same earlier Generate output to both independent batch frames.
+    graph["9"] = {"class_type": "B3CpuVisionFixture", "inputs": {"fixture": "pair"}}
+    graph["8"] = {"class_type": "BasaltBatchGenerate", "inputs": graph["8"]["inputs"] | {
+        "system_prompt": "", "images": ["9", 0], "seed": 30}}
+    submit(graph)
+    left, right = operations()[start + 2:]
+    assert [left["seed"], right["seed"]] == [30, 31]
+    assert left["messages"][:-1] == right["messages"][:-1]
+    assert left["messages"][0]["text_sha256"] == hashlib.sha256(b"original").hexdigest()
+    assert left["messages"][1]["content"][0] == initial_png
+    assert left["messages"][-1]["content"][0] != right["messages"][-1]["content"][0]
+    graph["2"]["inputs"]["prompt"] = "collision"
+    submit(graph, success=False)
+    assert len(operations()) == start + 4
+    graph["2"]["inputs"]["prompt"] = ""
+    graph["1"]["inputs"]["vision"] = "off"
+    submit(graph, success=False)
+    assert len(operations()) == start + 4
+    print("Messages pending user, history-only Vision, branch System, cache and independent batch history passed")
+
+
+def run_evidence_sample(comfy, directory, port, log):
+    from types import SimpleNamespace
+
+    from tools.b1_acceptance.evidence import sha
+    from tools.b3_acceptance import capture
+
+    graph = json.loads((ROOT / "examples/b-3-conversation-api.json").read_text())
+    graph["1"]["inputs"]["model"] = "test.basalt"
+    graph_file, output = directory / "conversation-api.json", directory / "evidence.json"
+    write_json(graph_file, graph)
+    assert capture(SimpleNamespace(
+        api_graph=graph_file, output=output, expected_sha=sha(ROOT), comfy_root=comfy,
+        log=log, port=port, timeout=20, expect="success", chats=2)) == 0
+    report = json.loads(output.read_text())
+    inputs = [row["fields"][1:3] for row in report["operations"] if row["kind"] == "chat_input"]
+    assert inputs == [["0", "0"], ["1", "0"]], inputs
+    assert "Name a planet" not in output.read_text()
+
+
 def real_interrupt_exception(comfy):
     snippet = """
 import sys
@@ -524,3 +605,6 @@ if __name__ == "__main__":
         supplements = Path(temporary) / "supplements"
         supplements.mkdir()
         run_supplements(comfy, supplements)
+        from .upstream_external import run as run_external
+
+        run_external(comfy)

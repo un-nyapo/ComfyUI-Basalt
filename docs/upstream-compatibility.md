@@ -297,3 +297,7 @@ B-2 の正式対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。
 ### B-3B-R01 の送信前確認
 
 2026-12-18 に Basalt 0.7.3／0.8.0 の固定 SHA を再照合した。両版とも、単一モデル構成では未知の非空 ID を現在のモデルにフォールバックする経路がある。応答のモデル ID の照合に加え、External は各 Chat の直前に登録・画像対応と、Greedy 使用時の API 対応を確認する。フレーム間に変わる登録・能力は HTTP fixture で再現し、上流 mock では従来の応答・能力確認・送信後診断を再検証する。[0.7.3 のモデルルーティング](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/handler.py#L747-L762) · [0.8.0 のモデルルーティング][basalt-route-model] · [モデル行][basalt-model-entry] · [Chat スキーマ][basalt-chat-schema]
+
+## B-3C の会話履歴
+
+2026-12-18 に同じ固定 SHA の 0.7.3／0.8.0 で、OpenAI 変換が `content` と `reasoning_content` を別に扱うことを確認した。Bridge は応答の `content` をそのまま履歴に入れ、構造化された reasoning は別出力に残す。両版は assistant 本文の冒頭にある完全な `<think>…</think>` ブロックをテンプレート向けに保持する。このため本文に含まれるタグを上流が思考として扱う場合がある。固定版試験でも OpenAI 変換とタグ処理を確認する。[0.7.3 のタグ処理](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/frontend.py#L498-L539) · [0.8.0 のタグ処理](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/frontend.py#L499-L540)

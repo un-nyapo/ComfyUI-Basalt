@@ -6,7 +6,7 @@ B-3A 段階レビュー対象 `535dd87f6d3e0047919bd4381246ba4858634e08` を基�
 
 - `BasaltBatchGenerate` は必須の `images` に1つの IMAGE バッチを受け取る。モデル、Prompt、System Prompt、Max Tokens、Sampling、Seed の設定は Generate と共通。1〜16枚をフレーム順に独立した Chat へ送る。同一の画像や同一回答も各フレームに対応して残す。
 - 基準 Seed が `4294967295` の3枚バッチは、`4294967295`、`0`、`1` の順に実行する。標準 Seed ウィジェットで基準を1ずつ変える場合、実行間で一部のフレーム Seed が重なる。
-- 出力は `text`、`reasoning`、`messages` の順。同じインデックスが同じ画像を指す。1枚でも各出力は1要素の標準 list。各 `messages` は任意の System、対応する画像と Prompt を持つ user、応答本文だけを持つ assistant からなる不変の値。履歴入力と会話継続は B-3C で統合する。
+- 出力は `text`、`reasoning`、`messages` の順。同じインデックスが同じ画像を指す。1枚でも各出力は1要素の標準 list。B-3C では各フレームの会話が共通の入力履歴から分岐し、そのフレームの画像と応答本文を追加する。[B-3C の会話仕様](b-3c-messages.md)
 - 外側の ComfyUI list は標準 mapping に従う。例えば2枚バッチと1枚バッチの list なら結果は先の2枚、後の1枚の順に連結され、Seed はバッチごとに基準値から始まる。Managed の GPU 確保・返却はそれぞれの論理実行に対して行う。
 
 ## 制限と失敗時の扱い

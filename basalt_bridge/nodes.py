@@ -10,11 +10,11 @@ from .config import load_server_config
 from .generation import FLOAT_MAX, MAX_SEED, MAX_TOKENS, SAMPLING_DEFAULTS, chat_payload
 from .integration.images import IMAGE_NAMES, encode_batch, encode_images
 from .integration.models import KV_FORMATS, MAX_CONTEXT, PROFILE_FOLDER, VISION_OPTIONS, model_choices, model_spec, register_folders
-from .messages import Message
+from .messages import Message, append_message, compose, history_images, validate_history, with_images
 from .types import BasaltError, ErrorCode, Mode, ModelSpec
 
 BasaltModel = io.Custom("BASALT_MODEL")
-BasaltMessages = io.Custom("BASALT_MESSAGES")
+MessagesIO = io.Custom("BASALT_MESSAGES")
 _LOG = logging.getLogger(__name__)
 
 
@@ -117,6 +117,38 @@ def _generation_setup(model, system_prompt, prompt, max_tokens, sampling_mode, s
     return payload, runtime, refresh, throw_exception_if_processing_interrupted
 
 
+def _image_inputs():
+    return io.Autogrow.Input("images", io.Autogrow.TemplateNames(
+        io.Image.Input("image"), names=list(IMAGE_NAMES), min=0), optional=True,
+        tooltip="Send all connected images together in input and batch order.")
+
+
+class BasaltMessages(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="BasaltMessages", display_name="Basalt Messages", category="Basalt",
+            inputs=[
+                io.Combo.Input("role", options=["user", "assistant", "system"], default="user"),
+                io.String.Input("content", multiline=True, default=""),
+                MessagesIO.Input("messages", optional=True),
+                _image_inputs(),
+            ],
+            outputs=[MessagesIO.Output(display_name="messages")],
+            accept_all_inputs=True,
+        )
+
+    @classmethod
+    def execute(cls, role, content, messages=None, images=None, **extra):
+        from comfy.model_management import throw_exception_if_processing_interrupted as interrupt
+
+        if extra:
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Messages received an unsupported input.")
+        history = validate_history(messages)
+        encoded = encode_images(images, interrupt, retained=history_images(history))
+        return io.NodeOutput(append_message(history, role, content, encoded))
+
+
 class BasaltGenerate(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -124,23 +156,26 @@ class BasaltGenerate(io.ComfyNode):
             node_id="BasaltGenerate", display_name="Basalt Generate", category="Basalt",
             inputs=[
                 *_generation_inputs(),
-                io.Autogrow.Input("images", io.Autogrow.TemplateNames(
-                    io.Image.Input("image"), names=list(IMAGE_NAMES), min=0), optional=True,
-                    tooltip="Send all connected images together in input and batch order."),
+                _image_inputs(),
+                MessagesIO.Input("messages", optional=True),
             ],
-            outputs=[io.String.Output(display_name="text"), io.String.Output(display_name="reasoning")],
+            outputs=[io.String.Output(display_name="text"), io.String.Output(display_name="reasoning"),
+                     MessagesIO.Output(display_name="messages")],
             accept_all_inputs=True,
         )
 
     @classmethod
-    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, images=None, **extra):
+    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, images=None, messages=None, **extra):
         payload, runtime, refresh, interrupt = _generation_setup(
             model, system_prompt, prompt, max_tokens, sampling_mode, seed, extra, "Basalt Generate")
-        encoded = encode_images(images, interrupt)
-        text, reasoning, limited = runtime.generate(model, payload, refresh=refresh, interrupt=interrupt, images=encoded)
+        history = validate_history(messages)
+        encoded = encode_images(images, interrupt, retained=history_images(history))
+        history = payload["messages"] = compose(history, system_prompt, prompt, encoded)
+        text, reasoning, limited = runtime.generate(model, payload, refresh=refresh, interrupt=interrupt)
         if limited:
             _LOG.warning("Basalt reached the output or context token limit.")
-        return io.NodeOutput(text, reasoning)
+        interrupt()
+        return io.NodeOutput(text, reasoning, validate_history((*history, Message("assistant", text))))
 
 
 class BasaltBatchGenerate(io.ComfyNode):
@@ -148,29 +183,32 @@ class BasaltBatchGenerate(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="BasaltBatchGenerate", display_name="Basalt Batch Generate", category="Basalt",
-            inputs=[*_generation_inputs(), io.Image.Input("images", tooltip="Generate independently for each frame.")],
+            inputs=[*_generation_inputs(), io.Image.Input("images", tooltip="Generate independently for each frame."),
+                    MessagesIO.Input("messages", optional=True)],
             outputs=[
                 io.String.Output(display_name="text", is_output_list=True),
                 io.String.Output(display_name="reasoning", is_output_list=True),
-                BasaltMessages.Output(display_name="messages", is_output_list=True),
+                MessagesIO.Output(display_name="messages", is_output_list=True),
             ],
             accept_all_inputs=True,
         )
 
     @classmethod
-    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, images, **extra):
+    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, images, messages=None, **extra):
         payload, runtime, refresh, interrupt = _generation_setup(
             model, system_prompt, prompt, max_tokens, sampling_mode, seed, extra, "Basalt Batch Generate")
-        encoded = encode_batch(images, interrupt)
+        history = compose(messages, system_prompt, prompt, new_user=True)
+        encoded = encode_batch(images, interrupt, retained=history_images(history))
+        payload["messages"] = history
         answers = runtime.generate_batch(model, payload, refresh=refresh, interrupt=interrupt, images=encoded)
-        system = tuple(Message(item["role"], item["content"]) for item in payload["messages"][:-1])
         text, reasoning, messages = [], [], []
         for image, (reply, thought, limited) in zip(encoded, answers, strict=True):
             if limited:
                 _LOG.warning("Basalt reached the output or context token limit.")
             text.append(reply)
             reasoning.append(thought)
-            messages.append((*system, Message("user", prompt, (image,)), Message("assistant", reply)))
+            sent = with_images(history, (image,))
+            messages.append(validate_history((*sent, Message("assistant", reply))))
         interrupt()
         return io.NodeOutput(text, reasoning, messages)
 
@@ -187,9 +225,12 @@ def _validate_prompt_types(data):
         node_type = node.get("class_type")
         if node_type == "BasaltModelLoader":
             types = {"context_length": (int,), "vision": (str,)}
-        elif node_type in ("BasaltGenerate", "BasaltBatchGenerate"):
-            types = {"seed": (int,), "max_tokens": (int,), "prompt": (str,), "system_prompt": (str,)}
-            if node_type == "BasaltGenerate":
+        elif node_type in ("BasaltGenerate", "BasaltBatchGenerate", "BasaltMessages"):
+            types = ({"role": (str,), "content": (str,)} if node_type == "BasaltMessages" else
+                     {"seed": (int,), "max_tokens": (int,), "prompt": (str,), "system_prompt": (str,)})
+            if "messages" in inputs and not isinstance(inputs["messages"], list):
+                inputs["messages"] = []
+            if node_type != "BasaltBatchGenerate":
                 # Autogrow groups are built by ComfyUI from typed, flat input links.
                 if "images" in inputs:
                     del inputs["images"]
@@ -233,4 +274,4 @@ class BasaltExtension(ComfyExtension):
                 server.add_on_prompt_handler(_validate_prompt_types)
 
     async def get_node_list(self):
-        return [BasaltModelLoader, BasaltGenerate, BasaltBatchGenerate]
+        return [BasaltModelLoader, BasaltGenerate, BasaltBatchGenerate, BasaltMessages]

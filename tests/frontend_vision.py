@@ -80,5 +80,17 @@ def run_frontend(port, chromium):
             check(batchPrompt.images?.[0] === String(source.id), 'Batch IMAGE link should survive save and reload')
             check(batchPrompt.seed === 0, 'The serialized Batch Seed should stay fixed at zero')
         }""", legacy)
+        conversation = json.loads((ROOT / "examples/b-3-conversation-workflow.json").read_text())
+        page.evaluate("""async (workflow) => {
+            const { app } = await import('/scripts/app.js')
+            await app.loadGraphData(workflow)
+            await app.loadGraphData(JSON.parse(JSON.stringify(app.graph.serialize())))
+            const graph = (await app.graphToPrompt()).output
+            if (graph["2"].class_type !== "BasaltMessages" ||
+                JSON.stringify(graph["3"].inputs.messages) !== '["2",0]' ||
+                JSON.stringify(graph["4"].inputs.messages) !== '["3",2]') {
+                throw Error("Conversation sample should preserve both messages links after reload")
+            }
+        }""", conversation)
         browser.close()
     print("Frontend legacy workflow, Autogrow and Batch ports, save/reload and API export passed")

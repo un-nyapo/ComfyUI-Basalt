@@ -15,7 +15,7 @@ from enum import Enum
 
 from ..config import parse_base_url, strict_json, validate_token
 from ..types import BasaltError, ErrorCode
-from .images import MAX_IMAGES
+from ..messages import Message, validate_history, with_images
 
 _DNS_SLOTS = threading.BoundedSemaphore(4)
 MAX_VISION_BODY = 64 * 1024 * 1024
@@ -58,49 +58,63 @@ class ChatBody:
     body: bytes = field(repr=False)
     model: str | None
     vision: bool
+    seed: int | None
+    image_count: int
 
 
 def _chat_messages(payload):
     messages = payload["messages"]
+    if type(messages) is tuple:
+        return messages
     if any(not isinstance(message["content"], str) for message in messages):
         raise BasaltError(ErrorCode.CONFIG, "Basalt image parts must come from IMAGE inputs.")
-    return messages
+    return tuple(Message(message["role"], message["content"]) for message in messages)
 
 
-def _vision_payload(payload, images):
-    messages = _chat_messages(payload)
-    if len(images) > MAX_IMAGES:
-        raise BasaltError(ErrorCode.CONFIG, "A Basalt Chat accepts at most 16 images.")
-    parts = [{"type": "image_url", "image_url": {"url": _PNG_URL}} for _ in images]
-    if messages[-1]["content"]:
-        parts.append({"type": "text", "text": messages[-1]["content"]})
-    payload = payload | {"messages": [*messages[:-1], {"role": "user", "content": parts}]}
-    # Base64 uses ASCII characters that require no JSON escaping.
-    size = len(_json_body(payload)) + sum(4 * ((len(image.png) + 2) // 3) for image in images)
-    if size > MAX_VISION_BODY:
-        raise BasaltError(ErrorCode.CONFIG, "Basalt Vision Chat exceeds the UTF-8 JSON request size limit.")
-    return payload, parts
+def _chat_payload(payload, images):
+    history = validate_history(with_images(_chat_messages(payload), images), for_chat=True)
+    if not history or history[-1].role != "user":
+        raise BasaltError(ErrorCode.CONFIG, "Basalt Chat requires a final user message.")
+    messages = []
+    attachments = []
+    for turn in history:
+        content = turn.text
+        if turn.images:
+            content = []
+            for image in turn.images:
+                url = {"url": _PNG_URL}
+                content.append({"type": "image_url", "image_url": url})
+                attachments.append((url, image.png))
+            if turn.text:
+                content.append({"type": "text", "text": turn.text})
+        messages.append({"role": turn.role, "content": content})
+    payload = payload | {"messages": messages}
+    if attachments:
+        # Base64 uses ASCII characters that require no JSON escaping.
+        size = len(_json_body(payload)) + sum(4 * ((len(png) + 2) // 3) for _, png in attachments)
+        if size > MAX_VISION_BODY:
+            raise BasaltError(ErrorCode.CONFIG, "Basalt Vision Chat exceeds the UTF-8 JSON request size limit.")
+    return payload, attachments
 
 
 def validate_vision_chat(payload, images):
     """Check the full wire size using PNG lengths, before allocating Base64."""
-    _vision_payload(payload, images)
+    _chat_payload(payload, images)
 
 
 def prepare_chat(payload, images, max_text_body, check):
-    limit = MAX_VISION_BODY if images else max_text_body
-    if images:
-        payload, parts = _vision_payload(payload, images)
-        for part, image in zip(parts, images):
-            check()
-            part["image_url"]["url"] += base64.b64encode(image.png).decode("ascii")
-    else:
-        _chat_messages(payload)
+    payload, attachments = _chat_payload(payload, images)
+    limit = MAX_VISION_BODY if attachments else max_text_body
+    for url, png in attachments:
+        check()
+        url["url"] += base64.b64encode(png).decode("ascii")
     body = _json_body(payload)
     if len(body) > limit:
         raise BasaltError(ErrorCode.CONFIG, "Basalt request exceeds the size limit.")
     check()
-    return ChatBody(body, payload.get("model") if payload.get("stream") is False else None, bool(images))
+    seed = payload.get("seed")
+    return ChatBody(body, payload.get("model") if payload.get("stream") is False else None,
+                    bool(attachments), seed if type(seed) is int and 0 <= seed < 2**32 else None, len(attachments))
 
 
 # Basalt's response ID belongs to this connection. Its Monitor uses a

@@ -10,11 +10,12 @@ from dataclasses import dataclass, field
 from .config import ServerConfig, load_server_config
 from .generation import MAX_SEED, chat_result
 from .integration.http import BasaltClient, ChatAttempt, HTTPPolicy, PostRoute, ReadRoute, prepare_chat, validate_vision_chat
-from .integration.images import MAX_IMAGES
+from .integration.images import MAX_IMAGES, image_storage
 from .integration.memory import ManagedMemory
 from .integration.models import external_model_rows, input_modalities
 from .integration.observation import Observation, external_activity, observe
 from .integration.process import LOOPBACK, LaunchPlan, OwnedProcess, ProcessManager
+from .messages import history_images, validate_history
 from .types import BasaltError, ErrorCode, Mode, ModelPhase, ModelSpec, ModelState, Phase, RuntimeState
 
 _LOG = logging.getLogger(__name__)
@@ -397,6 +398,10 @@ class Runtime:
             epoch = self._stop_epoch
         interrupt()
         if batch:
+            vision = True
+            history = payload["messages"]
+            retained = history_images(validate_history(history)) if type(history) is tuple else ()
+            image_storage((*retained, *images))
             frames = [(payload | {"seed": (payload["seed"] + index) & MAX_SEED}, (image,))
                       for index, image in enumerate(images)]
             for frame_payload, frame_images in frames:
@@ -404,7 +409,8 @@ class Runtime:
                 validate_vision_chat(frame_payload, frame_images)
         else:
             request = prepare_chat(payload, images, self._timing.http.max_body, interrupt)
-        vision, greedy = bool(images), "thinking_temperature" in payload
+            vision = request.vision
+        greedy = "thinking_temperature" in payload
         until = time.monotonic() + self._timing.generate
         while not self._queue.acquire(timeout=0.1):
             interrupt()
@@ -511,6 +517,8 @@ class Runtime:
     def _chat(self, client, payload, check, *, attempt=None):
         start = time.monotonic()
         self._log_post(PostRoute.CHAT)
+        _LOG.info("Basalt chat input seq=%d seed=%s images=%d bytes=%d", self._post_sequence,
+                  payload.seed, payload.image_count, len(payload.body))
         code, result = client.post(PostRoute.CHAT, payload, start + self._timing.generate,
                                    check=check, attempt=attempt)
         _LOG.info("Basalt chat finish mode=%s http=%d elapsed_s=%.3f",

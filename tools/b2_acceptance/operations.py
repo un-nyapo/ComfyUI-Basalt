@@ -9,6 +9,8 @@ _POST = re.compile(r"\bBasalt POST seq=([1-9][0-9]{0,14}) mode=(managed|external
                    r"route=(/v1/chat/completions|/v1/load|/v1/unload|/wake|/sleep)$")
 _PATTERNS = {
     "post": _POST,
+    "chat_input": re.compile(r"\bBasalt chat input seq=([1-9]\d{0,14}) seed=(\d{1,10}|None) "
+                             r"images=(\d{1,2}) bytes=(\d{1,10})$"),
     "chat_finish": re.compile(r"\bBasalt chat finish mode=(managed|external) http=(\d{3}) elapsed_s=([\d.]+)$"),
     "control": re.compile(r"\bManaged Auto control route=(/wake|/sleep|/v1/load|/v1/unload) http=(\d{3})$"),
     "config": re.compile(r"\bManaged Auto configuration generation=(\d+) model_dev=(\d+) model_inode=(\d+) "

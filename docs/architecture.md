@@ -75,3 +75,7 @@ Managed dynamic は認証済みの登録状態、モデルの画像能力、`/he
 共通の Runtime 排他が、Managed の Load／Wake、直列 Chat、最終 GPU 返却を一つの論理実行として扱う。開始前に全フレームの PNG と各 Chat の JSON サイズを検証する。Base64 変換と実送信 JSON の生成は、各フレームを送る直前に行う。モデルと Profile の同一性はフレームごとの送信前と出力公開前に確認する。
 
 途中失敗や中断は後続 Chat を止め、Managed は既存の Auto 回復を行う。External は実送信 JSON を組み立てた後、各 Chat の直前に対象 ID・モデルの画像入力対応・Greedy の能力を読み取りで確認する。Chat の送信試行は確認を通過したフレームごとに保持し、送信後の障害をその試行の読み取り結果で診断する。全件成功と必要な資源返却を確認した時点で、Presentation が3出力を組み立てる。標準キャッシュと LIST mapping は ComfyUI が管理する。[B-3B の公開契約と検証](b-3b-batch.md)
+
+## B-3C の会話
+
+履歴値は不変のターンと PNG 参照のタプル。入力履歴から分岐して System、user、assistant を組み立てる。HTTP 層で各ターンの画像パートを順序どおりに展開し、履歴画像を含む JSON サイズを送信前に確認する。Batch は共通履歴の参照を共有し、フレームごとに末尾 user を組み立てる。実送信ボディは従来どおり一件ずつ生成する。全件成功と Managed の GPU 返却後に会話出力を返す。[上限と受入手順](b-3c-messages.md)

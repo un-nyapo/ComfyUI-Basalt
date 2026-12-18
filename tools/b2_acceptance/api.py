@@ -10,6 +10,13 @@ CHAT = "/v1/chat/completions"
 _LIMIT = 4 * 1024 * 1024
 
 
+def legacy_generate_outputs(schema):
+    """Accept B-2 schemas and schemas with compatible trailing outputs."""
+    return (bool(schema) and schema.get("output_name", [])[:2] == ["text", "reasoning"]
+            and schema.get("output", [])[:2] == ["STRING", "STRING"]
+            and schema.get("output_is_list", [])[:2] == [False, False])
+
+
 def call(port, path, data=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
     try:

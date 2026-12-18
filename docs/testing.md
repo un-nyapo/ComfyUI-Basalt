@@ -18,7 +18,7 @@ B-1のケースは[ロードマップ](roadmap.md#b-1-gpu不要の自動テス�
 | 工程 | 検証すること |
 | --- | --- |
 | B-2 | 探索ルート追加、サブフォルダ、重複名、ファイル・Profileの更新と欠落、実効値と優先順位、複数Loaderの独立性。設定一致の再利用と構成変更時の切替。既定のリクエスト形状、出力のキャッシュ、Managed Autoの完了時のSleep優先と安全な代替、解放未確認時のエラーと出力の抑止。 |
-| B-3 | Generate の Autogrow と一括 Chat、IMAGE の制限、対象モデルの能力。Batch Generate はフレーム別 Seed・標準 list・途中失敗と中断・Auto 返却。B-3C の Messages は履歴と System Prompt の合成を確認する。[B-3A 検証](b-3a-vision.md) · [B-3B 検証](b-3b-batch.md) |
+| B-3 | Generate の Autogrow と一括 Chat、IMAGE の制限、対象モデルの能力。Batch Generate はフレーム別 Seed・標準 list・途中失敗と中断・Auto 返却。Messages は履歴と System Prompt の合成、履歴画像の再送、分岐、External の送信前拒否と再実行を確認する。[B-3A](b-3a-vision.md) · [B-3B](b-3b-batch.md) · [B-3C と Gentoo 受入](b-3c-messages.md) |
 | B-4 | Sleep / Wake / Unload応答の全体・モデル別の差、busy、RAM不足、部分失敗、通信切断・期限超過後の再照会、解放未確認時のエラー、Externalの非干渉、Memory Controlとキャッシュの整合。 |
 | B-5以降 | 非対応の詳細設定と異常な応答、Thinking本文の分離・タグを含む正文、統計の欠損、Dynamic Comboの保存・再読込、明示設定がない場合の既定値維持、エンジン・ファイル・設定更新時のキャッシュを確認する。 |
 
