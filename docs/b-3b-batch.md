@@ -21,4 +21,4 @@ External では各フレームの Chat 直前に `/v1/models` で対象 ID の�
 
 - `python -B -m unittest discover -v` は Managed の GPU 準備・返却回数、Seed の折り返し、全件事前検証、途中失敗・中断・モデル変更・返却未確認を検証する。External は通常と Greedy の全フレームを試し、1件目の成功後に対象 ID、画像対応、または Greedy 対応が失われる各ケースで、2件目以降の Chat が0件となることを照合する。復旧後の再実行に加え、送信後の再確認が失敗した Chat のみに帰属することも確認する。
 - `python -B -m tests.upstream_cpu /path/to/ComfyUI` は 0.47.0／0.49.0 の実 API で、3出力の順序、外側 list、標準キャッシュ、失敗・中断・返却未確認で後続に出力が渡らないこと、復旧後の再実行を確認する。Playwright 環境の `--chromium /path/to/chromium` は Frontend の IMAGE 接続と保存・再読込も確認する。[上流の固定点と参照箇所](upstream-compatibility.md#b-3b-の固定版確認)
-- Gentoo の実 GPU とネイティブ Basalt では B-3C 統合後に試験し、画像ごとの認識内容、VRAM／RAM、GPU 返却と後続の処理を証跡で確認する。
+- B-3 の Gentoo 統合試験で各画像の認識、Seed の折り返し、バッチ単位の GPU 確保・返却、後続 GPU 処理を確認した。G15 は External fixture のサーバー側ルート証跡が保留。[Gentoo 証跡レビュー](b-3-gentoo-record.md)

@@ -1,13 +1,13 @@
 # Gentoo での B-3 正式受入
 
-状態は全項目 **未実施**。再レビューで承認された40桁の Bridge SHA を控えてから開始する。ドラフト PR の可変ブランチ名やローカル HEAD から受入 SHA を決めると、再レビューした実装と異なる版で試験するおそれがある。[ドラフト PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
+正式受入対象の Bridge SHA は `56f3d0433384285da8c44d6de4d5d8a27847c104`。G01〜G18 の返却証跡は別の記録で判定する。補足試験も同じ SHA のクリーンな worktree で実施する。[証跡レビュー](b-3-gentoo-record.md) · [ドラフト PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
 
 ## 1. 試験用のチェックアウトとデータ
 
 次の変数を既存のインストールと再レビュー結果に合わせる。通常環境の custom nodes、Profile、モデル、ポート、キャッシュには変更を加えず、試験専用の base directory を利用する。ComfyUI 用と Basalt 用の Python は既存の専用環境を使う。試験用ポートは既存サービスと重ならない値を選び、標準の直列実行で試験する。
 
 ```bash
-APPROVED_SHA='再レビューで承認された40桁のSHA'
+APPROVED_SHA='56f3d0433384285da8c44d6de4d5d8a27847c104'
 BRIDGE_SOURCE='/path/to/ComfyUI-Basalt'
 COMFY_ROOT='/path/to/ComfyUI'
 COMFY_PY='/path/to/ComfyUI/.venv/bin/python'
@@ -222,11 +222,11 @@ case_run G15-fixture-recover 3 --seeds 154,155,156 --image-counts 1,1,1
 
 ### G17 所有子を停止する
 
-通常停止はいつもの方法を試験ホストだけに適用する。CLI でバックグラウンド起動したホストの停止試験は、[B-1 の CLI SIGTERM／通常終了手順](b-1-server-management.md#起動状態終了) と同じく試験ホスト単体へ SIGTERM を用いる。直前の `snap` で確認した PID・起動時刻を再照合してから `kill -TERM "$HOST_PID"` を実行し、同じ起動シェルで `wait "$HOST_PID"` の結果を記録する。終了操作の間に PID が変わった場合は保留にする。稼働中ケースで API ごと停止した場合、送信ツールが終端を取れなければ `unverified` として記録する。終了後 snapshot で、記録したホストと Basalt 子孫の起動時刻・セッション・待受を照合する。
+通常停止はいつもの方法を試験ホストだけに適用する。CLI でバックグラウンド起動したホストの停止試験は、[B-1 の CLI SIGTERM／通常終了手順](b-1-server-management.md#起動状態終了) と同じく試験ホスト単体へ SIGTERM を用いる。直前の `snap` で確認した PID・起動時刻を再照合してから `kill -TERM "$HOST_PID"` を実行する。起動シェルで `if wait "$HOST_PID"; then exit_code=0; else exit_code=$?; fi` を実行し、その後 `printf 'Exit status: %s\n' "$exit_code"` を試験別の証跡ファイルへ記録する。`wait` 自体をパイプの中で実行すると別のシェルが子を待つため終了コードを取得できない。終了操作の間に PID が変わった場合は保留にする。稼働中ケースで API ごと停止した場合、送信ツールが終端を取れなければ `unverified` として記録する。終了後 snapshot で、記録したホストと Basalt 子孫の起動時刻・セッション・待受を照合する。
 
 ## 5. 結果の記入と返却
 
-[結果表](b-3-gentoo-results.tsv) を `$RUN/evidence` にコピーし、各行へ `PASS`／`FAIL`／`保留`／`未実施`、対応する証跡ファイル名、目視結果を記入する。承認 SHA、上流版、モデル名・版、変更した Profile の許可項目、GPU／RAM、OS、試験条件を同じディレクトリに記録する。認識に失敗した場合は対象の合成画像名と観察した誤りを記す。固定 CPU 回帰だけの項目や取得できなかった GPU 証跡は実機の PASS にしない。
+新しい試行では [結果表の列](b-3-gentoo-results.tsv) を使い、`$RUN/evidence` に試行専用の表を作る。各行に `PASS`／`FAIL`／`保留`／`未実施`、対応する証跡ファイル名、自動検証と目視結果を記入する。承認 SHA、上流版、モデル名・版、変更した Profile の許可項目、GPU／RAM、OS、試験条件を同じディレクトリに記録する。認識に失敗した場合は対象の合成画像名と観察した誤りを記す。固定 CPU 回帰だけの項目や取得できなかった GPU 証跡は実機の PASS にしない。
 
 返す範囲は記入済み結果表、試験条件、ツールが出力した JSON、共有可能な合成画像の結果・目視証跡、B-1／B-2 の別試験結果。通常の ComfyUI ログ、受入用設定、認証キー、`/history` のイベント全体は試験機に留める。証跡を整理してからアーカイブと SHA256 を作る。
 

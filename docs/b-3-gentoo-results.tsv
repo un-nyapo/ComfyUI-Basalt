@@ -1,19 +1,19 @@
-項目	状態	証跡ファイル	目視判定・観測した内容
-G01	未実施	-	-
-G02	未実施	-	-
-G03	未実施	-	-
-G04	未実施	-	-
-G05	未実施	-	-
-G06	未実施	-	-
-G07	未実施	-	-
-G08	未実施	-	-
-G09	未実施	-	-
-G10	未実施	-	-
-G11	未実施	-	-
-G12	未実施	-	-
-G13	未実施	-	-
-G14	未実施	-	-
-G15	未実施	-	-
-G16	未実施	-	-
-G17	未実施	-	-
-G18	未実施	-	-
+項目	状態	証跡ファイル	自動検証・独立照合	内容・目視・範囲
+G01	PASS	G01.json、outputs/G01-*.txt	成功、Chat 1、Seed 11、画像0、本文・reasoning の別ファイル	従来テキスト応答。旧ワークフローと出力0／1の接続はユーザー目視
+G02	PASS	G02.json、outputs/G02-*.txt	成功、Chat 1、Seed 21、画像1、本文・reasoning の別ファイル	保存本文で赤い正方形1個を確認
+G03	PASS	G03-*.json、outputs/G03-*.txt	履歴で画像1の成功3件（Seed 31／33／34）、off系の拒否3件（Chat 0）、auto→dynamic は同じPID・世代のWake	保存本文で青い円2個を確認。Profile off／dynamic と明示上書きの結果を照合
+G04	PASS	G04-off.json、G04-limit.json	Vision off は unsupported、17枚上限は config。ともに Chat 0、出力0	既知の非Vision専用モデルを使う追加ケースは実機未実施。不正テンソル・能力拒否は固定CPU回帰の範囲
+G05	PASS	G05.json、outputs/G05-*.txt	成功、Chat 1、Seed 51、画像2	異サイズ端子の試行。保存本文で赤い正方形→黄色い長方形を確認
+G06	PASS	G06.json、outputs/G06-*.txt	成功、Chat 1、Seed 61、画像3	2枚と1枚のバッチを展開。保存本文で赤1→青2→緑3を確認
+G07	PASS	G07.json、outputs/G07-*.txt	成功、Chat 3、Seed 4294967295／0／1、各画像1、本文とreasoning各3ファイル	保存本文3件がそれぞれ対応画像だけを認識
+G08	PASS	G08.json、outputs/G08-*.txt	標準外側listでChat 3、Seed各81、画像各1、保存各3件	保存本文の順は赤→青→緑。短いlistの末尾再利用は固定CPU回帰
+G09	PASS	G09.json、G09-role-collision.json、outputs/G09-*.txt	Chat 2、Seed 91／92、画像0。末尾user衝突は拒否、Chat 0、出力0	両回答でMINTを確認。System置換の対照は固定CPU回帰
+G10	PASS	G10.json、outputs/G10-*.txt	Chat 2、Seed 101／102、各画像1。第2試行の履歴画像再送を照合	初回は赤、第2回答が過去画像の1個を正答。画像端子なしは試験手順の構成
+G11	PASS	G11-follow.json、outputs/G11-follow-*.txt	Chat 6、Seed 111／112／113／114／114／114、各画像1、追問3件	各保存回答が例示と自画像だけを区別。reasoning非再送は固定CPU回帰
+G12	PASS	G12-*.json、outputs/G12-*.txt	下流変更のみはPOST 0。初回・Seed・画像・履歴変更は各Chat 1	G15の再実行で失敗結果の非採用を照合。実機の変更対照はこの範囲
+G13	PASS	G13.json、G13-before.json、G13-during.json、G13-after.json	Load 1→Chat 3→Sleep 1。Seed 131／132／133。GPU子14,476 MiB→対象compute行消失、返却確認1	PID・起動時刻・待受・GPU UUIDとRAM前中後を照合
+G14	PASS	G14*.json、outputs/G14-text_*.txt、outputs/G14-gpu_*.png	Chat 1、Seed 141、GPU子14,528 MiB→対象compute行消失。同じComfyUIで後続ジョブ成功・Chat 0、PNG 512×512	保存本文で緑の三角形3個。SD1.5使用はユーザー報告
+G15	保留	G15.json、G15-recover.json、G15-fixture.json、G15-fixture-recover.json	Managedは第2Chat中断・出力0・GPU返却・再実行3件。CPU fixtureは第2Chatでinvalid_utf8、該当Request ID、出力0、Bridge制御POST 0、再実行3件	当該fixtureのサーバー側ルート一覧のみ未取得。固定CPU回帰は状態照会・制御POST 0を確認済み
+G16	PASS	G16.json、G16-retry.json、G16-external-*.txt、outputs/G16-*.txt	初回HTTP 400、POST 0。再試行はChat 3、Seed 161／162／163、制御POST 0。外部PID 45460・loaded・health okを前後で照合	保存本文3件の認識を確認。初回の0600権限不備はユーザー報告
+G17	PASS	G17-*.json、G17-*-exit.txt	アイドル・処理中とも前後snapshotで所有PID群・待受・compute残留0。処理中はChat 1、Seed 172、終了コード143	処理中のAPIは意図的ホスト停止でunverified。アイドルの127はwait採取エラーでホスト終了コード未取得。ソケット未使用
+G18	PASS	G18.json、outputs/G18-text_*.txt、GUIユーザー報告	成功、Chat 1、Seed 181、画像1。保存本文で黄色い長方形1個	GUIユーザー目視14/14 PASS。保存済みGUI／API JSONは添付外

@@ -1,6 +1,6 @@
 # B-3C 会話履歴と Gentoo 受入
 
-B-3B-R01 の承認 HEAD は `3c717cd7958dc1d88d62b9060cd98788892c099b`。B-3C の段階レビューを経てから Gentoo 統合受入を実施する。[ドラフト PR](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
+B-3B-R01 の承認 HEAD は `3c717cd7958dc1d88d62b9060cd98788892c099b`。B-3C-R01 は再レビューで PASS、B-3C は工程承認済み。Gentoo 統合受入の試験対象は `56f3d0433384285da8c44d6de4d5d8a27847c104`。[ドラフト PR](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
 
 ## 会話を組み立てる
 
@@ -26,4 +26,4 @@ B-3B-R01 の承認 HEAD は `3c717cd7958dc1d88d62b9060cd98788892c099b`。B-3C �
 
 ## Gentoo 統合受入
 
-[Gentoo 正式受入手順](b-3-gentoo.md) で、再レビュー承認 SHA の固定から G01〜G18 の実行、所有 PID と GPU の証跡、結果返却までを確認する。
+証跡レビューは G01〜G18 のうち17件 PASS、G15 の External fixture 側ルート証跡のみ保留とした。GUI はユーザー目視14件が PASS。[証跡レビュー](b-3-gentoo-record.md) · [Gentoo 正式受入手順](b-3-gentoo.md)

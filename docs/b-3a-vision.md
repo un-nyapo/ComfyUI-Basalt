@@ -30,6 +30,6 @@ RGB の浮動小数テンソル `[B,H,W,3]` を受け取り、各値が有限か
 - ComfyUI は 0.47.0／0.49.0、Frontend は 1.61.13／1.61.21。CPU では旧API、単一・複数端子、異解像度、B 軸順、外側 list と短い list の末尾再利用、Seed、標準キャッシュ、構成による画像拒否を試験する。Fixture は合成画像の PNG ダイジェストで順序を照合する。
 - Basalt 0.7.3／0.8.0 の固定版で `python -B -m tests.upstream_basalt /path/to/basalt`。実上流のアダプターが画像パートの順序を保つこと、テキスト専用 mock が画像能力を広告しないときに Bridge が送信前に拒否することを確認する。[固定 SHA と参照箇所](upstream-compatibility.md#b-3a-の固定版確認)
 
-## Gentoo 実機受入で確認する項目
+## Gentoo 実機での確認範囲
 
-正式な受入手順と採取ツールは B-3C で確定する。B-3A に関わる実機項目は旧テキスト経路、単一画像と複数画像の内容認識、モデル別 Vision 能力と Context、Auto の構成切替と所有子の回収、推論前後の VRAM／RAM、後続 GPU 処理、External の非干渉。比較には色・形・個数が明確に異なる合成画像を使い、1 Chat に含まれる全画像を回答から識別できるかを確認する。対象 SHA、上流とモデルの版、画像数とサイズ、Chat 回数と Seed、構成と返却、失敗の種別を記録する。
+B-3 の Gentoo 統合試験で旧テキスト経路、単一・複数画像の認識、Vision の自動選択と明示変更、画像枚数上限、GPU 返却と後続 GPU 処理、External の非干渉を確認した。既知の非 Vision 専用モデルによる能力拒否は固定 CPU 回帰の範囲。[Gentoo 証跡レビュー](b-3-gentoo-record.md)
