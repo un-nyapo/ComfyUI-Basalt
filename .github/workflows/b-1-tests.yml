@@ -44,7 +44,10 @@ jobs:
           persist-credentials: false
       - run: python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio
       - run: python -m pip install -r upstream-comfy/requirements.txt
-      - run: python -B -m tests.upstream_cpu upstream-comfy
+      - run: |
+          git worktree add --detach "$RUNNER_TEMP/bridge-acceptance" HEAD
+          cd "$RUNNER_TEMP/bridge-acceptance"
+          python -B -m tests.upstream_cpu "$GITHUB_WORKSPACE/upstream-comfy"
 
   basalt-mock:
     name: Basalt mock / ${{ matrix.version }}
