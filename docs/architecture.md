@@ -69,3 +69,9 @@ Loader は標準ルートから解決し、モデルのファイル識別情報�
 Presentation は V3 Autogrow の型付きリンクを受け、Integration が端子番号、B 軸の順で検証・変換する。HTTP 層で画像パートを組み立て、JSON の実送信バイト列を GPU 操作の前に確定する。Managed は実効 Vision を LaunchPlan の設定と再利用判定に含める。Auto の off／dynamic は画像リンクと祖先の標準キャッシュ署名に対応し、Loader の fingerprint は Profile、実体、設定を含む。External は毎回対象モデル行の画像能力を確認する。
 
 Managed dynamic は認証済みの登録状態、モデルの画像能力、`/health` の画像有効状態を照合してから Load／Wake へ進む。推論の前後は所有プロセス群の GPU 計測を行い、既存の Auto 返却確認を通過してから結果を公開する。External の送信後障害では既存の読み取りによる再確認経路を使う。[上限・検証範囲](b-3a-vision.md)
+
+## B-3B のバッチトランザクション
+
+共通の Runtime 排他が、Managed の Load／Wake、直列 Chat、最終 GPU 返却を一つの論理実行として扱う。開始前に全フレームの PNG と各 Chat の JSON サイズを検証する。Base64 変換と実送信 JSON の生成は、各フレームを送る直前に行う。モデルと Profile の同一性はフレームごとの送信前と出力公開前に確認する。
+
+途中失敗や中断は後続 Chat を止め、Managed は既存の Auto 回復を行う。External の読み取り再確認は、途中で失敗した個別 Chat の送信試行を使う。全件成功と必要な資源返却を確認した時点で、Presentation が3出力を組み立てる。標準キャッシュと LIST mapping は ComfyUI が管理する。[B-3B の公開契約と検証](b-3b-batch.md)

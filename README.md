@@ -4,7 +4,9 @@ BasaltをComfyUIの外部推論エンジンとして利用するカスタムノ�
 
 **B-2 は Gentoo 実機で正式受入済みです。** G01〜G14 は累積で全件 PASS。Basalt Model Loader と Basalt Generate で基本テキスト推論を行います。Managed は独立 Basalt の遅延起動と Auto GPU 返却、External は既設 Basalt への読み取りとユーザーが要求した推論を備えます。[B-2 正式受入記録](docs/b-2-acceptance-record.md) · [PR #3](https://github.com/un-nyapo/ComfyUI-Basalt/pull/3)
 
-**B-3A はレビュー段階です。** Basalt Generate の `image_1` 以降に画像を接続すると、全端子の全フレームを一つのリクエストで処理します。Managed の Loader では `vision` の既定値 `auto` が Profile と画像の有無から起動構成を選びます。実画像の認識と Vision 後の GPU 返却は Gentoo 受入で確認します。[B-3A の利用条件と検証](docs/b-3a-vision.md)
+**B-3A の段階レビューは合格しました。** Basalt Generate の `image_1` 以降に画像を接続すると、全端子の全フレームを一つのリクエストで処理します。Managed の Loader では `vision` の既定値 `auto` が Profile と画像の有無から起動構成を選びます。[B-3A の利用条件と検証](docs/b-3a-vision.md)
+
+**B-3B はレビュー段階です。** 画像ごとに独立したキャプションや分類結果が必要な場合は、Basalt Batch Generate の `images` に IMAGE バッチを接続します。フレーム順に生成し、出力を標準 list で返します。Gentoo の正式受入は B-3C までの統合後に行います。[B-3B の使い方と検証](docs/b-3b-batch.md)
 
 B-1 のサーバー管理・終了回収は正式受入済みです。2026-12-16 の Gentoo で G01〜G10 がすべて PASS し、PR #2 で `main` に反映されました。[正式受入記録](docs/b-1-server-management.md#b-1-正式受入記録)
 

@@ -1,0 +1,22 @@
+# B-3B Basalt Batch Generate
+
+B-3A 段階レビュー対象 `535dd87f6d3e0047919bd4381246ba4858634e08` を基準とする。[B-3 のドラフト PR](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
+
+## 使い方
+
+- `BasaltBatchGenerate` は必須の `images` に1つの IMAGE バッチを受け取る。モデル、Prompt、System Prompt、Max Tokens、Sampling、Seed の設定は Generate と共通。1〜16枚をフレーム順に独立した Chat へ送る。同一の画像や同一回答も各フレームに対応して残す。
+- 基準 Seed が `4294967295` の3枚バッチは、`4294967295`、`0`、`1` の順に実行する。標準 Seed ウィジェットで基準を1ずつ変える場合、実行間で一部のフレーム Seed が重なる。
+- 出力は `text`、`reasoning`、`messages` の順。同じインデックスが同じ画像を指す。1枚でも各出力は1要素の標準 list。各 `messages` は任意の System、対応する画像と Prompt を持つ user、応答本文だけを持つ assistant からなる不変の値。履歴入力と会話継続は B-3C で統合する。
+- 外側の ComfyUI list は標準 mapping に従う。例えば2枚バッチと1枚バッチの list なら結果は先の2枚、後の1枚の順に連結され、Seed はバッチごとに基準値から始まる。Managed の GPU 確保・返却はそれぞれの論理実行に対して行う。
+
+## 制限と失敗時の扱い
+
+画像の検証・PNG 変換・保持上限は B-3A と共通。最大16枚、16,777,216 pixels／32 MiB PNG（1枚）、67,108,864 pixels／64 MiB PNG（合計）。1 Chat は1枚で、実 UTF-8 JSON は64 MiBまで、応答は既存の2 MiBまで。各バッチが保持する回答本文と reasoning は最大16応答、応答の通信量にして最大32 MiBから得られる範囲。会話出力は既存の PNG・プロンプト・応答本文を共有する。[B-3A の画像上限](b-3a-vision.md#画像と通信の上限)
+
+全 Chat の送信サイズを先に検証し、実送信 JSON は1件ずつ組み立てる。Managed Auto はフレーム間でモデルを保持し、全件成功と最終 GPU 返却を確認してから全出力を返す。失敗・中断が発生した時点で後続 Chat を止め、自動再送を行わず既存の回復経路を使う。External は失敗した Chat の応答識別子と読み取り結果を照合する。全件公開の単位は各論理実行で、外側 list の実行と出力連結は ComfyUI の標準動作に従う。
+
+## 検証
+
+- `python -B -m unittest discover -v` は Managed の GPU 準備・返却回数、Seed の折り返し、全件事前検証、途中失敗・中断・モデル変更・返却未確認を検証する。External では失敗した Chat のみに再確認が帰属することを照合する。
+- `python -B -m tests.upstream_cpu /path/to/ComfyUI` は 0.47.0／0.49.0 の実 API で、3出力の順序、外側 list、標準キャッシュ、失敗・中断・返却未確認で後続に出力が渡らないこと、復旧後の再実行を確認する。Playwright 環境の `--chromium /path/to/chromium` は Frontend の IMAGE 接続と保存・再読込も確認する。[上流の固定点と参照箇所](upstream-compatibility.md#b-3b-の固定版確認)
+- Gentoo の実 GPU とネイティブ Basalt では B-3C 統合後に試験し、画像ごとの認識内容、VRAM／RAM、GPU 返却と後続の処理を証跡で確認する。

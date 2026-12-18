@@ -98,6 +98,7 @@ for _ in range(300):
     phase = "unloaded"
     hold_gpu = False
     lost_chat = False
+    chat_count = 0
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -148,7 +149,7 @@ for _ in range(300):
             self.reply(code, body)
 
         def do_POST(self):
-            nonlocal phase, hold_gpu, lost_chat
+            nonlocal phase, hold_gpu, lost_chat, chat_count
             if not behavior.startswith("b2_"):
                 return self.reply(405, {})
             if self.headers.get("Authorization") != "Bearer " + token:
@@ -192,6 +193,9 @@ for _ in range(300):
                     hold_gpu = True
                 return self.reply(200, {"status": "unloaded"})
             if self.path == "/v1/chat/completions" and phase == "loaded":
+                chat_count += 1
+                if behavior == "b2_batch_fail_second" and chat_count == 2:
+                    return self.reply(400, {"error": {"message": "synthetic refusal"}})
                 once = Path("chat_disconnected")
                 if behavior in ("b2_disconnect", "b2_disconnect_busy") or (
                     behavior == "b2_disconnect_once" and not once.exists()
@@ -200,8 +204,16 @@ for _ in range(300):
                     lost_chat = behavior == "b2_disconnect_busy"
                     self.connection.shutdown(socket.SHUT_RDWR)
                     return
-                if behavior == "b2_pending":
+                if behavior == "b2_pending" or (behavior == "b2_batch_hold_second" and chat_count == 2):
                     time.sleep(1.4)
+                if behavior.startswith("b2_batch"):
+                    seed = payload["seed"]
+                    return self.reply(200, {"object": "chat.completion", "id": f"batch-{chat_count}",
+                                           "model": model, "choices": [{
+                                               "index": 0, "finish_reason": "length" if seed == 0 else "stop",
+                                               "message": {"role": "assistant", "content": f"frame {seed}",
+                                                           "reasoning_content": f"thought {seed}"},
+                                           }]})
                 return self.reply(200, {"object": "chat.completion", "id": "chatcmpl-mock",
                                        "model": "different" if behavior == "b2_wrong_model" else model,
                                        "choices": [{"index": 0, "finish_reason": "stop",

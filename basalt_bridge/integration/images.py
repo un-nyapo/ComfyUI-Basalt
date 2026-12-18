@@ -38,7 +38,14 @@ def encode_images(inputs, check):
         return ()
     if not isinstance(inputs, dict) or inputs.keys() - set(IMAGE_NAMES):
         raise BasaltError(ErrorCode.CONFIG, "Connect IMAGE tensors to Basalt's image_1 through image_16 inputs.")
-    batches = [inputs[name] for name in IMAGE_NAMES if name in inputs]
+    return _encode_batches([inputs[name] for name in IMAGE_NAMES if name in inputs], check)
+
+
+def encode_batch(images, check):
+    return _encode_batches((images,), check)
+
+
+def _encode_batches(batches, check):
     if not batches:
         return ()
 

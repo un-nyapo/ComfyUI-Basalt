@@ -59,6 +59,26 @@ def run_frontend(port, chromium):
             await tick()
             check(ports().length === 2, 'Disconnecting the second image should shrink the slots')
             check(!('images.image_2' in await serialized()), 'Disconnected image should be omitted from API')
+
+            const batch = LiteGraph.createNode('BasaltBatchGenerate')
+            const sink = LiteGraph.createNode('B3CpuBatchSink')
+            app.graph.add(batch)
+            app.graph.add(sink)
+            node('BasaltModelLoader').connect(0, batch, batch.findInputSlot('model'))
+            app.graph.getNodeById(source.id).connect(0, batch, batch.findInputSlot('images'))
+            check(batch.inputs.filter(slot => slot.type === 'IMAGE').map(slot => slot.name).join() === 'images',
+                'Batch Generate should expose a single IMAGE input')
+            check(batch.outputs.map(port => port.type).join() === 'STRING,STRING,BASALT_MESSAGES',
+                'Batch output types should match text, reasoning and messages')
+            check(batch.widgets.find(w => w.name === 'seed')?.value === 0, 'Batch Seed should start at zero')
+            batch.outputs.forEach((_, index) => batch.connect(index, sink, index))
+            const savedBatch = JSON.parse(JSON.stringify(app.graph.serialize()))
+            await app.loadGraphData(savedBatch)
+            await tick()
+            const batchPrompt = Object.values((await app.graphToPrompt()).output)
+                .find(n => n.class_type === 'BasaltBatchGenerate').inputs
+            check(batchPrompt.images?.[0] === String(source.id), 'Batch IMAGE link should survive save and reload')
+            check(batchPrompt.seed === 0, 'The serialized Batch Seed should stay fixed at zero')
         }""", legacy)
         browser.close()
-    print("Frontend legacy workflow, Autogrow connect/disconnect, save/reload and API export passed")
+    print("Frontend legacy workflow, Autogrow and Batch ports, save/reload and API export passed")

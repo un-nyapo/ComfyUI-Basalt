@@ -19,7 +19,9 @@ from tools.b2_acceptance import api
 from .support import ROOT, Installation, write_json
 
 _MEM_STUB = '''
+import hashlib
 import importlib
+from pathlib import Path
 import nodes
 from server import PromptServer
 
@@ -42,17 +44,45 @@ class VisionFixture:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"fixture": (["pair", "blue", "outer"],)}}
+        return {"required": {"fixture": (["pair", "blue", "outer", "triple", "empty"],)}}
 
     def execute(self, fixture):
         import torch
 
         pair = torch.tensor([[1., 0., 0.], [0., 1., 0.]])[:, None, None, :].expand(-1, 2, 3, -1)
         blue = torch.tensor([0., 0., 1.]).expand(1, 4, 1, 3)
-        return ({"pair": [pair], "blue": [blue], "outer": [pair, blue]}[fixture],)
+        triple = torch.cat([pair, blue[0, :1].expand(1, 2, 3, 3)])
+        return ({"pair": [pair], "blue": [blue], "outer": [pair, blue],
+                 "triple": [triple], "empty": [pair[:0]]}[fixture],)
+
+class BatchSink:
+    OUTPUT_NODE = True
+    INPUT_IS_LIST = True
+    RETURN_TYPES = ()
+    FUNCTION = "execute"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"text": ("STRING",), "reasoning": ("STRING",), "messages": ("BASALT_MESSAGES",),
+                             "label": ("STRING",)}}
+
+    def execute(self, text, reasoning, messages, label):
+        rows = []
+        for answer, thought, turns in zip(text, reasoning, messages, strict=True):
+            assert isinstance(turns, tuple)
+            assert [turn.role for turn in turns] == ["system", "user", "assistant"]
+            assert turns[0].text == "synthetic system"
+            assert turns[1].text == "synthetic user"
+            assert turns[2].text == answer and not turns[2].images
+            image, = turns[1].images
+            rows.append([answer, thought, hashlib.sha256(image.png).hexdigest()])
+        return {"ui": {"rows": rows}, "result": ()}
 
 class Memory:
     wake_mib = None
+
+    def __init__(self, root):
+        self.root = Path(root)
 
     def used(self, pid):
         return 1024
@@ -64,17 +94,17 @@ class Memory:
         return True
 
     def released(self, pid, deadline):
-        return True
+        return not (self.root / "hold_gpu_return").exists()
 
 def install_adapter(data):
     generator = nodes.NODE_CLASS_MAPPINGS["BasaltGenerate"]
     package = generator.__module__.rsplit(".", 1)[0]
     runtime = importlib.import_module(package + ".runtime").get_runtime()
-    runtime._memory_factory = lambda *args: Memory()
+    runtime._memory_factory = lambda *args: Memory(runtime.config.basalt_root)
     return data
 
 PromptServer.instance.add_on_prompt_handler(install_adapter)
-NODE_CLASS_MAPPINGS = {"B2CpuNoiseSink": NoiseSink, "B3CpuVisionFixture": VisionFixture}
+NODE_CLASS_MAPPINGS = {"B2CpuNoiseSink": NoiseSink, "B3CpuVisionFixture": VisionFixture, "B3CpuBatchSink": BatchSink}
 '''
 
 
@@ -126,6 +156,12 @@ def run(comfy, directory, chromium=None):
         assert [item["key"] for item in schema["sampling_mode"][1]["options"]] == ["model_default", "custom", "greedy"]
         assert generate["output_name"] == ["text", "reasoning"]
         assert generate["output_is_list"] == [False, False]
+        batch = call("/object_info/BasaltBatchGenerate")[1]["BasaltBatchGenerate"]
+        assert batch["input"]["required"]["images"][0] == "IMAGE"
+        assert {name: spec for name, spec in batch["input"]["required"].items() if name != "images"} == schema
+        assert batch["output_name"] == ["text", "reasoning", "messages"]
+        assert batch["output"] == ["STRING", "STRING", "BASALT_MESSAGES"] and batch["output_is_list"] == [True] * 3
+        assert batch["is_input_list"] is False
         vision_schema = loader["input"]["optional"]["vision"][1]
         assert vision_schema["options"] == ["auto", "off", "dynamic"] and vision_schema["default"] == "auto"
         assert generate["input"]["optional"]["images"][1]["template"]["min"] == 0
@@ -196,8 +232,11 @@ def run(comfy, directory, chromium=None):
         assert profile.read_bytes() == profile_bytes
         assert "2" not in submit(workflow)["cached_nodes"]
         assert chat_count() == 6 and len(installation.starts()) == 1
-        subprocess.run([sys.executable, "-B", "-m", "basalt_bridge.testing", "send", "stop"], cwd=ROOT, env=env,
-                       check=True, stdout=subprocess.DEVNULL, timeout=15)
+        def stop():
+            subprocess.run([sys.executable, "-B", "-m", "basalt_bridge.testing", "send", "stop"], cwd=ROOT, env=env,
+                           check=True, stdout=subprocess.DEVNULL, timeout=15)
+
+        stop()
         assert "2" in submit(workflow)["cached_nodes"]
         assert chat_count() == 6 and len(installation.starts()) == 1
         replacement = install_dir / "replacement.basalt"
@@ -206,11 +245,12 @@ def run(comfy, directory, chromium=None):
         assert "2" not in submit(workflow)["cached_nodes"]
         assert chat_count() == 7 and len(installation.starts()) == 2
         run_vision(call, submit, install_dir)
+        run_batch(call, stop, installation)
         count = chat_count()
         model.unlink()
         assert api.enqueue(call, workflow)[0] == 400
         assert chat_count() == count
-        print("V3 schemas, legacy API, validation, standard cache and Vision Autogrow/LIST passed")
+        print("V3 schemas, legacy API, standard cache, Vision Autogrow and Batch LIST/atomic results passed")
     except Exception:
         print(log.read_text()[-12000:], file=sys.stderr)
         raise
@@ -285,6 +325,124 @@ def run_vision(call, submit, install_dir):
     assert errors[0]["current_inputs"]["prompt"] == ["synthetic visibility marker"]
     assert "data:image/png;base64" not in json.dumps(errors)
     assert len(requests()) == first + 5
+
+
+def run_batch(call, stop, installation):
+    from basalt_bridge.generation import MAX_SEED
+    from basalt_bridge.integration.images import encode_batch
+    from tests.vision_cpu import frame_batch
+
+    stop()
+    installation.behavior("b2_batch")
+
+    def graph(fixture, seed=MAX_SEED):
+        legacy = api.graph("test.basalt", profile="test.json", seed=seed, prompt="synthetic user")
+        legacy["2"]["class_type"] = "BasaltBatchGenerate"
+        legacy["2"]["inputs"].update(images=["5", 0], system_prompt="synthetic system")
+        return {key: legacy[key] for key in ("1", "2")} | {
+            "3": {"class_type": "B3CpuBatchSink", "inputs": {
+                "text": ["2", 0], "reasoning": ["2", 1], "messages": ["2", 2], "label": "batch"}},
+            "5": {"class_type": "B3CpuVisionFixture", "inputs": {"fixture": fixture}},
+        }
+
+    def run_prompt(workflow, success=True):
+        status, job = api.enqueue(call, workflow)
+        assert status == 200 and job, status
+        entry = api.history(call, job, time.monotonic() + 20)
+        outcome = api.result(entry)
+        assert outcome["success"] == success, outcome
+        return entry["outputs"].get("3", {}).get("rows"), outcome["cached_nodes"]
+
+    def operations():
+        return [json.loads(line) for line in (installation.root / "operations").read_text().splitlines()]
+
+    def assert_batch(log, pre, seeds, pngs):
+        assert [route for route, _ in log] == [pre, *([api.CHAT] * len(seeds)), "/sleep"]
+        for (_, chat), seed, png in zip(log[1:-1], seeds, pngs, strict=True):
+            assert chat["seed"] == seed
+            system, user = chat["messages"]
+            assert system == {"role": "system"} and user["role"] == "user"
+            assert user["content"] == [{"prefix": "data:image/png;base64", "sha256": png}, {"type": "text"}]
+
+    def pngs(colors, height, width):
+        return [hashlib.sha256(image.png).hexdigest()
+                for image in encode_batch(frame_batch(colors, height, width), lambda: None)]
+
+    def rows(seeds, images):
+        return [[f"frame {seed}", f"thought {seed}", image] for seed, image in zip(seeds, images, strict=True)]
+
+    red, green, blue = (1, 0, 0), (0, 1, 0), (0, 0, 1)
+    pair = pngs([red, green], 2, 3)
+    single = pngs([blue], 4, 1)
+    beginning = len(operations())
+    outer = graph("outer")
+    assert run_prompt(outer)[0] == rows([MAX_SEED, 0, MAX_SEED], pair + single)
+    log = operations()[beginning:]
+    assert_batch(log[:4], "/v1/load", [MAX_SEED, 0], pair)
+    assert_batch(log[4:], "/wake", [MAX_SEED], single)
+    outer["3"]["inputs"]["label"] = "downstream change"
+    cached_rows, cached = run_prompt(outer)
+    assert "2" in cached and cached_rows == rows([MAX_SEED, 0, MAX_SEED], pair + single)
+    assert operations()[beginning:] == log
+    changed = graph("blue", seed=8)
+    assert run_prompt(changed)[0] == rows([8], single)
+    assert_batch(operations()[beginning + len(log):], "/wake", [8], single)
+
+    length = len(operations())
+    for field, value in (("seed", True), ("images", {"url": "fixture"}), ("images", None)):
+        invalid = graph("pair")
+        if value is None:
+            del invalid["2"]["inputs"][field]
+        else:
+            invalid["2"]["inputs"][field] = value
+        assert api.enqueue(call, invalid)[0] == 400
+    for obsolete in ("image_batch_mode", "num_generations", "images.image_1"):
+        invalid = graph("pair")
+        invalid["2"]["inputs"][obsolete] = "fixture"
+        assert run_prompt(invalid, success=False)[0] is None
+    assert run_prompt(graph("empty"), success=False)[0] is None
+    assert len(operations()) == length
+
+    stop()
+    installation.behavior("b2_batch_fail_second")
+    failing = graph("triple", seed=12)
+    assert run_prompt(failing, success=False)[0] is None
+    assert [route for route, _ in operations()[length:]] == ["/v1/load", api.CHAT, api.CHAT, "/sleep"]
+    triple = pngs([red, green, blue], 2, 3)
+    recovered, cached = run_prompt(failing)
+    assert "2" not in cached and recovered == rows([12, 13, 14], triple)
+    assert_batch(operations()[length + 4:], "/wake", [12, 13, 14], triple)
+
+    stop()
+    installation.behavior("b2_batch_hold_second")
+    interrupted = graph("triple", seed=21)
+    length = len(operations())
+    status, job = api.enqueue(call, interrupted)
+    assert status == 200 and job
+    assert linux.wait_for(lambda: sum(route == api.CHAT for route, _ in operations()[length:]) == 2, 10)
+    assert call("/interrupt", {"prompt_id": job})[0] == 200
+    entry = api.history(call, job, time.monotonic() + 25)
+    assert api.result(entry)["interrupted"]
+    assert "3" not in entry["outputs"]
+    assert sum(route == api.CHAT for route, _ in operations()[length:]) == 2
+
+    # Stub GPU telemetry to exercise failure after all successful replies.
+    stop()
+    installation.behavior("b2_batch")
+    hold = installation.root / "hold_gpu_return"
+    hold.touch()
+    unverified = graph("triple", seed=30)
+    length = len(operations())
+    try:
+        assert run_prompt(unverified, success=False)[0] is None
+        assert sum(route == api.CHAT for route, _ in operations()[length:]) == 3
+        assert run_prompt(unverified, success=False)[0] is None
+        assert sum(route == api.CHAT for route, _ in operations()[length:]) == 3
+    finally:
+        hold.unlink()
+        stop()
+    recovered, cached = run_prompt(unverified)
+    assert "2" not in cached and recovered == rows([30, 31, 32], triple)
 
 
 def real_interrupt_exception(comfy):

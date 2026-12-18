@@ -58,33 +58,49 @@ class ChatBody:
     body: bytes = field(repr=False)
     model: str | None
     vision: bool
-    greedy: bool
 
 
-def prepare_chat(payload, images, max_text_body, check):
+def _chat_messages(payload):
     messages = payload["messages"]
     if any(not isinstance(message["content"], str) for message in messages):
         raise BasaltError(ErrorCode.CONFIG, "Basalt image parts must come from IMAGE inputs.")
+    return messages
+
+
+def _vision_payload(payload, images):
+    messages = _chat_messages(payload)
+    if len(images) > MAX_IMAGES:
+        raise BasaltError(ErrorCode.CONFIG, "A Basalt Chat accepts at most 16 images.")
+    parts = [{"type": "image_url", "image_url": {"url": _PNG_URL}} for _ in images]
+    if messages[-1]["content"]:
+        parts.append({"type": "text", "text": messages[-1]["content"]})
+    payload = payload | {"messages": [*messages[:-1], {"role": "user", "content": parts}]}
+    # Base64 uses ASCII characters that require no JSON escaping.
+    size = len(_json_body(payload)) + sum(4 * ((len(image.png) + 2) // 3) for image in images)
+    if size > MAX_VISION_BODY:
+        raise BasaltError(ErrorCode.CONFIG, "Basalt Vision Chat exceeds the UTF-8 JSON request size limit.")
+    return payload, parts
+
+
+def validate_vision_chat(payload, images):
+    """Check the full wire size using PNG lengths, before allocating Base64."""
+    _vision_payload(payload, images)
+
+
+def prepare_chat(payload, images, max_text_body, check):
     limit = MAX_VISION_BODY if images else max_text_body
     if images:
-        if len(images) > MAX_IMAGES:
-            raise BasaltError(ErrorCode.CONFIG, "A Basalt Chat accepts at most 16 images.")
-        parts = [{"type": "image_url", "image_url": {"url": _PNG_URL}} for _ in images]
-        if messages[-1]["content"]:
-            parts.append({"type": "text", "text": messages[-1]["content"]})
-        payload = payload | {"messages": [*messages[:-1], {"role": "user", "content": parts}]}
-        # Base64 uses ASCII characters that require no JSON escaping.
-        if len(_json_body(payload)) + sum(4 * ((len(image.png) + 2) // 3) for image in images) > limit:
-            raise BasaltError(ErrorCode.CONFIG, "Basalt Vision Chat exceeds the UTF-8 JSON request size limit.")
+        payload, parts = _vision_payload(payload, images)
         for part, image in zip(parts, images):
             check()
             part["image_url"]["url"] += base64.b64encode(image.png).decode("ascii")
+    else:
+        _chat_messages(payload)
     body = _json_body(payload)
     if len(body) > limit:
         raise BasaltError(ErrorCode.CONFIG, "Basalt request exceeds the size limit.")
     check()
-    return ChatBody(body, payload.get("model") if payload.get("stream") is False else None,
-                    bool(images), "thinking_temperature" in payload)
+    return ChatBody(body, payload.get("model") if payload.get("stream") is False else None, bool(images))
 
 
 # Basalt's response ID belongs to this connection. Its Monitor uses a
