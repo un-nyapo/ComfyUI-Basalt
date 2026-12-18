@@ -13,7 +13,7 @@ G11	PASS	G11-follow.json、outputs/G11-follow-*.txt	Chat 6、Seed 111／112／11
 G12	PASS	G12-*.json、outputs/G12-*.txt	下流変更のみはPOST 0。初回・Seed・画像・履歴変更は各Chat 1	G15の再実行で失敗結果の非採用を照合。実機の変更対照はこの範囲
 G13	PASS	G13.json、G13-before.json、G13-during.json、G13-after.json	Load 1→Chat 3→Sleep 1。Seed 131／132／133。GPU子14,476 MiB→対象compute行消失、返却確認1	PID・起動時刻・待受・GPU UUIDとRAM前中後を照合
 G14	PASS	G14*.json、outputs/G14-text_*.txt、outputs/G14-gpu_*.png	Chat 1、Seed 141、GPU子14,528 MiB→対象compute行消失。同じComfyUIで後続ジョブ成功・Chat 0、PNG 512×512	保存本文で緑の三角形3個。SD1.5使用はユーザー報告
-G15	保留	G15.json、G15-recover.json、G15-fixture.json、G15-fixture-recover.json	Managedは第2Chat中断・出力0・GPU返却・再実行3件。CPU fixtureは第2Chatでinvalid_utf8、該当Request ID、出力0、Bridge制御POST 0、再実行3件	当該fixtureのサーバー側ルート一覧のみ未取得。固定CPU回帰は状態照会・制御POST 0を確認済み
+G15	PASS	G15.json、G15-recover.json、G15-fixture.json、G15-fixture-recover.json、G15-fixture-final.json、G15-fixture-final-routes.txt	Managedは第2Chat中断・出力0・GPU返却・再実行3件。最終補足はChat POST 2件、第2Chat直後のGET /v1/status 1件、その他のPOST 0件、第2Request ID一致、invalid_response・invalid_utf8・出力0、自動検証6/6	初回のサーバー側ルート一覧は未取得。保留解除の補足はCPU fixture失敗1回のみ。再実行3件成功とGPU返却は初回返却の証跡
 G16	PASS	G16.json、G16-retry.json、G16-external-*.txt、outputs/G16-*.txt	初回HTTP 400、POST 0。再試行はChat 3、Seed 161／162／163、制御POST 0。外部PID 45460・loaded・health okを前後で照合	保存本文3件の認識を確認。初回の0600権限不備はユーザー報告
 G17	PASS	G17-*.json、G17-*-exit.txt	アイドル・処理中とも前後snapshotで所有PID群・待受・compute残留0。処理中はChat 1、Seed 172、終了コード143	処理中のAPIは意図的ホスト停止でunverified。アイドルの127はwait採取エラーでホスト終了コード未取得。ソケット未使用
 G18	PASS	G18.json、outputs/G18-text_*.txt、GUIユーザー報告	成功、Chat 1、Seed 181、画像1。保存本文で黄色い長方形1個	GUIユーザー目視14/14 PASS。保存済みGUI／API JSONは添付外

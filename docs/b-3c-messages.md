@@ -26,4 +26,4 @@ B-3B-R01 の承認 HEAD は `3c717cd7958dc1d88d62b9060cd98788892c099b`。B-3C-R0
 
 ## Gentoo 統合受入
 
-証跡レビューは G01〜G18 のうち17件 PASS、G15 の External fixture 側ルート証跡のみ保留とした。GUI はユーザー目視14件が PASS。[証跡レビュー](b-3-gentoo-record.md) · [Gentoo 正式受入手順](b-3-gentoo.md)
+G15 の最終補足証跡を照合し、G01〜G18 は全18件 PASS で正式受入済み。GUI はユーザー目視14件が PASS。[Gentoo 正式受入記録](b-3-gentoo-record.md) · [Gentoo 正式受入手順](b-3-gentoo.md)
