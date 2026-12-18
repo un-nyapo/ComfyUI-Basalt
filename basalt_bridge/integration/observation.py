@@ -7,6 +7,7 @@ from functools import partial
 
 from ..types import BasaltError, Capabilities, ErrorCode, ModelPhase, ModelState
 from .http import BasaltClient, ReadRoute
+from .models import input_modalities
 
 
 @dataclass(frozen=True)
@@ -143,14 +144,14 @@ def _capabilities(get, row, deadline):
     return Capabilities(
         openapi_routes=advertised,
         props_features=_string_list(_section(props, "basalt").get("capabilities")),
-        input_modalities=_string_list(_section(row, "architecture").get("input_modalities")),
+        input_modalities=input_modalities(row),
         reasoning_efforts=_string_list(_section(row, "reasoning").get("supported_efforts")),
         kv_formats=_string_list(_section(row, "kv").get("supported")),
     )
 
 
 def observe(client: BasaltClient, deadline: float, *, managed_model: str | None = None,
-            lazy=True, check=None, capabilities=True) -> Observation:
+            managed_vision="off", lazy=True, check=None, capabilities=True) -> Observation:
     get = client.get if check is None else partial(client.get, check=check)
     health, status, models = ReadRoute.HEALTH, ReadRoute.STATUS, ReadRoute.MODELS
     health_code, health_data = get(health, deadline, authenticated=False)
@@ -232,9 +233,14 @@ def observe(client: BasaltClient, deadline: float, *, managed_model: str | None 
         if health_data.get("model") != selected:
             raise _inconsistent("Health reports a different model.")
         if (_boolean(health_data, "loaded", health, required=True) != flags[0]
-                or _boolean(health_data, "loading", health, required=True) != flags[1]
-                or _boolean(health_data, "images", health)):
-            raise _inconsistent("Health disagrees with the text-only model status.")
+                or _boolean(health_data, "loading", health, required=True) != flags[1]):
+            raise _inconsistent("Health disagrees with the model status.")
+        images = _boolean(health_data, "images", health)
+        if managed_vision == "dynamic":
+            if images is not True or "image" not in (input_modalities(rows[selected]) or ()):
+                raise BasaltError(ErrorCode.UNSUPPORTED, "The selected Managed model did not advertise enabled dynamic Vision.")
+        elif images or "image" in (input_modalities(rows[selected]) or ()):
+            raise _inconsistent("Managed Basalt advertises images with Vision set to off.")
         if lazy and external_sleep is True:
             raise _inconsistent("Managed lazy registration unexpectedly has an external GPU hold.")
     states = []

@@ -8,10 +8,13 @@ from comfy_api.latest import ComfyExtension, io
 
 from .config import load_server_config
 from .generation import FLOAT_MAX, MAX_SEED, MAX_TOKENS, SAMPLING_DEFAULTS, chat_payload
-from .integration.models import KV_FORMATS, MAX_CONTEXT, PROFILE_FOLDER, model_choices, model_spec, register_folders
+from .integration.images import IMAGE_NAMES, encode_batch, encode_images
+from .integration.models import KV_FORMATS, MAX_CONTEXT, PROFILE_FOLDER, VISION_OPTIONS, model_choices, model_spec, register_folders
+from .messages import Message, append_message, compose, history_images, validate_history, with_images
 from .types import BasaltError, ErrorCode, Mode, ModelSpec
 
 BasaltModel = io.Custom("BASALT_MODEL")
+MessagesIO = io.Custom("BASALT_MESSAGES")
 _LOG = logging.getLogger(__name__)
 
 
@@ -35,6 +38,7 @@ class BasaltModelLoader(io.ComfyNode):
                 io.Combo.Input("profile", options=["default", *profiles]),
                 io.Int.Input("context_length", default=0, min=0, max=MAX_CONTEXT),
                 io.Combo.Input("kv_cache", options=["auto", *KV_FORMATS]),
+                io.Combo.Input("vision", options=list(VISION_OPTIONS), default="auto", optional=True),
             ])
         return io.Schema(
             node_id="BasaltModelLoader", display_name="Basalt Model Loader", category="Basalt",
@@ -42,15 +46,15 @@ class BasaltModelLoader(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, profile="default", context_length=0, kv_cache="auto", **unsupported):
+    def execute(cls, model, profile="default", context_length=0, kv_cache="auto", vision="auto", **unsupported):
         if unsupported:
-            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Model Loader received a load setting outside B-2.")
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Model Loader received an unsupported load setting.")
         config = load_server_config()
-        return io.NodeOutput(model_spec(folder_paths, config, model, profile, context_length, kv_cache))
+        return io.NodeOutput(model_spec(folder_paths, config, model, profile, context_length, kv_cache, vision))
 
 
     @classmethod
-    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto", **unsupported):
+    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto", vision="auto", **unsupported):
         from .integration.process import ProcessManager
         from .runtime import cache_available
 
@@ -58,70 +62,155 @@ class BasaltModelLoader(io.ComfyNode):
             config = load_server_config()
             if unsupported or config.mode is Mode.EXTERNAL or not cache_available(config):
                 return float("nan")
-            spec = model_spec(folder_paths, config, model, profile, context_length, kv_cache, report=False)
+            spec = model_spec(folder_paths, config, model, profile, context_length, kv_cache, vision, report=False)
             plan = ProcessManager(config).prepare(spec)
             inputs = (plan.root, plan.executable, plan.python, plan.port, config.stop_on_exit,
-                      plan.config_json, plan.files, plan.environment, spec.profile_digest, spec.profile_identity)
+                      plan.config_json, plan.files, plan.environment, spec.vision, spec.profile_digest, spec.profile_identity)
             return hashlib.sha256(repr(inputs).encode("utf-8", errors="backslashreplace")).hexdigest()
         except (BasaltError, OSError):
             # Missing or linked selectors cannot authorize an older cached value.
             return float("nan")
 
 
-class BasaltGenerate(io.ComfyNode):
+def _generation_inputs():
+    custom = [
+        io.Float.Input("temperature", default=SAMPLING_DEFAULTS["temperature"], min=0, max=FLOAT_MAX),
+        io.Int.Input("top_k", default=SAMPLING_DEFAULTS["top_k"], min=-1, max=MAX_TOKENS),
+        io.Float.Input("top_p", default=SAMPLING_DEFAULTS["top_p"], min=0, max=1),
+        io.Float.Input("min_p", default=SAMPLING_DEFAULTS["min_p"], min=0, max=1),
+        io.Float.Input("repetition_penalty", default=SAMPLING_DEFAULTS["repetition_penalty"], min=0, max=FLOAT_MAX),
+        io.Float.Input("presence_penalty", default=SAMPLING_DEFAULTS["presence_penalty"], min=-FLOAT_MAX, max=FLOAT_MAX),
+        io.Float.Input("frequency_penalty", default=SAMPLING_DEFAULTS["frequency_penalty"], min=-FLOAT_MAX, max=FLOAT_MAX),
+    ]
+    return [
+        BasaltModel.Input("model"),
+        io.String.Input("system_prompt", multiline=True, default=""),
+        io.String.Input("prompt", multiline=True, default=""),
+        io.Int.Input("max_tokens", default=1024, min=0, max=MAX_TOKENS),
+        io.DynamicCombo.Input("sampling_mode", [
+            io.DynamicCombo.Option("model_default", []),
+            io.DynamicCombo.Option("custom", custom),
+            io.DynamicCombo.Option("greedy", []),
+        ]),
+        io.Int.Input("seed", default=0, min=0, max=MAX_SEED, control_after_generate=io.ControlAfterGenerate.fixed),
+    ]
+
+
+def _generation_setup(model, system_prompt, prompt, max_tokens, sampling_mode, seed, extra, display_name):
+    from comfy.model_management import throw_exception_if_processing_interrupted
+
+    from .runtime import get_runtime
+
+    if extra.keys() - {"sampling_mode." + key for key in SAMPLING_DEFAULTS}:
+        raise BasaltError(ErrorCode.UNSUPPORTED, f"{display_name} received an unsupported input.")
+    if not isinstance(model, ModelSpec) or (model.mode is Mode.MANAGED and model.selection is None):
+        raise BasaltError(ErrorCode.CONFIG, "Connect a Basalt Model Loader output.")
+    payload = chat_payload(model, system_prompt, prompt, max_tokens, sampling_mode, seed)
+    config = load_server_config()
+    runtime = get_runtime()
+    if config != runtime.config:
+        raise BasaltError(ErrorCode.CONFIG, "Basalt server settings changed. Restart ComfyUI to apply them.")
+
+    def refresh():
+        return model_spec(folder_paths, config, *model.selection, report=False)
+
+    return payload, runtime, refresh, throw_exception_if_processing_interrupted
+
+
+def _image_inputs():
+    return io.Autogrow.Input("images", io.Autogrow.TemplateNames(
+        io.Image.Input("image"), names=list(IMAGE_NAMES), min=0), optional=True,
+        tooltip="Send all connected images together in input and batch order.")
+
+
+class BasaltMessages(io.ComfyNode):
     @classmethod
     def define_schema(cls):
-        custom = [
-            io.Float.Input("temperature", default=SAMPLING_DEFAULTS["temperature"], min=0, max=FLOAT_MAX),
-            io.Int.Input("top_k", default=SAMPLING_DEFAULTS["top_k"], min=-1, max=MAX_TOKENS),
-            io.Float.Input("top_p", default=SAMPLING_DEFAULTS["top_p"], min=0, max=1),
-            io.Float.Input("min_p", default=SAMPLING_DEFAULTS["min_p"], min=0, max=1),
-            io.Float.Input("repetition_penalty", default=SAMPLING_DEFAULTS["repetition_penalty"], min=0, max=FLOAT_MAX),
-            io.Float.Input("presence_penalty", default=SAMPLING_DEFAULTS["presence_penalty"], min=-FLOAT_MAX, max=FLOAT_MAX),
-            io.Float.Input("frequency_penalty", default=SAMPLING_DEFAULTS["frequency_penalty"], min=-FLOAT_MAX, max=FLOAT_MAX),
-        ]
         return io.Schema(
-            node_id="BasaltGenerate", display_name="Basalt Generate", category="Basalt",
+            node_id="BasaltMessages", display_name="Basalt Messages", category="Basalt",
             inputs=[
-                BasaltModel.Input("model"),
-                io.String.Input("system_prompt", multiline=True, default=""),
-                io.String.Input("prompt", multiline=True, default=""),
-                io.Int.Input("max_tokens", default=1024, min=0, max=MAX_TOKENS),
-                io.DynamicCombo.Input("sampling_mode", [
-                    io.DynamicCombo.Option("model_default", []),
-                    io.DynamicCombo.Option("custom", custom),
-                    io.DynamicCombo.Option("greedy", []),
-                ]),
-                io.Int.Input("seed", default=0, min=0, max=MAX_SEED, control_after_generate=io.ControlAfterGenerate.fixed),
+                io.Combo.Input("role", options=["user", "assistant", "system"], default="user"),
+                io.String.Input("content", multiline=True, default=""),
+                MessagesIO.Input("messages", optional=True),
+                _image_inputs(),
             ],
-            outputs=[io.String.Output(display_name="text"), io.String.Output(display_name="reasoning")],
+            outputs=[MessagesIO.Output(display_name="messages")],
             accept_all_inputs=True,
         )
 
     @classmethod
-    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, **extra):
-        from comfy.model_management import throw_exception_if_processing_interrupted
+    def execute(cls, role, content, messages=None, images=None, **extra):
+        from comfy.model_management import throw_exception_if_processing_interrupted as interrupt
 
-        from .runtime import get_runtime
+        if extra:
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Messages received an unsupported input.")
+        history = validate_history(messages)
+        encoded = encode_images(images, interrupt, retained=history_images(history))
+        return io.NodeOutput(append_message(history, role, content, encoded))
 
-        if extra.keys() - {"sampling_mode." + key for key in SAMPLING_DEFAULTS}:
-            raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Generate received an input outside basic text generation.")
-        if not isinstance(model, ModelSpec) or (model.mode is Mode.MANAGED and model.selection is None):
-            raise BasaltError(ErrorCode.CONFIG, "Connect a Basalt Model Loader output.")
-        payload = chat_payload(model, system_prompt, prompt, max_tokens, sampling_mode, seed)
-        config = load_server_config()
-        runtime = get_runtime()
-        if config != runtime.config:
-            raise BasaltError(ErrorCode.CONFIG, "Basalt server settings changed. Restart ComfyUI to apply them.")
 
-        def refresh():
-            return model_spec(folder_paths, config, *model.selection, report=False)
+class BasaltGenerate(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="BasaltGenerate", display_name="Basalt Generate", category="Basalt",
+            inputs=[
+                *_generation_inputs(),
+                _image_inputs(),
+                MessagesIO.Input("messages", optional=True),
+            ],
+            outputs=[io.String.Output(display_name="text"), io.String.Output(display_name="reasoning"),
+                     MessagesIO.Output(display_name="messages")],
+            accept_all_inputs=True,
+        )
 
-        text, reasoning, limited = runtime.generate(
-            model, payload, refresh=refresh, interrupt=throw_exception_if_processing_interrupted)
+    @classmethod
+    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, images=None, messages=None, **extra):
+        payload, runtime, refresh, interrupt = _generation_setup(
+            model, system_prompt, prompt, max_tokens, sampling_mode, seed, extra, "Basalt Generate")
+        history = validate_history(messages)
+        encoded = encode_images(images, interrupt, retained=history_images(history))
+        history = payload["messages"] = compose(history, system_prompt, prompt, encoded)
+        text, reasoning, limited = runtime.generate(model, payload, refresh=refresh, interrupt=interrupt)
         if limited:
             _LOG.warning("Basalt reached the output or context token limit.")
-        return io.NodeOutput(text, reasoning)
+        interrupt()
+        return io.NodeOutput(text, reasoning, validate_history((*history, Message("assistant", text))))
+
+
+class BasaltBatchGenerate(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="BasaltBatchGenerate", display_name="Basalt Batch Generate", category="Basalt",
+            inputs=[*_generation_inputs(), io.Image.Input("images", tooltip="Generate independently for each frame."),
+                    MessagesIO.Input("messages", optional=True)],
+            outputs=[
+                io.String.Output(display_name="text", is_output_list=True),
+                io.String.Output(display_name="reasoning", is_output_list=True),
+                MessagesIO.Output(display_name="messages", is_output_list=True),
+            ],
+            accept_all_inputs=True,
+        )
+
+    @classmethod
+    def execute(cls, model, system_prompt, prompt, max_tokens, sampling_mode, seed, images, messages=None, **extra):
+        payload, runtime, refresh, interrupt = _generation_setup(
+            model, system_prompt, prompt, max_tokens, sampling_mode, seed, extra, "Basalt Batch Generate")
+        history = compose(messages, system_prompt, prompt, new_user=True)
+        encoded = encode_batch(images, interrupt, retained=history_images(history))
+        payload["messages"] = history
+        answers = runtime.generate_batch(model, payload, refresh=refresh, interrupt=interrupt, images=encoded)
+        text, reasoning, messages = [], [], []
+        for image, (reply, thought, limited) in zip(encoded, answers, strict=True):
+            if limited:
+                _LOG.warning("Basalt reached the output or context token limit.")
+            text.append(reply)
+            reasoning.append(thought)
+            sent = with_images(history, (image,))
+            messages.append(validate_history((*sent, Message("assistant", reply))))
+        interrupt()
+        return io.NodeOutput(text, reasoning, messages)
 
 
 def _validate_prompt_types(data):
@@ -133,10 +222,25 @@ def _validate_prompt_types(data):
         if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
             continue
         inputs = node["inputs"]
-        if node.get("class_type") == "BasaltModelLoader":
-            types = {"context_length": (int,)}
-        elif node.get("class_type") == "BasaltGenerate":
-            types = {"seed": (int,), "max_tokens": (int,), "prompt": (str,), "system_prompt": (str,)}
+        node_type = node.get("class_type")
+        if node_type == "BasaltModelLoader":
+            types = {"context_length": (int,), "vision": (str,)}
+        elif node_type in ("BasaltGenerate", "BasaltBatchGenerate", "BasaltMessages"):
+            types = ({"role": (str,), "content": (str,)} if node_type == "BasaltMessages" else
+                     {"seed": (int,), "max_tokens": (int,), "prompt": (str,), "system_prompt": (str,)})
+            if "messages" in inputs and not isinstance(inputs["messages"], list):
+                inputs["messages"] = []
+            if node_type != "BasaltBatchGenerate":
+                # Autogrow groups are built by ComfyUI from typed, flat input links.
+                if "images" in inputs:
+                    del inputs["images"]
+                    inputs["invalid_basalt_image_input"] = True
+                for name in IMAGE_NAMES:
+                    key = "images." + name
+                    if key in inputs and not isinstance(inputs[key], list):
+                        inputs[key] = []
+            elif "images" in inputs and not isinstance(inputs["images"], list):
+                inputs["images"] = []
             if inputs.get("sampling_mode") == "custom":
                 types.update({"sampling_mode." + key: (int,) if key == "top_k" else (int, float)
                               for key in SAMPLING_DEFAULTS})
@@ -170,4 +274,4 @@ class BasaltExtension(ComfyExtension):
                 server.add_on_prompt_handler(_validate_prompt_types)
 
     async def get_node_list(self):
-        return [BasaltModelLoader, BasaltGenerate]
+        return [BasaltModelLoader, BasaltGenerate, BasaltBatchGenerate, BasaltMessages]

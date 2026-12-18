@@ -67,9 +67,10 @@ class ModelSpec:
     kv: str | None = None
     mode: Mode = Mode.MANAGED
     identity: tuple[int, int, int, int, int] | None = None
-    selection: tuple[str, str, int, str] | None = field(default=None, repr=False)
+    selection: tuple[str, str, int, str, str] | None = field(default=None, repr=False)
     profile_digest: str | None = field(default=None, repr=False)
     profile_identity: tuple[str, tuple[int, int, int, int, int]] | None = field(default=None, repr=False)
+    vision: str = "auto"
 
 
 @dataclass(frozen=True)

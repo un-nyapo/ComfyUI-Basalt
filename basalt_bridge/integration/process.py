@@ -37,6 +37,7 @@ class LaunchPlan:
     config_json: str = field(repr=False)
     files: tuple = field(repr=False)
     environment: tuple = field(repr=False)
+    vision: str = "off"
 
 
 def _file_identity(path: Path, label: str, *, execute=False):
@@ -347,7 +348,7 @@ class ProcessManager:
         if self._config.mode is not Mode.MANAGED:
             raise BasaltError(ErrorCode.PERMISSION, "External mode has no process privileges.")
 
-    def prepare(self, model: ModelSpec) -> LaunchPlan:
+    def prepare(self, model: ModelSpec, *, images=False) -> LaunchPlan:
         self._require_managed()
         if sys.platform != "linux" or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
             raise BasaltError(ErrorCode.UNSUPPORTED, "Managed requires Linux with pidfd support.")
@@ -356,6 +357,13 @@ class ProcessManager:
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", model.model_id
         )):
             raise BasaltError(ErrorCode.CONFIG, "Supply a local model and a valid model_id.")
+        vision = model.vision
+        if vision == "auto":
+            vision = "dynamic" if images else "off"
+        if vision not in ("off", "dynamic"):
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Managed lazy Vision supports off or dynamic.")
+        if images and vision == "off":
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Images require Managed dynamic Vision. Check the Loader and Profile Vision setting.")
         try:
             root = absolute_path(self._config.basalt_root, "basalt_root").resolve(strict=True)
             executable = root / "bin" / "basalt"
@@ -387,7 +395,7 @@ class ProcessManager:
         for source in sorted(server.rglob("*")):
             if source.suffix in (".py", ".jinja") and "tests" not in source.relative_to(server).parts:
                 files.append((source, _file_identity(source, "an installed Basalt server source")))
-        entry = {"model": str(path), "alias": model.model_id, "vision": "off"}
+        entry = {"model": str(path), "alias": model.model_id, "vision": vision}
         if model.gpu is not None:
             if type(model.gpu) is not int or model.gpu < 0:
                 raise BasaltError(ErrorCode.CONFIG, "gpu must be a non-negative device index.")
@@ -406,7 +414,7 @@ class ProcessManager:
             "models": [entry],
         })
         return LaunchPlan(root, executable, python, self._config.managed_port, model.model_id,
-                          config_json, tuple(files), _child_environment(python))
+                          config_json, tuple(files), _child_environment(python), vision)
 
     def port_candidate(self, port: int | str) -> int:
         self._require_managed()

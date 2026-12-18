@@ -1,6 +1,8 @@
 """A real child/listener with the Basalt GPU-free test contract."""
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import signal
@@ -52,11 +54,13 @@ def main():
     args = parser.parse_args()
     behavior = (Path.cwd() / "behavior").read_text().strip()
     token = args.api_key_file.read_text().strip()
-    model = json.loads(args.config.read_text())["models"][0]["alias"]
+    entry = json.loads(args.config.read_text())["models"][0]
+    model = entry["alias"]
+    images_enabled = entry["vision"] == "dynamic" and behavior != "b2_no_vision"
     meta = {
         "pid": os.getpid(), "cwd": os.getcwd(), "argv": sys.argv,
         "python": sys.executable, "prefix": sys.prefix,
-        "launch": str(args.config), "key_file": str(args.api_key_file),
+        "launch": str(args.config), "key_file": str(args.api_key_file), "vision": entry["vision"],
         "env": {key: os.environ.get(key) for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
                                                     "CUDA_VISIBLE_DEVICES", "LD_LIBRARY_PATH", "PYTHONNOUSERSITE")},
     }
@@ -94,6 +98,7 @@ for _ in range(300):
     phase = "unloaded"
     hold_gpu = False
     lost_chat = False
+    chat_count = 0
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -117,11 +122,15 @@ for _ in range(300):
             if behavior.startswith("b2_"):
                 if route in ("/health", "/v1/status"):
                     body["swap"] = None
+                if route == "/health":
+                    body["images"] = images_enabled
                 if route == "/v1/status":
                     body.update(external_sleep=hold_gpu, activity={"in_flight": int(lost_chat)},
                                 concurrency={"running": 0, "queued": 0, "preempted": 0})
                 for row in body.get("models", []):
                     row["kv"] = {"supported": ["fp16", "int8"]}
+                    if images_enabled:
+                        row["architecture"]["input_modalities"].append("image")
             if behavior == "starting":
                 if probes == 1 and route in ("/v1/status", "/v1/models"):
                     code, body = 503, {"error": {"type": "server_error"}}
@@ -140,14 +149,35 @@ for _ in range(300):
             self.reply(code, body)
 
         def do_POST(self):
-            nonlocal phase, hold_gpu, lost_chat
+            nonlocal phase, hold_gpu, lost_chat, chat_count
             if not behavior.startswith("b2_"):
                 return self.reply(405, {})
             if self.headers.get("Authorization") != "Bearer " + token:
                 return self.reply(401, {})
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            recorded = payload
+            messages = payload.get("messages")
+            if messages and (len(messages) > 2 or any(isinstance(turn["content"], list) for turn in messages)):
+                turns = []
+                for message in messages:
+                    content = message["content"]
+                    turn = {"role": message["role"]}
+                    if isinstance(content, list):
+                        parts = []
+                        for item in content:
+                            if item["type"] == "image_url":
+                                prefix, data = item["image_url"]["url"].split(",", 1)
+                                png = base64.b64decode(data, validate=True)
+                                parts.append({"prefix": prefix, "sha256": hashlib.sha256(png).hexdigest()})
+                            else:
+                                parts.append({"type": item["type"]})
+                        turn["content"] = parts
+                    elif len(messages) > 2:
+                        turn["text_sha256"] = hashlib.sha256(content.encode()).hexdigest()
+                    turns.append(turn)
+                recorded = payload | {"messages": turns}
             with (Path.cwd() / "operations").open("a") as stream:
-                print(json.dumps([self.path, payload]), file=stream)
+                print(json.dumps([self.path, recorded]), file=stream)
             if self.path == "/v1/load" and not hold_gpu:
                 phase = "loaded"
                 return self.reply(200, {"status": "loaded"})
@@ -171,6 +201,9 @@ for _ in range(300):
                     hold_gpu = True
                 return self.reply(200, {"status": "unloaded"})
             if self.path == "/v1/chat/completions" and phase == "loaded":
+                chat_count += 1
+                if behavior == "b2_batch_fail_second" and chat_count == 2:
+                    return self.reply(400, {"error": {"message": "synthetic refusal"}})
                 once = Path("chat_disconnected")
                 if behavior in ("b2_disconnect", "b2_disconnect_busy") or (
                     behavior == "b2_disconnect_once" and not once.exists()
@@ -179,8 +212,18 @@ for _ in range(300):
                     lost_chat = behavior == "b2_disconnect_busy"
                     self.connection.shutdown(socket.SHUT_RDWR)
                     return
-                if behavior == "b2_pending":
+                if behavior == "b2_pending" or (behavior == "b2_batch_hold_second" and chat_count == 2):
                     time.sleep(1.4)
+                if behavior.startswith("b2_batch"):
+                    seed = payload["seed"]
+                    message = {"role": "assistant", "content": f"frame {seed}", "reasoning_content": f"thought {seed}"}
+                    if chat_count == 2 and behavior == "b2_batch_invalid_utf8":
+                        message["reasoning_content"] = chr(0xD800)
+                    return self.reply(200, {"object": "chat.completion", "id": f"batch-{chat_count}",
+                                           "model": model, "choices": [{
+                                               "index": 0, "finish_reason": "length" if seed == 0 else "stop",
+                                               "message": message,
+                                           }]})
                 return self.reply(200, {"object": "chat.completion", "id": "chatcmpl-mock",
                                        "model": "different" if behavior == "b2_wrong_model" else model,
                                        "choices": [{"index": 0, "finish_reason": "stop",

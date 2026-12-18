@@ -1,0 +1,303 @@
+{
+  "last_node_id": 5,
+  "last_link_id": 5,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "BasaltModelLoader",
+      "pos": [
+        40,
+        85
+      ],
+      "size": [
+        300,
+        230
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "BASALT_MODEL",
+          "links": [
+            1,
+            2
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasaltModelLoader"
+      },
+      "widgets_values": [
+        "sample.basalt",
+        "default",
+        0,
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "model": "sample.basalt",
+        "profile": "default",
+        "context_length": 0,
+        "kv_cache": "auto",
+        "vision": "auto"
+      }
+    },
+    {
+      "id": 2,
+      "type": "BasaltMessages",
+      "pos": [
+        40,
+        350
+      ],
+      "size": [
+        300,
+        230
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "messages",
+          "type": "BASALT_MESSAGES",
+          "links": [
+            3
+          ],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasaltMessages"
+      },
+      "widgets_values": [
+        "system",
+        "Answer concisely."
+      ],
+      "widgets_values_named": {
+        "role": "system",
+        "content": "Answer concisely."
+      }
+    },
+    {
+      "id": 3,
+      "type": "BasaltGenerate",
+      "pos": [
+        410,
+        100
+      ],
+      "size": [
+        300,
+        230
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "BASALT_MODEL",
+          "link": 1
+        },
+        {
+          "name": "messages",
+          "type": "BASALT_MESSAGES",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "text",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 0
+        },
+        {
+          "name": "reasoning",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 1
+        },
+        {
+          "name": "messages",
+          "type": "BASALT_MESSAGES",
+          "links": [
+            4
+          ],
+          "slot_index": 2
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasaltGenerate"
+      },
+      "widgets_values": [
+        "",
+        "Name a planet visible from Earth.",
+        128,
+        "model_default",
+        0,
+        "fixed"
+      ],
+      "widgets_values_named": {
+        "system_prompt": "",
+        "prompt": "Name a planet visible from Earth.",
+        "max_tokens": 128,
+        "sampling_mode": "model_default",
+        "seed": 0,
+        "control_after_generate": "fixed"
+      }
+    },
+    {
+      "id": 4,
+      "type": "BasaltGenerate",
+      "pos": [
+        785,
+        100
+      ],
+      "size": [
+        300,
+        230
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "BASALT_MODEL",
+          "link": 2
+        },
+        {
+          "name": "messages",
+          "type": "BASALT_MESSAGES",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "text",
+          "type": "STRING",
+          "links": [
+            5
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "reasoning",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 1
+        },
+        {
+          "name": "messages",
+          "type": "BASALT_MESSAGES",
+          "links": null,
+          "slot_index": 2
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "BasaltGenerate"
+      },
+      "widgets_values": [
+        "",
+        "What color does that planet usually look from Earth?",
+        128,
+        "model_default",
+        1,
+        "fixed"
+      ],
+      "widgets_values_named": {
+        "system_prompt": "",
+        "prompt": "What color does that planet usually look from Earth?",
+        "max_tokens": 128,
+        "sampling_mode": "model_default",
+        "seed": 1,
+        "control_after_generate": "fixed"
+      }
+    },
+    {
+      "id": 5,
+      "type": "SaveText",
+      "pos": [
+        1170,
+        100
+      ],
+      "size": [
+        300,
+        230
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "text",
+          "type": "STRING",
+          "link": 5
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveText"
+      },
+      "widgets_values": [
+        "basalt/conversation",
+        "txt"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "basalt/conversation",
+        "format": "txt"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      3,
+      0,
+      "BASALT_MODEL"
+    ],
+    [
+      2,
+      1,
+      0,
+      4,
+      0,
+      "BASALT_MODEL"
+    ],
+    [
+      3,
+      2,
+      0,
+      3,
+      1,
+      "BASALT_MESSAGES"
+    ],
+    [
+      4,
+      3,
+      2,
+      4,
+      1,
+      "BASALT_MESSAGES"
+    ],
+    [
+      5,
+      4,
+      0,
+      5,
+      0,
+      "STRING"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

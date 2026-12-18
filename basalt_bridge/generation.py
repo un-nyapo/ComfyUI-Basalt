@@ -1,4 +1,4 @@
-"""Validate the text-only Basalt chat request and its single structured result."""
+"""Validate Basalt chat settings and a single structured result."""
 
 import struct
 
@@ -57,9 +57,13 @@ def chat_payload(model: ModelSpec, system_prompt, prompt, max_tokens, sampling_m
     return payload
 
 
-def chat_result(code, data, model_id):
+def chat_result(code, data, model_id, *, vision=False):
     if code in (401, 403):
         raise BasaltError(ErrorCode.AUTH, "Basalt rejected chat authentication.")
+    if vision and code == 413:
+        raise BasaltError(ErrorCode.RESPONSE, "Basalt rejected the Vision request size (HTTP 413). Check the server's payload limit.")
+    if vision and code == 400:
+        raise BasaltError(ErrorCode.RESPONSE, "Basalt rejected the Vision request (HTTP 400). Check model image support and available context.")
     if code != 200:
         raise BasaltError(ErrorCode.RESPONSE, f"Basalt chat returned HTTP {code}. Check the server and request settings.")
     if not data or data.get("object") != "chat.completion" or "error" in data:
@@ -82,4 +86,9 @@ def chat_result(code, data, model_id):
     reasoning = message.get("reasoning_content", "")
     if not isinstance(content, str) or not content.strip() or not isinstance(reasoning, str):
         raise BasaltError(ErrorCode.RESPONSE, "Basalt returned no valid assistant text or invalid structured reasoning.")
+    try:
+        content.encode("utf-8")
+        reasoning.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BasaltError(ErrorCode.RESPONSE, "Basalt returned invalid UTF-8 in assistant text or reasoning.") from None
     return content, reasoning, finish == "length"

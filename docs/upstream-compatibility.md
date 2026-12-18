@@ -45,7 +45,7 @@
 
 ### 推論・応答・中断
 
-- 初期の推論候補は `POST /v1/chat/completions`。JSONは `model`（一覧のID）、`messages`（`role` と `content` の配列）、任意の `stream`・生成設定。単一モデル時は、存在しない非空の名前を送っても実際のモデルで応答する実装がある。クライアントは送信前に一覧のIDを確認し、応答の `model` を照合する。 `n` は省略、nullまたは整数1を受け入れ、2以上は400。複数回答は利用者が選んだ回数の直列リクエストで組み立てる。[Chat API定義][basalt-chat-schema] · [モデル解決][basalt-route-model] · [選択数の検査][basalt-chat-n]
+- 推論は `POST /v1/chat/completions`。JSONは `model`（一覧のID）、`messages`（`role` と `content` の配列）、任意の `stream`・生成設定。単一モデル時は、存在しない非空の名前を送っても実際のモデルで応答する実装がある。クライアントは送信前に一覧のIDを確認し、応答の `model` を照合する。 `n` は省略、nullまたは整数1を受け入れ、2以上は400。[Chat API定義][basalt-chat-schema] · [モデル解決][basalt-route-model] · [選択数の検査][basalt-chat-n]
 - 非ストリーム200は `id`、`object: "chat.completion"`、`model`、`choices[0].message.content`（文字列またはnull）、必要に応じて `reasoning_content`、`tool_calls`、`choices[0].finish_reason`、`usage`、任意の `timings`。 `finish_reason` は主に `stop`、`length`、`tool_calls` で、内部の中断や一部エラーも `stop` に写り得る。 `usage` はprompt/completion/total tokensと、取得可能なcached/reasoning tokens。 `timings` は `prompt_ms`、`predicted_ms`、`prompt_per_second`、`predicted_per_second` などのリクエスト単位の計測。ロード・Sleep・Wakeの経過時間はクライアント、プロセスのVRAMと利用可能RAMはOSの観測も利用する。[生成結果の組立][basalt-chat-result] · [usageと終了理由][basalt-chat-usage] · [timings計算][basalt-timings] · [公式タイミング資料][basalt-timings-doc]
 - `stream: true` はSSE。 `choices[0].delta.content` と `delta.reasoning_content` を別々に連結する。keep-aliveコメント、終端 `data: [DONE]`、`stream_options.include_usage: true` の空choicesのusageチャンクを扱う。通常のエラーはJSONの `error.type`・`error.message` など。400（入力）、401（認証）、404（未知）、409（競合）、429（キュー制限）、503（登録・保持・エンジン異常等）があり、一部のエラーはSSE接続後にエラーイベントで届く。成功扱いには本文・終端・エラーを確認する。[Chat処理][basalt-chat-handler] · [usageチャンク][basalt-chat-usage] · [HTTPエラーの処理][basalt-http-errors] · [キュー制限の資料][basalt-router-doc]
 - Chat以外に `POST /v1/completions`（生のprompt継続）、`/v1/messages`（Anthropic形式）、`/v1/responses`（入力を毎回渡すステートレスな生成）、tokenize等がある。結果・ストリーム形式はそれぞれのスキーマを使う。利用する初期経路はChat Completions。EmbeddingやOpenAIのバッチAPIは調査版では未実装ファミリー。[公式API資料][basalt-api-doc] · [ルーティング][basalt-routes] · [推論ルート][basalt-route-model]
@@ -75,7 +75,7 @@ ThinkingのAutoは指定を省略して上流・モデルの既定を使う。Of
 ### Vision・Profile候補
 
 - Visionは起動設定の `vision`（`off`、`dynamic`、`cpu`、GPU番号）と `.basalt` 内のプロジェクタ・モデル別対応を要する。 `dynamic` はエンジン内、CPU／番号指定は `basalt-vision` sidecarの経路。dynamicのみ対応するモデルがある。ManagedのLoaderで変更したVisionは起動構成の一部、Externalでは接続先の能力に従う。[公式Vision資料][basalt-vision-doc] · [モデルファイルのVision実装][basalt-vision-pack]
-- Chatのユーザーメッセージの `content` は文字列、または `{"type":"text","text":"…"}` と `{"type":"image_url","image_url":{"url":"data:image/png;base64,…"}}` 等の配列。上流は複数パートを順序付きで処理する。Vision無効、システムプロンプト中の画像、パート欠落、モデル・テンプレート不適合やコンテキスト不足は扱いを確認する。複数画像のパース対応はTogetherを全モデルで使える根拠にはならない。[Chatスキーマ][basalt-chat-schema] · [パート正規化][basalt-media] · [Vision入力の検査][basalt-prompt]
+- Chatのユーザーメッセージの `content` は文字列、または `{"type":"text","text":"…"}` と `{"type":"image_url","image_url":{"url":"data:image/png;base64,…"}}` 等の配列。上流は複数パートを順序付きで処理し、Vision無効、システムプロンプト中の画像、パート欠落、モデル・テンプレート不適合やコンテキスト不足を判定する。複数画像の内容認識はモデル別の実機試験で確認する。[Chatスキーマ][basalt-chat-schema] · [パート正規化][basalt-media] · [Vision入力の検査][basalt-prompt]
 - ComfyUIで画像をエンコードした `data:` URLを送る案。クライアントから任意ファイルパス、URL取得許可、共有一時ファイルを要求しない。上流の既定HTTP payloadは256 MiB、画像の個別上限は32 MiB・64メガピクセル（実装 `64 << 20`）、画像データ合計には別の制限がある。Base64拡大とモデルの画像トークンも考慮する。Managedは `--image-remote-only` を候補とし、許可ホスト・ディレクトリの継承を避ける。上流の既定ではローカルと判定されたリクエストにファイル・HTTP画像ソースも許す。[ソース許可規則][basalt-image-doc] · [バイト上限と選択][basalt-images] · [画像処理の上限][basalt-vision-limits] · [サーバー設定][basalt-server-options]
 - Loaderの `context_length` はエンジンの `max-context`、`kv_cache` はモデル別の `kv`、`vision` はエントリー側の `vision` が対応候補。調査文書の `max-context` 既定は8192、`vision` はoff、KVはモデル別で、`/v1/models` が対応値を持ち得る。Advanced Model Settings候補は `gpu` / `gpu-mode`、`vram-reserve-mib`、`ple-io`、`expert-cache`、`spec`、`drafter`、`prefill`。型・対応はモデル別。 `relaxed-drafting`、`route-tail-skip` 等の出力に影響する機能はプロジェクトの既定では有効化しない。[GPU・モデル設定][basalt-engine-options] · [Vision設定][basalt-vision-options]
 - 配布元 `v1.4` の2つのJSONはv2で1エントリー、alias `unbound`、GPU 0、KV `int8`、`max-context: 8192`、server.port 8090。差はモデルのファイル名。設定ファイルにはVisionやSampling値の明示がない。モデルカードのテキスト検証はv0.7.3で行われており、実際のPRE起動設定や調査版での重みの動作は未確認。Profileでは対応エントリーとファイルの紐付けを検証し、選択済みロード設定のみを新規構成へ反映する。portや `vision-exe` などは環境側で管理する。[IQ4_NL JSON][unbound-iq] · [Q8_0 JSON][unbound-q8] · [モデルカード][unbound-card]
@@ -100,11 +100,11 @@ ThinkingのAutoは指定を省略して上流・モデルの既定を使う。Of
 | 差異・制約 | 代替・確認する工程 |
 | --- | --- |
 | サーバー先行起動にモデル指定が必要。 `--port 0` の報告値は実割当ポートを示さない。 | B-1は明示要求に選択済みモデルと実行仕様を渡す。autoでは既知の正の候補ポートとプロセス・認証の両方で確認する。 |
-| 単一モデルの `--lazy` はVision sidecarを落とす。 | B-1/B-2のテキスト向け起動はlazyを候補とし、B-3でdynamic対応を検証する。CPU・番号指定が必要なら、要求時からの起動を維持しつつ非lazyで起動する案を検証する。 |
+| 単一モデルの `--lazy` はVision sidecarを落とす。 | B-3A の Managed は `--lazy` を維持し、off／dynamic を採用した。CPU・番号指定 sidecar の管理は後続の検討項目。 |
 | `/v1/load` は登録済み構成に限る。任意ローカルモデルの切替や構成変更がAPIだけで適用できるとは確認できない。 | B-2では一致構成を再利用する。新規構成は所有サーバーを入れ替える案から検証。切替頻度とコストの実測後に必要なら事前登録した構成へのAPI切替を選ぶ。 |
 | 全体Sleepとモデル別SleepはGPU保持が異なる。明示Sleep後のUnloadにも保持が残り得る。Externalに推論を要求すると、上流側の自動ロードやWakeが起こり得る。 | 初期のManaged AutoはGenerate完了時に全体Sleepを優先し、GPU返却まで確認する。Externalの権限は読み取りと要求された推論に限る。[メモリ方針](design.md#b-0c-メモリ方針) |
 | 外部接続を所有権とみなせるAPIはない。Basaltは既定でモデルメタデータの識別子を使う `~/.cache/basalt/<id>` にログを置く。 | B-1は所有子のみを管理。実機で同一モデルを同一ユーザーの複数サーバーが扱う場合のログ・ディスクキャッシュ競合を調べる。必要に応じ別OSアカウント／運用単位または上流の既存設定で分離する。キャッシュの無断削除は行わない。[Basaltのモデルキャッシュ][basalt-model-cache] |
-| Chatの `n>1`、共通のThinking強制On、正式な中止／Shutdown APIを前提にできない。 | B-3は複数回答を1件ずつ。B-5はモデル別Thinkingと構造化出力。中断は切断と状態再照会、Shutdownは所有プロセスの終了とする。 |
+| Chatの `n>1`、共通のThinking強制On、正式な中止／Shutdown APIを前提にできない。 | B-3 の同一入力からの複数回答は延期。B-5はモデル別Thinkingと構造化出力。中断は切断と状態再照会、Shutdownは所有プロセスの終了とする。 |
 | Dynamic Combo・キャッシュ・メモリ解放は検証したComfyUI/Frontendの組合せに依存する。共有GPUではasync待ち中の別ワークフローや、Keep後にGenerateがキャッシュで省略されるケースがある。 | B-2前にV3採用条件と対応版の見通しを確認する。共有GPUの並行実行は、B-2の直列受入とは別に安全性を検証する。キャッシュヒット時の振る舞いはB-2/B-4で試験し、低い版を支援する必要がある場合は標準Comboでの代替を比較する。 |
 
 ユーザー判断が必要な時点は、B-0Eの設計レビュー・受入、B-1で検証する実機版・起動形態の確定、および後続での利用者向け契約の確定時。後続の主な判断は、V3を前提とする対応下限（B-2）、画像・回答・Seedの展開と履歴の合成（B-2/B-3）、共有GPUの運用とKeepの扱い（B-4）、Thinkingを分離できないモデルでの表示と対応範囲（B-5）。本文が構造化されない場合は、検証済みのモデル別抽出と、本文を保持して制約を説明する案を比較する。これらはB-1の読取・プロセス管理とは別の受入条件とする。
@@ -281,3 +281,23 @@ python -B -m unittest -q \
 ## B-2 の固定版確認
 
 B-2 の正式対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。受入した Gentoo の固定点と GPU 不要 CI の固定点を記録した。ComfyUI 0.49.0 と Basalt 0.8.0 は CPU・模擬経路で確認し、Frontend 1.61.21 は配布アセットでブラウザの事前検証も行った。互換性の確認範囲は試験に使用した固定点と運用条件に限る。[正式受入記録](b-2-acceptance-record.md#対応下限と実機検証環境) · [B-2 実装・検証記録](b-2-implementation.md)
+
+## B-3A の固定版確認
+
+2026-12-18 に Basalt 0.7.3 `7bfd9828d1e3884098b591988b09e1d44c4429a0` と 0.8.0 `bb70ebecd4fa0a0413aceaa42922f36b3fe810b7`、ComfyUI 0.47.0 `7f20a415bf002e077efb04698fe8e49bf610a01c` と 0.49.0 `48fda4d98b8af6057f294cc2e41f2d1750149455` を照合した。下限は B-2 の受入値を維持する。
+
+- ComfyUI の `Autogrow.TemplateNames(min=0)` は未接続時に空の辞書、接続時に `images.image_N` の型付きリンクをグループ化する。標準 LIST mapping はその外で論理実行を展開する。同梱の Mage ノードも同じ Autogrow テンプレートを使用する。[0.47.0 の Autogrow](https://github.com/Comfy-Org/ComfyUI/blob/7f20a415bf002e077efb04698fe8e49bf610a01c/comfy_api/latest/_io.py#L1100-L1235) · [標準ノード](https://github.com/Comfy-Org/ComfyUI/blob/7f20a415bf002e077efb04698fe8e49bf610a01c/comfy_extras/nodes_mage.py#L23-L33) · [LIST mapping][comfy-list-exec]
+- Basalt の単一モデル lazy 登録は `dynamic` を維持する。モデル登録は projector やエンジン設定を検証し、公開モデル行の `architecture.input_modalities` と `/health` の `images` は有効な Vision を報告する。External では対象モデル自身の行で判定する。[0.7.3 のモデル情報](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/service_core.py#L194-L215) · [lazy][basalt-lazy] · [モデル登録時の Vision][basalt-vision-pack] · [health][basalt-health]
+- 両版の OpenAI アダプターと mock を CPU で動かし、画像パートの順序と未対応モデルの送信前拒否を確認する。画像・JSON の上流制限は1画像32 MiB、`--max-payload-mib` の既定256 MiB。運用側でより小さい本文制限を設定でき、文脈不足も上流が判定する。実モデルの画像認識と GPU を使った動作は Gentoo 実機で判定する。[パートの変換][basalt-media] · [画像上限][basalt-images] · [サーバー本文上限][basalt-server-options] · [文脈の判定][basalt-prompt]
+
+## B-3B の固定版確認
+
+2026-12-18 に B-3A と同じ SHA の ComfyUI 0.47.0／0.49.0 を照合した。V3 の各出力の `is_output_list=True` が `OUTPUT_IS_LIST` となり、標準実行が論理実行順に list を連結する。短い入力 list は最後の要素を再利用する。CPU の API 試験で異なるフレーム数の外側 list を流し、3出力の連結順とチャット回数を照合する。Basalt 0.7.3／0.8.0 には従来どおり単一応答の Chat をフレーム単位で直列に送り、各応答を検証する。[0.47.0 の V3 schema](https://github.com/Comfy-Org/ComfyUI/blob/7f20a415bf002e077efb04698fe8e49bf610a01c/comfy_api/latest/_io.py#L1977-L2009) · [0.47.0 の mapping と連結](https://github.com/Comfy-Org/ComfyUI/blob/7f20a415bf002e077efb04698fe8e49bf610a01c/execution.py#L253-L351) · [0.49.0 の list 連結][comfy-list-output] · [Basalt の選択数][basalt-chat-n]
+
+### B-3B-R01 の送信前確認
+
+2026-12-18 に Basalt 0.7.3／0.8.0 の固定 SHA を再照合した。両版とも、単一モデル構成では未知の非空 ID を現在のモデルにフォールバックする経路がある。応答のモデル ID の照合に加え、External は各 Chat の直前に登録・画像対応と、Greedy 使用時の API 対応を確認する。フレーム間に変わる登録・能力は HTTP fixture で再現し、上流 mock では従来の応答・能力確認・送信後診断を再検証する。[0.7.3 のモデルルーティング](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/handler.py#L747-L762) · [0.8.0 のモデルルーティング][basalt-route-model] · [モデル行][basalt-model-entry] · [Chat スキーマ][basalt-chat-schema]
+
+## B-3C の会話履歴
+
+2026-12-18 に同じ固定 SHA の 0.7.3／0.8.0 で、OpenAI 変換が `content` と `reasoning_content` を別に扱うことを確認した。Bridge は応答の `content` をそのまま履歴に入れ、構造化された reasoning は別出力に残す。両版は assistant 本文の冒頭にある完全な `<think>…</think>` ブロックをテンプレート向けに保持する。このため本文に含まれるタグを上流が思考として扱う場合がある。固定版試験でも OpenAI 変換とタグ処理を確認する。[0.7.3 のタグ処理](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/frontend.py#L498-L539) · [0.8.0 のタグ処理](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/frontend.py#L499-L540)

@@ -1,6 +1,6 @@
 # B-2 正式受入記録
 
-**B-2 正式受入済み。** 最終証跡の ChatGPT レビューを経て、ユーザーが累積結果を承認した。Gentoo の B-2 G01〜G14 は全14件 PASS。B-1 通常回帰は G01〜G10 の全10件 PASS、起動途中 SIGTERM の補足観測も成功した。受入対象は [PR #3](https://github.com/un-nyapo/ComfyUI-Basalt/pull/3) の基本テキスト推論。PR はドラフトで最終レビュー待ち。[Gentoo 実機受入条件](b-2-acceptance.md) · [最終補足の条件と手順](b-2-final-acceptance.md)
+**B-2 正式受入済み。** 最終証跡の ChatGPT レビューを経て、ユーザーが累積結果を承認した。Gentoo の B-2 G01〜G14 は全14件 PASS。B-1 通常回帰は G01〜G10 の全10件 PASS、起動途中 SIGTERM の補足観測も成功した。受入対象の基本テキスト推論は、受入記録作成時のドラフトレビューを経て `main` にマージされた。[PR #3](https://github.com/un-nyapo/ComfyUI-Basalt/pull/3) · [Gentoo 実機受入条件](b-2-acceptance.md) · [最終補足の条件と手順](b-2-final-acceptance.md)
 
 ## 固定点と証跡
 
@@ -81,4 +81,4 @@ B-2 の対応下限は **ComfyUI 0.47.0、ComfyUI Frontend 1.61.13、Basalt 0.7.
 
 Frontend のソース参照点は、1.61.13 が実機表のタグ、1.61.21 が [`1082394b04f364e9298afc4a00741fff05ecc423`](https://github.com/Comfy-Org/ComfyUI_frontend/commit/1082394b04f364e9298afc4a00741fff05ecc423)。ブラウザの事前実行記録と CI の CPU 実行範囲は実装・検証記録を参照する。[B-2 実装・検証記録](b-2-implementation.md)
 
-B-3 の実装着手は、PR #3 の最終レビュー、ユーザーによるマージと `main` への反映、B-3 の設計レビューとユーザーによる受入範囲の確定を経て行う。[ロードマップ](roadmap.md#b-2-完了と-b-3-への引継ぎ)
+B-3 は PR #3 の統合後、ユーザーが承認した範囲で着手した。[ロードマップ](roadmap.md#b-2-完了と-b-3-への引継ぎ)

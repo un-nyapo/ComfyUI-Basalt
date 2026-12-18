@@ -1,5 +1,6 @@
 """Bounded direct HTTP requests to the configured Basalt origin."""
 
+import base64
 import http.client
 import ipaddress
 import json
@@ -9,13 +10,16 @@ import socket
 import ssl
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 from ..config import parse_base_url, strict_json, validate_token
 from ..types import BasaltError, ErrorCode
+from ..messages import Message, validate_history, with_images
 
 _DNS_SLOTS = threading.BoundedSemaphore(4)
+MAX_VISION_BODY = 64 * 1024 * 1024
+_PNG_URL = "data:image/png;base64,"
 
 
 class ReadRoute(str, Enum):
@@ -40,6 +44,77 @@ class HTTPPolicy:
     read_timeout: float = 2.0
     request_timeout: float = 4.0
     max_body: int = 2 * 1024 * 1024
+
+
+def _json_body(payload):
+    try:
+        return json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    except (ValueError, TypeError, RecursionError):
+        raise BasaltError(ErrorCode.CONFIG, "Basalt request is not valid JSON.") from None
+
+
+@dataclass(frozen=True)
+class ChatBody:
+    body: bytes = field(repr=False)
+    model: str | None
+    vision: bool
+    seed: int | None
+    image_count: int
+
+
+def _chat_messages(payload):
+    messages = payload["messages"]
+    if type(messages) is tuple:
+        return messages
+    if any(not isinstance(message["content"], str) for message in messages):
+        raise BasaltError(ErrorCode.CONFIG, "Basalt image parts must come from IMAGE inputs.")
+    return tuple(Message(message["role"], message["content"]) for message in messages)
+
+
+def _chat_payload(payload, images):
+    history = validate_history(with_images(_chat_messages(payload), images), for_chat=True)
+    if not history or history[-1].role != "user":
+        raise BasaltError(ErrorCode.CONFIG, "Basalt Chat requires a final user message.")
+    messages = []
+    attachments = []
+    for turn in history:
+        content = turn.text
+        if turn.images:
+            content = []
+            for image in turn.images:
+                url = {"url": _PNG_URL}
+                content.append({"type": "image_url", "image_url": url})
+                attachments.append((url, image.png))
+            if turn.text:
+                content.append({"type": "text", "text": turn.text})
+        messages.append({"role": turn.role, "content": content})
+    payload = payload | {"messages": messages}
+    if attachments:
+        # Base64 uses ASCII characters that require no JSON escaping.
+        size = len(_json_body(payload)) + sum(4 * ((len(png) + 2) // 3) for _, png in attachments)
+        if size > MAX_VISION_BODY:
+            raise BasaltError(ErrorCode.CONFIG, "Basalt Vision Chat exceeds the UTF-8 JSON request size limit.")
+    return payload, attachments
+
+
+def validate_vision_chat(payload, images):
+    """Check the full wire size using PNG lengths, before allocating Base64."""
+    _chat_payload(payload, images)
+
+
+def prepare_chat(payload, images, max_text_body, check):
+    payload, attachments = _chat_payload(payload, images)
+    limit = MAX_VISION_BODY if attachments else max_text_body
+    for url, png in attachments:
+        check()
+        url["url"] += base64.b64encode(png).decode("ascii")
+    body = _json_body(payload)
+    if len(body) > limit:
+        raise BasaltError(ErrorCode.CONFIG, "Basalt request exceeds the size limit.")
+    check()
+    seed = payload.get("seed")
+    return ChatBody(body, payload.get("model") if payload.get("stream") is False else None,
+                    bool(attachments), seed if type(seed) is int and 0 <= seed < 2**32 else None, len(attachments))
 
 
 # Basalt's response ID belongs to this connection. Its Monitor uses a
@@ -161,19 +236,24 @@ class BasaltClient:
         return self._request("GET", route, deadline, authenticated=authenticated, challenge=challenge,
                              status_only=status_only, check=check, idle=self._policy.read_timeout)
 
-    def post(self, route: PostRoute, payload: dict, deadline: float, *, check=None, attempt=None):
+    def post(self, route: PostRoute, payload: dict | ChatBody, deadline: float, *, check=None, attempt=None):
         if not isinstance(route, PostRoute) or (attempt is not None and route is not PostRoute.CHAT):
             raise ValueError("Expected a fixed Basalt POST route")
         if route is not PostRoute.CHAT and self._verify_connection is None:
             raise BasaltError(ErrorCode.PERMISSION, "External mode does not allow Basalt control operations.")
-        try:
-            body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-        except (ValueError, TypeError, RecursionError):
-            raise BasaltError(ErrorCode.CONFIG, "Basalt request is not valid JSON.") from None
-        if len(body) > self._policy.max_body:
+        if isinstance(payload, ChatBody):
+            if route is not PostRoute.CHAT:
+                raise ValueError("Expected a Basalt Chat route")
+            body, model = payload.body, payload.model
+            limit = MAX_VISION_BODY if payload.vision else self._policy.max_body
+        else:
+            body = _json_body(payload)
+            model = payload.get("model") if attempt is not None and payload.get("stream") is False else None
+            limit = self._policy.max_body
+        if len(body) > limit:
             raise BasaltError(ErrorCode.CONFIG, "Basalt request exceeds the size limit.")
         return self._request("POST", route, deadline, body=body, check=check, attempt=attempt,
-                             chat_model=payload.get("model") if attempt is not None and payload.get("stream") is False else None)
+                             chat_model=model)
 
     def _request(self, method, route, deadline, *, authenticated=True, challenge=None, status_only=False,
                  body=None, check=None, idle=None, attempt=None, chat_model=None):
