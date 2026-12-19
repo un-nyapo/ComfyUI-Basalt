@@ -64,37 +64,14 @@ python -B -m unittest -v \
 
 ## Gentoo 実機先行検証
 
-### 準備
+第1段階は環境確認と軽量テキスト pack の単体プローブ。通常の Runtime を通さず、ここで採った結果は資格に転用しない。詳細な計画の採取方法、終了分類、B-2／B-3 環境の再利用、証跡の返却手順を別紙にまとめた。[Gentoo 第1段階手順](b-4b-r01b-gentoo.md)
 
-- Ryzen 9 5950X、RTX 5070 Ti 16 GiB、約64 GiB RAM、swap なし。一台の物理 UUID を使用する。固定 ComfyUI・Basalt・Bridge を B-4 専用 test clone に用意し、通常ユーザーで実行する。まず軽量な対応テキスト pack、次に実運用のテキスト pack。ユーザー設定やモデルに安全判定目的の書換えを行わない。
-- 永続的な `b4-acceptance/r01b/<bridge-sha>/<UTC日時>/` を権限 0700 で作成し、`umask 077` で保存する。各試行は別のファイル。両固定版の試験と再試行は別ディレクトリ。manifest に三者の SHA と dirty 状態、Basalt バイナリの SHA-256、CUDA ドライバ・カーネル・モード、GPU UUID とデバイス選択、ComfyUI PID と開始時刻、実効 context・KV、Vision モード、cgroup 階層と制約、XFCE セッションと有効な拡張の版を記録する。起動・復元手順、マスク済み設定、GUI／API ワークフロー、Bridge／Basalt のログ、各コマンドの終了コードを保管する。キー、認証ヘッダー、個人の prompt・画像・パスを共有前に除外する。
-- 実機の閾値は診断用の中止条件。プローブ開始時は RAM 実空き 40 GiB 以上、VRAM 実空き 8 GiB 以上。一時費用の観測上限はそれぞれ 4 GiB、2 GiB。独立の負荷観測では RAM 16 GiB、VRAM 2 GiB を割る前に止める。各操作前に、先に測ったその操作の費用を差し引いても床を維持できることを確認する。余裕を証明できない構成は保留し、床を下げて試さない。観測欠落、UUID・PID 変更、cgroup 圧力、期限内に回収を確認できない場合があれば中止する。意図的な OOM は行わない。
-- sampler の中止と実ワークロードの中止は別。観測中は ComfyUI の Interrupt と所有 Managed の停止をすぐ使える状態にしておく。sampler が終了コード2または観測不能を報告したら、保留中のワークロードを中断し、新規操作を送らず所有 GPU の返却を確認する。終了コード0は採取成功。高速な一時割り当ては NVML／`MemAvailable` の周期サンプリングの間に消えることがあり、native のロード配置ログ・cgroup のイベントや利用可能な peak counter も併記する。
+| 段階 | 次に確認すること |
+| --- | --- |
+| 1. 環境・単体プローブ | 固定版ごとに同じ構成で最大3回。CUDA 計画と時刻の近い NVML・RAM、実 PID、終了と所有 GPU 回収を比較。 |
+| 2. Basalt 単独 | 冷間 Load、短い初回推論、Auto の返却、Sleep→Wake、Unload 後の冷間 Load を各3回。weight／KV／expert の配置と初回ピークを計画に照合。自然な Wake cold fallback は上流ログから判定。 |
+| 3. Checkpoint と拡張混在 | 新規 ComfyUI プロセスで RAM 先行ロードと GPU 事前常駐を各3回。通常の拡張・XFCE で、保持、必要時の標準候補の退避、再実行・再読込の有無を区別。 |
+| 4. Dynamic Vision | 現行経路の first encode、画像推論、Sleep／Unload／Shutdown、所有子孫の GPU 返却を確認。テキスト計画の適用外。 |
+| 5. 証跡レビュー | 実測上限、プローブ費用、計量点の差、adaptive cache の配置と適用できる空き帯域・変動幅をレビュー。適用容量範囲の確定と通常経路の有効化はその後。 |
 
-### 採取例と試験順
-
-リポジトリのルートから実行する。次の変数は専用 clone と保存先の絶対パス、固定 SHA の Basalt ソース、専用インストール、既存の選択モデルを指す。 `STAGE` は `baseline`、`load`、`generate`、`checkpoint`、`wake`、`vision` のいずれか。
-
-```bash
-umask 077
-python -B -m tools.b4_probe probe \
-  --output "$B4_EVIDENCE/probe-01.jsonl" --basalt-source "$B4_SOURCE" \
-  --uuid "$B4_GPU_UUID" --seconds 30 --tag xfce-mixed \
-  --root "$B4_INSTALL" --python "$B4_PYTHON" --model "$B4_MODEL" \
-  --context 8192 --kv int8
-printf '%s\n' "$?" > "$B4_EVIDENCE/probe-01.exit"
-
-python -B -m tools.b4_probe "$STAGE" \
-  --output "$B4_EVIDENCE/${STAGE}-01.jsonl" --basalt-source "$B4_SOURCE" \
-  --uuid "$B4_GPU_UUID" --seconds 90 --watch-pid "$COMFY_PID" --tag xfce-mixed
-printf '%s\n' "$?" > "$B4_EVIDENCE/${STAGE}-01.exit"
-```
-
-1. 負荷のない XFCE と通常の拡張を有効にした XFCE で各 workload の開始前／中／終了後の状態を各3回採取。GPU rows の PID／開始時刻と表示／計算の種別を記録する。NVML または `/proc` の読み取り不可は別分類。構成を変えずに繰り返す。合計 VRAM と PID 別使用量の差は説明できる範囲を記録し、正体不明分を回収量に足さない。
-2. 各固定版で単体プローブを3回。起動時の CUDA context と plan の CUDA free、同時点に近い NVML free、親子 RAM、各 PID の時刻、停止後の状態・所要時間を比較する。未回収 PID／セッション／VRAM があれば後続試験へ進まない。圧力、配置の変化、測定不能を独立に記録する。
-3. プローブを停止した状態で既存契約のテキスト冷間 Load と短い初回推論を各3回。同じ pack、context、KV を用い、同じ GPU 空き帯域で別の観測としてプローブ値と照合する。 `load` と `generate` を時間とサーバーログで区別し、weight／KV／expert の配置、native guard、推論 workspace、初回ピーク、Auto 後の所有 GPU と RAM を記録する。計画より大きいピークや、VRAM 空きの変化で RAM に移った expert は別記する。通常 Runtime が計画を使わないため混在環境で入場を拒否した場合はその理由を保存し、既存の安全な条件で測れる段階へ戻る。
-4. 新規 ComfyUI プロセスで Checkpoint を RAM だけに読み込んだ場合と画像処理で対象 GPU に配置した場合を各3回。保護したい論理参照と標準モデル候補を記録し、空きが十分な場合の保持と、回収が必要かつ予算内の場合の安全な退避を別試行にする。Checkpoint の再実行、再読込、同じモデルオブジェクトの継続使用をそれぞれ記録。プローブが `no` ならそこで容量拒否を記録する。安全な量の標準解放が可能と独立して確認できた場合だけ、新しい試行として解放後に再度測定する。
-5. Sleep→Wake を3回と、所有 Unload 後の冷間 Load を3回比較。保存 VRAM、RAM guard、復帰前後の空きと状態を記録する。自然に cold fallback が発生した場合は同じ設定で native ログから確認し、区別する。再現しない場合は「実機では未観測」とし、冷間フォールバックが可能な Wake の予算は CPU fixture の結果を引用する。意図的なOOMや所有状態の破壊で誘発しない。
-6. 現行 Dynamic Vision で、テキスト開始から first encode、画像の推論、Sleep／Unload／Shutdown を観測して、必要な子・GPU 行と回収を記録する。初回計画の適用からは除外し、既存の Vision の成否と計画の適用可否を別々に報告する。
-
-実機資格の提出は、各試行の生ログで説明できるプローブの上限・負荷の上限、配置の変化が追える空き帯域、回収確認と中止判断を揃えてから行う。今回の記録は実機先行検証の準備まで。
+段階2以降で補助 sampler を使う場合は、既存の B-3 ツールによる操作前・中・後の snapshot、Runtime 状態、所有 PID と GPU 回収を併記する。期限内に独立した操作証跡を揃えられない場合は未完了として扱う。[既存の Gentoo 受入](b-3-gentoo.md#3-所有-pid-と-gpu-の照合)

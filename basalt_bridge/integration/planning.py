@@ -98,9 +98,13 @@ class Estimate:
     cuda_free: int
 
 
+def decode_result(raw):
+    return strict_json(raw.strip().splitlines()[-1])
+
+
 def parse_result(raw, returncode, command):
     try:
-        result = strict_json(raw.strip().splitlines()[-1])
+        result = decode_result(raw)
         error = result["error"]
         if not isinstance(error, str):
             raise _invalid()
@@ -148,7 +152,8 @@ def parse_result(raw, returncode, command):
         raise _invalid() from None
 
 
-def run_probe(plan, command, deadline, check, observe, released, *, inspect_child=lambda pid: None):
+def run_probe(plan, command, deadline, check, observe, released, *,
+              inspect_child=lambda pid: None, on_output=None, poll_interval=0.05):
     """Run a single native CLI child and always check ownership and release."""
     def boundary():
         check()
@@ -185,7 +190,7 @@ def run_probe(plan, command, deadline, check, observe, released, *, inspect_chil
                 boundary()
                 if not ready(fd):
                     observe(child.pid)
-                if not selector.select(min(0.05, max(0, deadline - time.monotonic()))):
+                if not selector.select(min(poll_interval, max(0, deadline - time.monotonic()))):
                     continue
                 block = os.read(child.stdout.fileno(), 4096)
                 if not block:
@@ -196,6 +201,8 @@ def run_probe(plan, command, deadline, check, observe, released, *, inspect_chil
             while not ready(fd):
                 boundary()
                 time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+        if on_output is not None:
+            on_output(bytes(output), child.wait())
     except OSError:
         raise BasaltError(ErrorCode.RESPONSE, "Native memory probe output could not be read.") from None
     finally:

@@ -111,10 +111,10 @@ class PlanTests(unittest.TestCase):
 
 
 class ProcessTests(unittest.TestCase):
-    def run_native(self, script, check, released, *, duration=2, observe=lambda pid: None):
+    def run_native(self, script, check, released, *, duration=2, observe=lambda pid: None, on_output=None):
         plan = SimpleNamespace(root=Path.cwd())
         command = Command((sys.executable, "-c", script), os.environ.copy(), UUID, 0, "int8", 8192)
-        return run_probe(plan, command, time.monotonic() + duration, check, observe, released)
+        return run_probe(plan, command, time.monotonic() + duration, check, observe, released, on_output=on_output)
 
     def test_real_child_exit_and_recovery_observation(self):
         seen = []
@@ -152,6 +152,15 @@ class ProcessTests(unittest.TestCase):
                 self.assertIs(raised.exception.code, ErrorCode.DEADLINE)
             else:
                 self.assertIsInstance(raised.exception, ProbeRecoveryError)
+
+    def test_diagnostic_output_remains_available_if_recovery_is_unverified(self):
+        doc = response()
+        doc["memory"].update(verdict="no", why="insufficient capacity")
+        captured = []
+        with self.assertRaises(ProbeRecoveryError):
+            self.run_native(f"print({json.dumps(doc)!r})", lambda: None, lambda *args: False,
+                            on_output=lambda raw, code: captured.append((json.loads(raw), code)))
+        self.assertEqual(captured, [(doc, 0)])
 
     def test_unconfirmed_recovery_overrides_success(self):
         with self.assertRaises(ProbeRecoveryError):
