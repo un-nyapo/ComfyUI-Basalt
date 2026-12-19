@@ -309,3 +309,7 @@ B-2 の正式対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。
 ### B-4A-R01〜R04 の追加確認
 
 固定 SHA と対応下限は上の B-4A と同じ。Basalt 固定2版のネイティブ RAM reserve の既定2 GiBと serve 起動時の watchdog、ComfyUI 固定2版の `free_memory()` の候補選択と部分退避失敗時の全 detach、RAM-pressure callback の古い世代の扱いを再照合した。CPU fixture で対象デバイスと保護モデル、allocator 解放の呼出を確認した。実 ComfyUI の Auto／Keep 交差試験は模擬常駐状態を使う。[設計とソース参照](b-4a-memory-design.md#review-memory) · [追加 CPU の再現手順](b-4a-evidence/README.md#review-evidence)
+
+### B-4B-R01A の Basalt メモリ計画調査
+
+2026-12-19 UTC。Basalt の固定 SHA は上の B-4A と同じ。両版の `--gpu-plan` のメモリ欄、登録時の利用範囲、実効引数の差を確認した。上流 C++ の計画テストと Python 登録・入場の CPU fixture が両版で成功した。ネイティブ CLI の CUDA コストと実ロードのピークは実機で確認する。[計画の契約・設計案・再現手順](b-4b-r01a-gpu-plan.md)
