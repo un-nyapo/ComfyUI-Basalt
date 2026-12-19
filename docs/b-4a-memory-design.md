@@ -1,5 +1,9 @@
 # B-4A メモリ仲介と明示制御の詳細設計案
 
+ComfyUI-Basalt は ComfyUI から Basalt を利用する汎用連携。MOSS Image は GPU／RAM 使用量が大きい代表的な実機試験対象である。製品の判定は所有、状態、メモリ観測と汎用の予算で決まり、MOSS 固有のモデル名・ノード名・構成・消費量を用いる例外や固定閾値は設けない。受入では、一般の連携契約の不良と MOSS 固有のモデル／ワークフロー／資源上限の不良を区別する。
+
+R01〜R04 はドラフト PR #5 の `65facb6b94bf8ae5bdef634eaa71efb76ebc6c50` を基準とし、main は `464685e5e32bdc69645c8a42a82594a4858a3145`。B-4A 初版のソースと CPU 証跡は履歴に保持し、追加証跡を別ファイルに保存する。[レビュー対象](https://github.com/un-nyapo/ComfyUI-Basalt/commit/65facb6b94bf8ae5bdef634eaa71efb76ebc6c50) · [追加 CPU 検証](b-4a-evidence/README.md#review-evidence)
+
 ## 1. 確認済みの事実
 
 ### 開始点と調査環境
@@ -87,23 +91,53 @@ G14 では追跡対象の Basalt の GPU 使用が14,528 MiBから0へ移り、�
 
 ### Memory Policy と実行単位
 
-- Model Loader の Managed スキーマに省略可能な `memory_policy` を追加し、旧 GUI／API の省略値を Auto とする。ModelSpec に生成時方針を渡し、設定ファイル、Profile、Basalt 設定、LaunchPlan、実効ロード構成のキーとは独立に扱う。Loader の input 変更は ComfyUI 署名に入り、標準キャッシュで下流 Generate が再評価される。変更のある初回に再推論が起こり得ることを説明する。同じ実効ロード構成なら既存サーバーを再利用する。External UI では表示せず、API で明示した Managed 専用値は検証時に拒否する案。既存の External 推論による上流の自動ロードは従来どおり。
+- Model Loader の Managed スキーマに省略可能な `memory_policy` を追加し、旧 GUI／API の省略値を Auto とする。ModelSpec に生成時方針を渡し、設定ファイル、Profile、Basalt 設定、LaunchPlan、実効ロード構成のキーとは独立に扱う。Loader の input 変更は ComfyUI 署名に入り、標準キャッシュで下流 Generate が再評価される。変更のある初回に再推論が起こり得ることを説明する。同じ実効ロード構成なら既存サーバーを再利用する。External UI では表示せず、API で省略または明示 Auto の場合は既存の External 動作とする。Keep／Sleep／Unload および Memory Control は理由付きで拒否する。External の Auto に共有 GPU の返却や RAM 仲介の保証は付かない。制御 POST、OS プロセス操作、設定変更は0件。既存推論による上流側の自動ロードは従来どおり。
 - 正常終了時の方針は Auto、Keep、Sleep、Unload。Keep は所有確認済みの Awake を維持する。Sleep と Unload は指定された解放の確認後に出力する。Batch Generate はフレーム間に解放せず、論理バッチ全体で1回。外側 ComfyUI list mapping が複数の Generate／Batch Generate 呼び出しに展開されると、それぞれが独立したトランザクションになる。
 - 例外、停止要求、割り込み、無効な応答、構成不一致では Keep を含む方針の成功経路より既存のアイドル確認・解放・必要時停止を優先する。ユーザーの再キューまで不確定な Chat を再送しない。Batch の中間結果も後処理完了まで公開しない。解放を要する操作で確認が得られなければ出力を抑止し、次の使用を制限する。
 
-### A02・A03　Load／Wake 前の仲介と Auto の判断
+<a id="review-memory"></a>
 
-1. Runtime の直列ゲート内で、操作、対象の物理 GPU UUID、Auto の入力として使うメモリ観測、制約のある cgroup を決定する。RAM の有効空きを `min(ホスト MemAvailable, 有限な各祖先の max−current)` として保守的に測る。v1 の階層／無制限値、v2 の `memory.high`、cgroup namespace・mount root と権限を区別する。`high` は throttling の別指標として記録し、運用の保守閾値に利用できる。既存の子が異なる cgroup にいるときは子側の祖先も検査し、共通の制約を重複加算しない。共有していない圧力上限や不明な所属を無制限として扱わない。回収可能な file cache を差し引く上流の `virtual_memory_available()` と Bridge の raw headroom を区別する。
-2. 冷間 Load と Wake を別予算にする。冷間 Load は RAM と VRAM の追加ピーク、Wake は保存状態の復元＋expert cache／Vision＋一時領域を考慮する。明示 Wake が再ロードに進む上流経路を踏まえ、Wake の事前判定には冷間ロードへのフォールバックも含めた余裕を求めるか、未確認なら Wake を保留する。入力は構成・物理 GPU と対応した単独測定のピーク、およびマシンの保守設定。測定キーにはモデルの実体、エンジン、Vision、Context／KV、バックエンド等を含める。古い B-3 の Wake 値は参考推定に限る。未知の冷間ロードは既存の一般利用を考慮し、低負荷での保守的な既定条件下の計測を許す案と、事前プロファイルを必須とする厳格運用を §4 で選ぶ。高負荷・空き不足・読み取り不能・実機受入では未計測の大規模モデルを試しにロードしない。
-3. ドライバが示す対象 GPU 空きで足りる場合は ComfyUI の GPU モデルに触れない。不足時は保護中のグラフ参照や pin を直接変えず、上流の `extra_ram_release(目標バイト, free_active=False)` の適用可否を先に判定する。標準 callback が利用でき、古いキャッシュを対象とする条件で、必要時に1回要求して再計測する。callback は同期呼び出しのため、開始前と復帰後に期限と中断を確認する。別 GPU のモデルへの参照が落ち得るため、複数 GPU が可視の場合は Bridge からこの callback を呼ばず、ComfyUI の通常管理に委ねる。実際の有効空きを用いる。cache mode が非対応、標準 callback が0、cgroup の raw headroom が回復しない場合は、強制的な回収へ広げない。直接の `free_pins` は初版の仲介から外す。通常の executor の pin 管理と、上流の detach に付随した pin 回収を利用する。
-4. 通常 patcher の退避中に増える RAM を見込んでから対象を退避する。`free_memory()` は内部でも全 CUDA allocator に作用し得るため、同じ ComfyUI プロセスから対象の CUDA GPU だけが可視で、マップと構成を確認できた場合を仲介の対応範囲とする。複数可視、未知 backend、同 UUID を一意に確定できない場合は VRAM が既に十分なときだけ先へ進み、退避が必要なら診断して中止する。対象 GPU が ComfyUI から不可視なら外部 GPU へ働きかけず、対象の可観測な空きのみ使う。AMD／MPS／MIG の新規対応は別の判断とする。退避が安全と判定できる場合は `free_memory(goal_bytes, target_device)` を使い、全モデルの退避を既定にしない。Torch が自プロセス内で再利用できる空きと Basalt が使えるドライバ空きとの差を測定し、必要時に同じ可視範囲で allocator flush と再観測を行う。スマートメモリが無効な構成は全退避分の予算を立証できるときだけ呼び出す。現行の全退避目標と512 MiB下限は見直し対象。
-5. 退避直前・直後にホストと cgroup の RAM、ドライバの VRAM、可能な場合は圧力指標を再取得する。部分退避で不足した場合は、残りの安全な CPU 予算を立証できる範囲の追加退避に限る。下限を満たさない場合は POST 前に拒否し、RAM／VRAM の不足と再実行条件を表示する。状態の変化による TOCTOU は残るため、事前判定は同一プロセス・標準直列運用での保守的な入場判定として明示する。上流の負荷拒否や失敗後は現行どおり状態再照会・安全回収へ進む。
+### A02・A03　Load／Wake 前の仲介と Auto の判断（R01・R02）
 
-Auto は次の順で判定する。Sleep 前の有効空きが `Sleep 追加 RAM の保守推定 + 戻した後に残す RAM floor` 以上なら、上流の guard とあわせて全体 Sleep を試す。暫定の保守推定は Sleep 前の所有 GPU 使用量に計測・一時領域の余裕を加え、実機ピークで妥当性を確認する。Vision とエンジンの所有使用量を同一 UUID で観測する。floor は最小安全余裕と運用者が選ぶ後続作業用余裕の大きい方。上流 guard の8 GiBは Keep／Sleep 後の画像処理を保証する数値として使わない。
+#### 入場予算と観測
 
-- Sleep の確認後に、状態、対象世代の所有 GPU 0 MiB、RAM floor の順に確認する。Sleep 不可、予算上不足、確認時に floor 未達、または RAM が観測不能なら、整合した所有状態を確認して Unload を試す。状態不明の間は再照会を挟む。`Unload` 完了後も RAM を再検査する。予約した floor が必要で不足なら、所有 Shutdown を実行して再検査する。まだ不足・不明なら、必要な保証を得られたかに応じ §4 の扱いに従う。
-- 明示 Sleep は同じ安全事前判定を使用する。指定された Sleep を実行できなければ操作失敗を返し、解放の安全回復が必要な場合は Unload／Shutdown の結果を別に記録する。明示 Unload は指定モデルの終了と所有 GPU の確認を主条件とする。RAM floor はプロセス回収と別の観測。明示 Shutdown は子孫、リスナー、GPU の回収を確認する。観測不能を0 MiBに置き換えない。
-- マシン設定候補は最小 RAM 余裕、Sleep 後に残す RAM、未計測構成への保守方針、必要に応じた冷間／Wake 観測値。ワークフローに機種固有の値を埋め込まず、Basalt の構成キーにも入れない。後続の画像グラフの RAM ピーク、アロケータ、ページの再常駐、他プロセスの同時割り当てには一般的な予約手段がない。観測した時点の有効空きと所有 GPU の返却を保証範囲とし、後続処理成功は各実機ケースで確認する。
+すべての比較と上流 API の引数はバイトとし、表示時のみ MiB（2²⁰バイト）、GiB（2³⁰バイト）に変換する。外部計測の空きは切り下げ、必要量は切り上げる。`F = max(8 GiB, マシンの設定値)`。設定の省略時は8 GiB。モデル別の必須入力、手動プロファイル、追加の動作モードは設けない。
+
+- `H = min(MemAvailable, 各有限 cgroup 祖先の max(0, limit−current))`。ComfyUI と操作対象の Basalt に適用される祖先の和集合を確認する。共有上限は一度だけ扱う。これから起動する子は既存の起動経路で cgroup を継承することを確認し、起動・登録後も POST 直前に子を再照合する。v1 は有効な階層上限と無制限値、v2 は `max` と memory controller の不在を区別する。namespace／mount root のため上限の有無が判定できない場合や、有限上限の使用量が読めない場合は RAM 観測不能。 `memory.high` は hard limit と別に記録し、有限の `high` で使用量が閾値以上または判定区間で high／max／OOM イベントが増加した場合は追加割り当てを見合わせる。
+- `V` は物理 GPU UUID で特定した対象のドライバ空き。Torch がプロセス内で再利用できる領域と区別する。ホスト RAM、適用 cgroup、対象 UUID／VRAM のいずれかが観測不能なら新規 Load／Wake を拒否し、未実行と理由を返す。既に開始した操作の回復と所有停止では、引き続き確認可能な結果を別々に記録する。
+- `L_R,L_V` は冷間 Load の追加 RAM ピークと必要な GPU 空き、`W_R,W_V` は Wake の追加 RAM ピークと必要な GPU 空き。内部観測のキーはモデル実体、実効 Context／KV／Vision、エンジン・ドライバ・backend、GPU UUID、メモリ制約と実行経路。各同条件の成功試行の最大値を使い、サンプルの前後と負荷のピークを含める。RAM はホスト空き低下と対象 cgroup charge 増分の大きい方、VRAM はドライバ空き低下と所有プロセス使用の増分の大きい方を採る。計測分解能は保守側に丸める。計測欠落、他負荷の混入、構成変更、上流の再ロードを伴う Wake の結果は純粋な Wake の履歴に使わない。観測値は予算の下限であり、未観測のピークを予約する仕組みはない。
+- 既知の冷間 Load は `H ≥ F+L_R` と `V ≥ max(L_V, 上流がこのロードに課す min_free_vram_mib)`。Wake は `H ≥ F+max(W_R,L_R)` と `V ≥ max(W_V,L_V, 保存された状態を戻すための既知の要求, 上流の min_free_vram_mib)`。Wake 失敗後に同じ上流呼び出しからエンジンを起動できるので、冷間 Load と Wake の要件を同時に満たす。既知の観測値は、未計測の側があっても下限に使う。Basalt の `min_free_vram_mib` だけで必要量全体を確定しない。[Load][b73-load] · [Wake と VRAM][b73-wake] · [native RAM budget][b73-native]
+- 未計測分岐は通常の自動判断に含める。固定版で確認済みの Managed ネイティブ経路と正の `--ram-reserve-mib` の実効値 `N` が確認でき、ホスト／cgroup の観測が全て有効で圧力イベントの増加がなく、GPU が余分な負荷を外したアイドル水準にある場合に限り、1実行内で1回の初回試行を許す。RAM の条件は `H ≥ F+max(N, 既知の操作分の追加ピーク)`。既存経路の上流既定 `N=2 GiB` なら、他の既知予算がこれを超えない場合の初回条件は10 GiB以上。8 GiBの残余に加えてネイティブガードと同じ大きさの余裕を初回入場に求める保守方針で、モデル必要量の推定ではない。上流のネイティブガードはエンジンの一部割り当て判断・watchdog であり、Bridge の floor とは独立して動く。未知の backend やガードの無効／不明、圧力増加時は未計測分岐を拒否する。[native reserve][b73-native-guard] · [0.7.3 の既定値][b73-native-default] · [0.8.0 の既定値][b80-native-default] · [起動時の watchdog][b73-native-start] · [上流の説明][b73-floors]
+- アイドル水準 `V_idle` は同じ起動・UUID・ドライバで、対象の CUDA 計算プロセスと ComfyUI の生きた GPU テンソル／予約キャッシュが無い状態を確認したときのドライバ空きとして、Bridge が自動観測する。説明可能で安定した表示系の使用はその観測に含められる。初回の現在値がこの条件を満たせばその場で採取できる。既存のアイドル水準を使う場合も、対象の計算所有者を再確認し、既知のアイドル時と同じ自プロセスの CUDA context のみを例外にする。`V ≥ max(V_idle, 既知の VRAM 要求)` を同じ計測精度で満たすこと。アイドル水準を確認できない場合、不明な計算所有者や別プロセスの CUDA 使用がある場合は拒否。比較誤差のために任意の VRAM 固定値を足さない。Load／Wake の必要量のどちらか一方でも未計測なら、確認済みの下限とこの初回条件を併用する。初回に上流が拒否、期限超過、計測欠落、あるいは終了時の floor 未達となった試行を成功観測に登録せず、同じ操作の自動再送を行わない。初回試行は上流の負荷拒否・所有回復と合わせた入場判定。ファイルのサイズやアイドル空きから未知のピークは保証できない。
+
+#### VRAM と RAM を独立に判定する
+
+`R = F + 上記で求めた追加 RAM 予算`。GPU 退避候補1件の CPU 全退避予算を `E` とする。 `V*` は上記 GPU 目標。入場期限は仲介の開始から既存 `Timing.load`（現行300秒）、呼出元が短い期限を持つ場合は早い方とする。lazy 起動／登録の既存の期限もこの上限内に置く。未計測で `V_idle` が未採取の場合、対象 CUDA が観測上完全にアイドルであることをその場で証明できる場合のみ目標を確定する。
+
+| 対象 VRAM | RAM | 判断と操作 |
+| --- | --- | --- |
+| `V ≥ V*` | `H ≥ R` | 仲介0件。GPU モデル、allocator、古いキャッシュに触れず最終観測へ。 |
+| `V ≥ V*` | `H < R` | RAM の標準経路を1回まで評価する。GPU 退避と allocator 解放は要求しない。 |
+| `V < V*` | `H ≥ R` | 候補の `E` を計上。`H ≥ R+E` なら対象モデルを退避。`R ≤ H < R+E` なら RAM 回収を先行し、両予算を再判定する。 |
+| `V < V*` | `H < R` | 退避が可能な候補を先に算定し、`R+E` を目標に RAM 回収を検討する。回収後に VRAM が既に十分になれば GPU 退避を省く。 |
+
+Checkpoint／CLIP／encoder／VAE／LoRA 等が RAM のみの場合、VRAM が十分なら上の RAM 側だけを判定する。現在の prompt が使うオブジェクトは保持し、参照を外しても RAM が不足する場合は拒否する。
+
+**RAM 回収の1回分。** 標準直列実行で同じ executor の RAM-pressure callback が現在有効で、対象が古いエントリに限定されるときにのみ呼ぶ。 `A = comfy.system_memory.virtual_memory_available()`、`H_req = R` または `R+E` として、`extra_ram_release(A + max(0,H_req−H), free_active=False)` を同期で1回まで。現行 callback は上流の `A` を比較するため、raw headroom 不足を上流の座標に加える。返り値は見積りとして記録し、ホスト／cgroup／GPU を再計測する。現在の prompt が使用中の cache 世代は保護され、別の強い参照を持つストレージは残る。上流が古い ModelPatcher も候補にするので、非対象 GPU に生きた割り当てや閉じ込めを確認できない割り当てがある場合は、このフィルタのない callback を使わない。空きの再判定に可視台数は使わない。callback がない、圧力が解消しない、古いエントリ限定の条件を満たさない場合は不足を返す。呼出前に単調時計の入場期限・取消を確認し、同期処理に強制取消を掛けず、復帰後の期限超過／取消は POST 前に拒否する。 `free_active=True`、直接の pin 回収、executor reset は対象外。[RAM callback][c-ram-hook] · [候補と回収][c-cache-ram]
+
+**GPU 退避の1候補分。** 対象 UUID を Torch device に一意に対応付け、標準管理の候補を同じデバイスから選ぶ。通常 patcher の `model_memory()`（全ウェイト）を下限として、`E = max(model_memory(), 全 detach／部分退避で移送する CPU 向け storage の総バイト) + P + T`。storage は最終 dtype・buffer を含み、CPU 費用を比較のために過少計上しないよう共有の判定が不明なら重複計上する。 `P` は同時に作成・復元し得る patch／backup／pin のコピーと mmap 書戻しで resident になり得る範囲。 `T` は当該パスの一時バッファで、同時に生存する分を合算する。部分退避に不成功なら全 detach に移るので、両経路の `E` の大きい方を使う。上流で既存ストレージを再参照するだけの箇所は追加コピー0とし、計測でより大きい同条件ピークを得たら `E` を引き上げる。未知の callback、任意の patch／backend、他デバイスへの offload 等で必要なコピーや副作用の上限を確認できない候補は使わない。カスタムモデル名による例外は設けない。[退避 API][c47-free] · [通常 patcher][c-patcher] · [DynamicVRAM][c-dynamic]
+
+- 観測可能な候補1件以外を `keep_loaded` に入れ、対象デバイスだけに `free_memory(V*, target_device, keep_loaded=..., for_dynamic=False, pins_required=0)` を要求する。上流順序を保ち、安全予算が取れる候補だけを検討する。候補ごとに RAM・VRAM・期限・取消を再確認し、同じ候補には1回、候補数を上限とする。部分退避ログの要求量が実割当量と等しいとみなさない。スマートメモリ無効時も一度に許可する候補1件の全退避予算を要する。判定区間中に必要な参照や対象が変わった場合は新しい退避を停止する。
+- ドライバ空き不足を Torch の予約差分が埋めている場合は、対象の再利用可能 allocator 空きが不足に寄与していることを確認した上で、対象コンテキストから標準の `soft_empty_cache()` を追加で1回まで許す。allocator 解放だけで目標に達し得ると観測した場合はモデル退避より先に試し、再計測する。標準退避自身が呼ぶ回数は各候補処理に従う。Torch native allocator の `empty_cache()` は他の可視 GPU の**未使用予約領域**も解放し得る。次回の再割り当てや GC／同期による時間の増加を許容する条件は、実際に対象のドライバ空きが不足し、標準直列実行、既知の allocator・backend、対象外のモデルに退避要求を出さない条件が成立すること。対象外の生きたテンソルや実行参照の破棄を要求しない。RAM 回収はホスト資源の操作であり、GPU のデバイス境界とは別。対象デバイスを同定できない場合、対象が不可視で実際に退避が必要な場合、安全な標準退避を確認できない構成は理由付きで拒否する。[0.47.0][c47-unload] · [0.49.0][c49-unload] · [Torch allocator](https://github.com/pytorch/pytorch/blob/v2.12.0/c10/cuda/CUDACachingAllocator.cpp#L4424-L4427)
+- 例。 `F=8 GiB, L_R=4 GiB, V*=12 GiB` なら `R=12 GiB`。RAM 10 GiB・VRAM 14 GiB では RAM 回収のみ。上流の `A=13 GiB` なら callback の目標は15 GiB（16,106,127,360 バイト）。RAM 15 GiB・VRAM 10 GiB で2 GiB不足でも、候補の全ウェイト3 GiB・patch／pin 1 GiB・一時領域1 GiBなら `E=5 GiB`、退避前に17 GiBを要する。回収後に18 GiB、退避後に RAM 13 GiB・VRAM 12 GiBを実測できれば入場可。退避後に RAM 11 GiB または VRAM 11 GiB のままなら POST を送らない。Wake の観測が RAM 2 GiB・VRAM 10 GiB でも、冷間が4 GiB・12 GiBなら同じ `R=12 GiB, V*=12 GiB` を使う。
+- 期限・取消・対象・RAM・VRAM を POST 直前（新規時は lazy 起動／登録の後にも）に再確認する。旧試行の観測、回収見積り、要求量の合計だけで POST を許可しない。上流拒否やタイムアウト時は状態再照会し、必要な所有回復へ進む。
+
+#### Auto の公開条件（D02）
+
+- Sleep の入場判定は `H ≥ F+S`。 `S` は Sleep 前の所有 GPU 使用（Vision 子を含む）と、信頼できる同条件での観測 RAM 増分の大きい側を計測単位で切り上げた値。上流の Sleep RAM guard も使用する。測定不能や不足なら Sleep を試さず、現在の状態を認証付きで照会する。成功応答の後も `asleep + hold`、所有 GPU 0、`H ≥ F` を個別に再確認する。
+- `Sleep → 状態再照会 → Unload → 状態と資源の確認 → 必要時 Shutdown → 最終確認`。Sleep／Unload／Shutdown の各試行は同一操作につき1回まで。HTTP は既存の `Timing.park`、状態と返却の確認は `Timing.settle`、停止は監督の terminate／kill／release と GPU 確認の期限内で扱う。期限超過や通信断を受けた POST は再送せず再照会する。すでに未ロードなら Unload POST を省き、解放と `H` を確認する。Unload 後も `H<F`／RAM 不明、または所有 GPU 返却未確認で所有サーバーが残り、既存回収が安全に成立する場合に Shutdown。子が既に無ければ最終再計測へ進む。
+- 認証済みの解放終端（または検証済み終了）、所有 GPU 0 と `H≥F` が揃ったときだけ Auto の生成結果を公開する。最終値が不足／不明ならその実行をエラーにし、GPU 返却確認済みの場合は RAM 不足／RAM 観測不能として扱う。GPU 返却未確認の場合は回収未確認を主エラーとし、RAM 診断は付随情報。RAM だけの不足は所有故障フラグや過去の有効な生成キャッシュに波及させない。GPU に関する既存の安全制限は確認されるまで保持する。
+- 明示 Sleep で別操作に回復した場合、Sleep の失敗と回復の結果を分ける。明示 Unload／Shutdown は要求された所有資源と GPU の解放で成功を判定し、ホスト RAM の余裕は独立した観測。Auto の公開条件を明示 Unload／Shutdown の成功条件に持ち込まない。
 
 ### A04・A07　Memory Control の状態遷移
 
@@ -115,42 +149,61 @@ Auto は次の順で判定する。Sleep 前の有効空きが `Sleep 追加 RAM
 | Awake、所有かつ idle | RAM を確認し全体 Sleep、`asleep + hold + GPU0` を確認 | 登録 ID 指定で Unload、`unloaded + GPU0` を確認 | 既存の所有停止・回収 |
 | Asleep | hold、GPU 0、RAM を確認済みなら no-op。モデル別 Sleep で hold が無い場合は全体 hold を確立する | 復帰させず所有モデルを Unload、GPU0。hold は残り得る | 復帰させず所有プロセスを回収 |
 | Unloaded | 未ロード状態と GPU0 を証明して no-op | 未ロード状態と GPU0 を証明して no-op。競合で上流が `200 not loaded` を返した場合も再照会して同じ終端を確認 | サーバーが残る場合は所有停止 |
-| Busy／停止中 | 期限付き待機と中断確認。変更未着手で安全なら理由付き busy として終了 | 同左 | 既存の stop と同じ取消し・待機・回収規則 |
+| Busy／停止中 | 期限付き待機と中断確認。変更未着手で安全なら理由付き busy として終了 | 同左 | 自身の受付時に競合を確認し、登録後は R03 の所有停止経路を利用 |
 | 期限・通信断・状態矛盾 | 同じ世代を再観測し、要求した終端を証明できれば再照会で確認した成功として記録。失敗応答済みの操作は後の回復結果と区別。状態不明時は再送を省き安全回復へ | 同左。別操作で回復しても Unload 成功には計上しない | リスナーの消滅に加え、監督・所有子孫・対象 GPU を回収できた場合に成功 |
 
 - `used()` の session PID 追跡は Vision 起動前後と停止前にも行う。既知の PID は開始時刻・世代も併用して再利用を区別し、所有が確かめられない GPU 行や他 UUID への割当てを解放済みに読み替えない。GPU 解放を確認できなければ故障状態を記録し、既存の `cache_available()` を経由した Loader／Generate 祖先のキャッシュ制限を維持する。必要なら未確認発生を世代に結びつけ、回復後に古い署名が誤って復活するか B-4B で検証する。正常な Sleep／Unload／Shutdown は正常な過去の推論値自体を無効化しない。
 - ログとエラーは requested operation、確認経路、回復結果、世代、対象 GPU、RAM／VRAM の観測理由を記録する。本文・画像・鍵は含めない。状態可観測な範囲で busy／RAM／unsupported／transport／unverified を区別する。明示操作が失敗したとき、安全回復の結果が成功でも passthrough を公開しない。
 - External には管理操作も起動も行わない。ノード実行時のモード確認で理由付き拒否。制御リクエストは0件、既存サーバー設定も維持する。既存の検証済み read／Chat の経路はそのまま使う。
 
-### A05・A06・A08　公開ノード、配線と Keep
+#### R03　停止の3経路と公開の境界
 
-1. 一種類の `Basalt Memory Control` を、初版は必須の型付き入力と出力を持つ依存ノードにする。操作は Sleep／Unload／Shutdown、Wake は Generate 内部で実施する。候補の初期型は STRING、IMAGE、BASALT_MESSAGES。V3 `is_input_list=True` と `is_output_list=True` で受け渡しをする。ノード1回につき操作1回、全要素を同じ順序で返す。テンソルの B 軸は分割せず、標準 list の複数要素と区別する。入力 list の中に含まれる Messages のターン列も展開しない。空 list が到達する場合は配線の型を確認できる条件で1回処理し、空 list を返す案。操作選択は単一値として検証する。
-2. `fingerprint_inputs` は `NaN` を返すだけにする。上流 Generate の有効なキャッシュを保持し、同一 Control を複数の下流が使うときは、その prompt で1回だけ実行。別の Control では各1回。順序が必要なら直列リンクにする。結果が no-op でも到達した prompt では再評価し、後続キャッシュは署名変更を受ける。たとえば Control の後ろの画像 sampler は再実行され得るため、必要な依存経路だけに挿入する。通常の Auto ワークフローの Generate、Loader、後続のキャッシュ契約に一律の nonce を追加しない。
-3. MatchType は GUI に型照合を委ねる。製品では操作前に値の型と list 全要素を検証し、少なくとも入力の未接続・異種型・raw API の許容外入力を拒否する。手書き API の下流まで厳密な静的型一致を要求する場合は、型選択の固定ソケット方式や型別ノードが候補。固定ソケットは単一ノードに収められるがポート選択が必要で、型別ノードは公開ノード1種類の方針変更を要する。任意グラフの走査で強制的に制御を挿入する方式は採用しない。Backend 型保証の選択は §4。
-4. Keep を使ったとき、次に実行される Basalt 無関係グラフ、あるいは Control を迂回する部分実行には暗黙の返却機会がない。過去の Keep 推論をキャッシュで使う Generate も `execute()` を通らず、方針を再適用しない。使う条件は、同じ GPU を他処理が要求する前に明示解放を実行するか、対象プロセスが別 GPU を使う運用。後続の画像ノードが有効な依存として Control の出力を消費することを確認する。例として Generate の text → Control (Unload) → CLIP Text Encode を接続できるが、独立した Checkpoint Loader、VAE、別の出力根の実行開始までは順序付けない。最初の GPU 利用が別の枝で始まる場合は、前の prompt で制御と確認まで終えて、後続を別 prompt として直列にキューする。GUI の部分実行では目的の出力根が Control に到達することを確かめる。標準の分岐、キャッシュ、直列実行の範囲で保証し、ComfyUI パッチ、独自監視スレッド、全グラフ書き換えを前提としない。
+現行 `stop()` は `_stopping` の Future を共有し、`_stop_epoch` と `_generation` を進め、登録済みの `_generate` と `_read` を取り消したあと終了を待つ。生成スレッド自身には待機ガードがある。現在の所有回収は `_stop_gpu_owner()` → `_end_child()` → 所有ハンドル／監督の停止と検証に分かれている。[Runtime の登録と終了](https://github.com/un-nyapo/ComfyUI-Basalt/blob/464685e5e32bdc69645c8a42a82594a4858a3145/basalt_bridge/runtime.py#L395-L454) · [現行 stop()](https://github.com/un-nyapo/ComfyUI-Basalt/blob/464685e5e32bdc69645c8a42a82594a4858a3145/basalt_bridge/runtime.py#L795-L869) · [所有回収][bridge-process]
+
+| 経路 | 排他と取消 | 所有回収・終端 |
+| --- | --- | --- |
+| Runtime の外部入口 `stop()`／終了処理 | `_lock` で停止 Future を立て、新規受付を閉じて stop epoch を1回進める。登録済みの Generate／Control／Read と旧 epoch のキュー待ちを取り消す。重複する停止要求は同じ Future を待つ。同スレッドからの呼出は Future 設定・epoch 更新前に拒否する。 | `_lock` も `_queue` も保持せず既存の登録の完了を期限まで待つ。その後、停止 Future の代表だけが `_queue` を取得して回収担当となり、残存する所有ハンドルだけを共通回収経路に渡す。待機期限超過時は回収を横取りせず、その停止 Future を未完了エラーで閉じる。既存の登録・回収ハンドルを維持し、新規受付は回収完了まで抑止する。後続の停止要求が代表になって再確認する。 |
+| Memory Control の明示 Shutdown | Control が既存の `_queue` を取得。 `_lock` で operation、thread、stop epoch、所有世代を登録する。動作中の独立した Read がある場合は既存と同様に競合として返し、操作の受付後は独立 Read の開始を抑止する。自分を取り消さず、他のキュー待ちを無効化しない。 | 自分のトランザクション内で共通回収を直接実行する。未起動・既回収のときは証拠がある場合だけ no-op。公開判定はこの表の後に記載。 |
+| Auto／異常時の所有停止 | 親 Generate／Control が保持する `_queue` と operation を再利用する。読み取り開始中の回復は、既に登録された Read が回収担当である間に限る。独立 Read では登録を維持したまま回収時に `_queue` を取得し、親 operation 下の Read では親が取得したゲートを使用する。新たな公開停止要求として登録せず、epoch を進めない。 | 処理中に外部停止が来ても、いったん自分が始めた所有回収は期限まで終端を確認し、別スレッドに再送させない。生成や明示操作の出力は取消を優先して抑止。回復と元操作の結果を独立して記録する。 |
+
+- `_stop_epoch` は受付取消の世代、子の識別は発行時に不変の `(handle, 起動時刻, child_generation)`。公開停止で状態の世代表示が先に変わっても、以前取得した所有ハンドルの回収権限は別に追跡する。内部停止ではこの識別子で回収を開始し、完了した同一ハンドルを `_lock` 下で取り外す。状態の世代を進めた場合は operation の停止結果に `old → retired` を記録する。別ハンドルの出現、所有識別の不一致、開始後の stop epoch の変更を意図した退役と区別する。正常な退役情報を次回の推論キャッシュ署名に加えない。
+- 共通回収は要求したハンドルをロック下で再照合し、一世代につき同時に1担当だけを認める。ロック外で既存の監督 IPC／保全済み pidfd または既存の所有付き直接子の停止を使用する。ポートや数値 PID から別の所有者を探して停止しない。監督喪失時の保全済みハンドルによる回復は既存の本人性条件が成立する場合に限る。リスナーの inode、同一セッションの子孫、対象 UUID の所有使用行、監督と子の回収を確認し、期限超過ならハンドルまたは観測記録を次の回復に残す。停止猶予を過ぎても、前回発行済みの signal と回収状態を共有し、同じ処理を並行に重複発行しない。
+- 明示 Shutdown の成功は、回収結果が当初の子と一致するか、所有子が無く回収済みの no-op であり、かつ `_lock` 下で operation・epoch・取消・停止 Future を照合して先行の外部停止がないこと。これを結果公開の線形化点とする。最終 check で失敗なら値を返さない。operation と Read はそれぞれ `finally` または現行 Read Future の終端で一度だけ完了通知を出す。通知・登録解除は `_lock` 内、待ちと OS／HTTP 処理はロック外。外部停止は古い operation の完了とゲートの解放後に残存資源を確認する。
+- GPU 返却の未確認が残れば既存の `cache_available()` に伝わる所有故障を維持する。安全な再確認後に解除できる。正常 Shutdown・既に停止済みの no-op はキャッシュを掃除せず、RAM 不足のみでもキャッシュを無効化しない。External では共通回収の選択前に拒否する。
+
+<a id="review-control"></a>
+
+### A05・A06・A08　公開ノード、配線と Keep（D03・D04・R04）
+
+1. 一種類の `Basalt Memory Control` を非 Output Node とし、Sleep／Unload／Shutdown を必須の型付き入出力に接続する。Wake は Generate 内部のみ。V3 MatchType の初期対応型は STRING、IMAGE、BASALT_MESSAGES。 `is_input_list=True` と `is_output_list=True` を使い、接続済みの入力、空でない標準 list、全要素が同じ対応型、操作が単一で有効な選択値であることを実行前に検証する。IMAGE は対応画像 tensor の B 軸を保持し、Messages は既存の履歴検証を利用して履歴構造を維持する。異種要素・非対応・未接続・空 list・不正操作では理由付きで拒否し、制御は0回。有効な list 全体で制御を1回だけ実行し、成功時に要素の型、順序、件数、値を変えずに返す。
+2. `fingerprint_inputs` は `NaN` で Control 自身を再評価し、上流 Generate の有効な署名には触れない。同一 Control を複数の下流が参照しても1回、別々の Control は各1回。到達しない部分実行では0回。順序は直列の配線で示す。Frontend の標準型解決を使う。手書き API の下流型不一致は ComfyUI Backend で事前拒否されない場合があり、入力検証と後続エラーは区別する。全グラフの独自走査・型別公開ノード・単独操作モードは対象外。既存の CPU fixture の空 list 透過は上流仕様の証跡。製品では D03 の拒否を適用する。
+3. 単独操作相当の実行では、文字列定数 → Memory Control → Save Text 等の出力ノードを配置して、その出力に到達する prompt をキューする。画像ワークフロー中なら、例えば Generate の text → Control (Unload) → CLIP Text Encode をつなぐ。これで独立した Checkpoint Loader、VAE、別出力の開始時刻までは順序付けられない。枝が独立して最初に GPU を使う場合は、解放 prompt の正常終了を確認した後に別 prompt をキューする。
+4. Keep の常駐状態は複数のワークフロー間で共有され、現在のグラフの方針だけでは決まらない。別ワークフローの Keep で GPU が残った場合、以前の Auto の Generate がキャッシュヒットすると Runtime 呼出・Auto の返却処理は0件で、残留は継続する。標準 RAM 圧力で古い結果が退避された場合は Auto が再実行され、通常の返却条件を適用する。同じ GPU の後続処理より前に Memory Control を到達する経路で実行し、解放を確認する。別 GPU で競合しない場合の扱いと区別する。通常 Auto のキャッシュを一律に外したり、推論を強制したりしない。部分実行で Control に到達しなかった場合も GPU 返却は発生しない。
 
 ## 3. 追加検証が必要な事項
 
 - OS／CUDA の実測。単独 Load、Wake、Sleep、Unload、Shutdown のピークと安定後の値、両プロセスの cgroup、物理 GPU ごとの観測、Vision の子、復帰失敗と再ロードの実経路を B-4D で採る。CPU の mocked pin／cache と HTTP の確認範囲に native の退避量・プロセス回収性能は含まれない。
-- 部分・全退避の RAM 増分と、CPU に生存するモデル、LoRA clone、ファイル再読込の要否を実際の複数モデルで確認する。複数 GPU 可視状態で非対象モデルと allocator への影響を追加確認するまでは、既に空きがある場合の無操作経路に限る。
+- 部分・全退避の RAM 増分と、CPU に生存するモデル、LoRA clone、ファイル再読込の要否を実際の複数モデルで確認する。複数 GPU で対応候補の退避と allocator の影響を追加観測する。対象退避の許否は §2 の安全条件で判断し、複数 GPU のネイティブ全構成は今回の受入範囲外。
 - 監督喪失／PID 再利用／GPU テレメトリ欠落／途中失敗の競合を Bridge fixture で検証し、外側 list と Vision を含めて操作回数・出力抑止・キャッシュ制限を照合する。生の API 入力検証、旧保存ワークフロー、部分実行と実際の Memory Control は B-4C で再検証する。
 - MOSS Image の対応する配布物・モデル群・ワークフローと入力サイズを実機で固定し、冷間・温間のピークと、Load より前にモデルを配置した両方向の切替を採取する。Cloud 側には Gentoo 実機の B-4 証跡がない。
 
-## 4. ユーザーの仕様判断が必要な事項
+## 4. 承認済み仕様と実装開始前に固定する事項
 
-| 選択 | 推奨案と影響 |
+| ID | 反映した契約 |
 | --- | --- |
-| 機械別 RAM floor と未計測ロード | 既定は上流8 GiB guard以上の保守的な floor とし、機械側で引き上げられる設定を設ける。未計測ロードは十分な余裕のある既存構成に限定して初回計測を許可する案と、プロファイル必須の厳格モードを比較する。具体的な既定マージン、見積りの保管単位、設定キーは B-4D 観測を反映して確定する。MOSS 専用の既定値は置かない。 |
-| Auto の最終 RAM 不足／観測不能 | 所有 GPU 返却と有効空きを確認し、利用者が設定した厳格 floor は所有 Shutdown 後にも未達ならエラーにする案。未設定の既定動作については、GPU 返却を証明できたときに警告と出力を許す案と、RAM 安全のため出力を止める案がある。厳格試験では出力を抑止する。未解放の可能性が残る場合はいずれの案でも出力抑止。 |
-| MatchType と API 型保証 | GUI での型付き passthrough と API での実値検査を採用する案。API 側で下流まで静的保証が必要なら、固定型を選ぶソケット方式を優先。型別公開ノードは最後の代替。空 list で操作する方針も CPU 結果を踏まえ承認対象とする。 |
-| 一種類のノードで制御だけ実行する必要性 | まずデータ依存付きの非 Output Node を採用し、到達性を配線で明示する案。単独操作が必要なら同じノードの専用モードを検討する。Output Node 化だけでは再実行は保証されず、未接続の実行根や部分実行の体験も変わる。GUI に見える操作は Sleep／Unload／Shutdown の3種類を維持する。 |
-| External の明示 Auto 値 | External の旧入力の省略を受け入れ、明示した `memory_policy` は値を問わず拒否する案。Managed のまま保存した Auto グラフを External に持ち込む互換性を重視するなら、明示 Auto だけを無制御の既定として受理できる。いずれも制御 POST／OS 操作／設定変更は0。 |
+| D01 | [A02・A03](#review-memory) の RAM floor は8 GiBを出発点とし、マシン単位で引上げ可能。観測値を使う場合と未計測初回の分岐を定義し、手動プロファイル無しで評価する。 |
+| D02 | 同節の Auto 公開条件は、所有 GPU 返却と RAM floor の両方を必須とする。RAM と所有回収のエラー・キャッシュの影響を分ける。 |
+| D03 | [型と Keep](#review-control) の MatchType、初期3型、空／異種 list 等の事前拒否、全要素に対して1回の操作。手書き API の下流型検証の限界を明示する。 |
+| D04 | 同節でデータ依存の非 Output Node とする。文字列定数を接続し、その出力を消費する Output Node を置くことで、LLM 生成なしに明示制御を発火できる。 |
+| D05 | [Memory Policy](#memory-policy-と実行単位) の External 規則を採用し、旧グラフの省略と明示 Auto を受け入れる。 |
+
+B-4B の着手前にレビュー対象として固定するのは、予算の単位・比較式と観測の無効条件、1回の初回分岐と標準回収の上限、複数 GPU で許容する作用、終端の公開条件、停止の責務と世代、D03〜D05 の契約。マシン単位の RAM floor は8 GiBを下限とする。B-4D／E では単独／切替を測定し、上限確認済みの経路で使う実測ピーク、アイドル基準、観測分解能、実機ケースの中止水準を決める。これらは実測値の調整であり、アルゴリズムの意味や公開仕様の決定を実機まで先送りする項目ではない。マシン設定の名前や状態を持つ構造体の名前は B-4B レビューで決める。
 
 ## 5. B-4B 以降の実装計画
 
 | 工程 | 変更と工程終了条件 |
 | --- | --- |
-| B-4A | 固定版調査と CPU 試験、仕様選択肢、実機受入の設計を本 PR に格納。ChatGPT レビューとユーザー承認で設計を確定。 |
+| B-4A | 固定版調査と CPU 試験、D01〜D05 と R01〜R04、実機受入の設計を本 PR に格納。ChatGPT レビューとユーザー承認で設計を確定。 |
 | B-4B | Integration の観測と限定的な RAM／VRAM 仲介、Runtime 排他内の制御、明示操作と安全回復の結果分離、Auto の再確認を追加。GPU 不要 fixture に下記 B01〜B05 を組み込み、レビュー承認を得る。 |
 | B-4C | Loader の生成時方針、単一の Memory Control、型・list・キャッシュの結合。C01〜C04 と既存互換性を固定2版で再確認し、工程承認を得る。 |
 | B-4D | Gentoo の基礎。SD1.5 と既存 Basalt／Vision で観測と中止条件、部分退避、明示操作、回復・終了を確認。測定手順と B-4E の閾値を承認。 |
@@ -162,38 +215,46 @@ Auto は次の順で判定する。Sleep 前の有効空きが `Sleep 追加 RAM
 
 | ID | 合格条件 |
 | --- | --- |
-| B01 | cgroup v1/v2、祖先／親子、十分／不足／測定不能／退避前後の悪化を数値 fixture で再現。Load と Wake の個別予算、RAM pressure callback 不在、別 GPU を触らない拒否、UUID が一致するデバイスの選択、実測後の判断を確認。 |
-| B02 | Sleep 前後の RAM、VRAM の再確認と Unload／Shutdown の代替。意図した操作、確認した上流状態、回復結果の区別。busy／no ram／unsupported／lost reply、既未ロード、hold 残存、no-op、期限のケースを検証。 |
-| B03 | 認証・リスナー本人性、子の世代変更、停止競合、中断、Vision 追跡を確認。不明時の出力0、キャッシュの安全な利用制限、Chat の暗黙の再送0、External の制御 POST・プロセス操作・設定変更0。 |
-| B04 | Managed の Auto／Keep／Sleep／Unload、論理 Batch 1回、失敗時に既存回復を選択。実効設定同値で再起動0、明示操作の未起動時に起動0、Sleep→Unload→Generate の再開確認。 |
-| B05 | `python -B -m unittest discover -v` と固定 Basalt の fixture、固定版 ComfyUI の CPU・CI を通し、B-1〜B-3 の受入基準を追跡。 |
-| C01 | 旧ノード ID、入出力型・順序、旧 GUI／API、既定 Auto、Vision、Batch、Messages を維持。External の表示と受理範囲を承認仕様に一致させる。 |
-| C02 | STRING、IMAGE、BASALT_MESSAGES と標準 list の保存・再読込、API、空 list、異種 list や非対応値の処理。IMAGE バッチの B 軸、値・順序・件数、同一入力参照を維持する。 |
-| C03 | 再評価、no-op、重複参照、複数 Control、到達不能／部分実行、変更前後の署名と Chat 呼び出し数を固定2版で照合。入力固定・後続変更の通常 Auto で不要な Chat は0件。 |
-| C04 | Keep をキャッシュしたときの残留を再現し、Control を経由して所有インスタンスを解放できることを確認する。操作失敗時に downstream へ渡す値は0。 |
+| B01 | cgroup v1/v2、祖先／子の限界、四象限と測定不能を数値 fixture で確認する。両方十分で回収0件、VRAM十分・RAM不足でキャッシュ回収のみ、部分要求にも全退避分の RAM 加算、退避後の悪化で Load／Wake 0件。未計測の許可と拒否（アイドル／ガード／圧力／予算）および Wake の冷間移行を再現する。 |
+| B02 | Auto の Sleep／Unload／Shutdown 後の状態・所有 GPU・RAM を再確認し、RAM 不足／観測不能と GPU 返却未確認を別判定する。どちらも当該結果0件。RAM のみの場合は恒久故障・過去キャッシュ無効化0。明示 Unload／Shutdown は RAM floor 未達でも所有資源解放を確認すれば成功。busy／no ram／unsupported／lost reply、既未ロード、hold 残存、期限を確認する。 |
+| B03 | 明示 Shutdown の自己取消0・自己待機0、Auto 回復がゲートを維持、外部停止との競合で1担当・二重回収0。未起動／既回収、所有変更、監督喪失、取消、期限超過、正常終了後の過去キャッシュ維持を fixture で照合。GPU 未確認時の出力0とキャッシュ制限、Chat 再送0を確認する。 |
+| B04 | 複数 GPU fixture で UUID が一致する対象 `device` の候補のみ退避し、対象外モデルの退避要求0。allocator flush の呼出と未使用キャッシュの可能な副作用をモデル退避と別に数える。UUID 不明、他 GPU の生きた参照を保護できない RAM 回収、仲介不能を別々に判定する。Managed の4方針、論理 Batch 1回、失敗時回復、実効設定同値で再起動0、Sleep→Unload→Generate を維持する。 |
+| B05 | GPU 不要回帰、固定 Basalt fixture、固定 ComfyUI CPU／CI で B-1〜B-3 の既存契約を確認。 |
+| C01 | 旧ノード ID、入出力、旧 GUI／API、既定 Auto、Vision、Batch、Messages を維持。External は省略と明示 Auto の通常推論、Keep／Sleep／Unload と Control の理由付き拒否を確認。拒否時 Chat 0、制御 POST・OS 操作・設定変更は全ケース0。 |
+| C02 | STRING、IMAGE、BASALT_MESSAGES の標準 list の保存・再読込、API、B軸／履歴と要素の維持。異種／非対応・未接続・空 list・不正操作は制御0件。非 Output Node で指定の出力が Control に到達した場合にだけ実行。 |
+| C03 | 部分実行・同じ Control の重複参照・変更前後の署名を固定2版で照合。画像生成側だけの Seed を変更し、画像生成は1回、同じ Basalt Generate の追加 Chat は0。 |
+| C04 | ①Auto の生成とキャッシュ ②別グラフの Keep で GPU 常駐 ③同じ Auto を再実行 ④Cache hit、Runtime 呼出0、所有 GPU の常駐継続を観察 ⑤Control を経由して所有 GPU を解放、追加 Chat 0で後続を継続。明示操作失敗時の passthrough は0。 |
 
-### A09　Gentoo での基礎と MOSS 双方向切替
+### A09　Gentoo での基礎と MOSS 双方向切替（R04）
 
 実機固定条件は Ryzen 9 5950X、RTX 5070 Ti 16 GB、RAM 約64 GiB、swap なし、ComfyUI 0.47.0／Frontend 1.61.13、Basalt 0.7.3、Qwen4-35B-A3B-Unbound NVFP4、Context 8192、KV int8。本体 SHA と CUDA ドライバー・PyTorch、モデル／Projector／設定・ワークフローのリビジョンを採取する。同じ ComfyUI PID と起動時刻、同じ物理 GPU UUID、標準の同時実行数1を確認し、各ケースでは明示した依存または別 prompt の完了確認で順序を固定する。同じ入力で実処理がキャッシュ省略されるケースはキャッシュ試験に分け、実ロードを要するケースは一致した fixture と記録でキャッシュ有無を確認する。
 
 | 順序／ID | 実施条件と合格 |
 | --- | --- |
-| D01 基礎・単独測定 | Basalt と SD1.5 を個別に確認し、Basalt の cold Load、warm Wake、Vision、Sleep、Unload、Shutdown の前／中ピーク／終端を取得。所有 GPU、cgroup、PSS／RSS、コマンド回数を照合する。GPU を使うプロセスと CPU 残留を識別する。 |
-| D02 基礎切替 | SD1.5 からも Basalt からも開始し、Load 前の RAM-only と GPU 常駐、既存モデルの再利用、Sleep→Unload、Keep→明示操作、中断後の回復を安全な空き条件で確認。再起動・再 Load の有無を記録。 |
-| D03 回収 | Vision／Batch の途中失敗・停止および通常停止の回収を再確認。所有の子孫・listen・対象 GPU を確認。中断で最初の失敗と回復を区別し、出力抑止を照合する。SD1.5 の結果は基礎判定に用いる。 |
-| M01 MOSS 単独 | 承認対象の MOSS 構成について、最小の既知正常入力から冷間／温間を分けて測定。Checkpoint／encoder／VAE・各段のロード、patcher・参照・GPU 配置とピークを識別。少なくとも安定した反復を収録し、安全 floor と VRAM 条件を固定してから結合試験へ進む。 |
+| GD01 基礎・単独測定 | Basalt と SD1.5 を個別に確認し、Basalt の cold Load、warm Wake、Vision、Sleep、Unload、Shutdown の前／中ピーク／終端を取得。所有 GPU、cgroup、PSS／RSS、コマンド回数を照合する。GPU を使うプロセスと CPU 残留を識別する。 |
+| GD02 基礎切替 | SD1.5 からも Basalt からも開始し、Load 前の RAM-only と GPU 常駐、既存モデルの再利用、Sleep→Unload、Keep→明示操作、中断後の回復を安全な空き条件で確認。再起動・再 Load の有無を記録。 |
+| GD03 回収 | Vision／Batch の途中失敗・停止および通常停止の回収を再確認。所有の子孫・listen・対象 GPU を確認。中断で最初の失敗と回復を区別し、出力抑止を照合する。SD1.5 の結果は基礎判定に用いる。 |
+| M01 MOSS 単独 | 承認対象の MOSS 構成について、最小の既知正常入力から冷間／温間を分けて測定。Checkpoint／encoder／VAE・各段のロード、patcher・参照・GPU 配置とピークを識別。以下の反復で安全 floor と VRAM 条件を固定してから結合試験へ進む。 |
 | M02 Unload | `Basalt → MOSS → Basalt` と `MOSS → Basalt → MOSS` の両方。前半が GPU を明示的に解放または安全に退避してから後半が入場。3段すべて所定の処理・保存が成功し、GPU UUID、状態、ピーク、実際の POST、再ロード、後続画像を照合。 |
 | M03 事前ロード | 最初の Basalt 推論より先に MOSS の CHECKPOINT 相当／UNet・CLIP／複数 encoder・VAE を RAM に置くケースと、実際に GPU 完全／部分常駐させるケース。手元で対応する LoRA の場合は適用済み clone を追加し、別モデル／前回キャッシュも含める。後続が同じオブジェクトを引くケースと、標準回収で Loader 再実行が起こるケースを区別して記録。固定ワークフローに存在しない部品は実物の構成と理由を記録し、基礎試験で対応経路を確認する。 |
 | M04 Sleep | M02〜M03 の両方向を全体 Sleep と Generate の自動 Wake で確認。RAM floor の事前・事後を満たす場合のみ。hold と所有 GPU 0、Wake 後の世代／子エンジン、再ロードの有無を照合。RAM 余裕が基準未達なら Sleep は未実施として扱い、Unload 成功を Sleep 合格に算入しない。 |
 | M05 Auto | 両方向・事前ロードで再実施。事前観測が Sleep を許すケースでは Sleep と事後確認、保守閾値が許さない安全なケースでは Unload への選択を確認する。RAM 不足の強制注入は CPU fixture に限る。安全な既存負荷で成立しない実機条件には保留理由と再現条件を記録。 |
 
+**反復と合否。** GD01／M01 の各構成について冷間3回（明示 Shutdown／通常の回収後に開始）、温間はウォームアップ1回と計測5回。GD02 と M02〜M05 は各方向・開始状態・方針につきウォームアップ1往復と計測5往復。同一試験列の途中では ComfyUI を再起動せず、未完了／中止は回数に足さない。基礎試験の GD03 は終了経路ごと3回。最低回数が揃わなければ未実施／保留として報告する。C03・C04 の交差と External の C01 は実機でも各シナリオを3回反復し、明示 Auto の External 推論成功と、拒否時の制御 POST／OS 操作／設定差分0を対照にする。
+
+**安定判定。** 同一条件、同一の終端状態（例えば Unloaded と Asleep を分ける）、同じ待機時間で比較する。操作のない安定状態で5サンプルを採り、各指標の自然変動帯を `max(観測の最小刻み, 無操作サンプルの最大−最小)` とする。使用量は増加方向、空き量は減少方向を観察。5回の安定後サンプルで帯を継続的に超え、末尾3点が同方向に進むなら異常増加として保留し、同じケースで所有残留・匿名 charge・file cache／再読込・他プロセスを切り分ける。安定判定の待機時間とサンプル間隔は単独測定から決め、全反復で固定・記録する。各回の安全 floor 割れ、未回収所有 PID／VRAM、cgroup OOM イベント増加、処理失敗は反復を停止し、その場で FAIL または事前条件による未実施と判定する。保持を期待する Keep は常駐値を別系列にし、明示解放後に GPU0を確認する。
+
+**再読込と原因分類。** Loader の実行記録、モデルオブジェクト同一性と標準 cache hit、対象プロセスのモデルファイル open／read または許可済みのファイル I/O 記録を別々に採る。mmap 経由の page fault と Loader 再実行、Basalt の Load／Wake POST と実エンジンの再起動を区別する。RAM-only では先行 Loader 後にモデル別 GPU residency が無い証拠を、GPU 事前常駐では対象 UUID 上の完全／部分常駐を先に確認する。MOSS 側だけで再現するモデル／ワークフローや単独予算の問題は MOSS ケースに記録する。標準の所有、キャッシュ、操作、公開条件に違反すれば一般契約の FAIL とし、MOSS 単独の不足と混同しない。切り分け不能は保留。
+
 各操作前に CPU と GPU の予算を照合し、確認できない値、所有照合の不一致、観測限界、想定外の別プロセス、直近のメモリ圧力イベント、前工程で決めた floor 不足があれば次のロードをキューしない。進行中に予算割れが観測された場合は新規操作を中止し、既存の中断と所有回収の経路を使う。意図的な OOM、ページキャッシュの全破棄、swap の追加、他ユーザーのプロセスへの介入は試験条件に含めない。
 
 各試行の前／直前／最中（取得可能なピーク）／直後／安定後を単調時計の操作 ID とともに保存する。GPU UUID と所有 PID／起動時刻、NVIDIA の driver free と process usage、`MemAvailable`、`memory.current/max/high/stat/events` または v1 代替、PSS／RSS の anon・file・shmem・locked、モデル配置、ComfyUI の cache hit と Loader count、Baseline・Load／Wake／Sleep／Unload／Shutdown 数、出力と診断、中止理由を記録。PSS／RSS やページキャッシュの揺れ、短時間サンプリングで取り逃がした peaks は明示する。鍵・ユーザー入力・個人パスを除いた証跡と PASS／FAIL／保留／未実施の個別判定を返す。[既存の記録方針](testing.md#記録する証跡)
 
+**永続証跡。** B-4 専用 test clone と、その作業用永続領域の `b4-acceptance/<bridge-sha>/<case>/<attempt>/` を用いる。ソースを毎回 clean な指定 SHA に固定し、実験設定、OS／cgroup／CUDA／上流の版、GUI 保存と API JSON、サンプル入力の識別、実行／復元スクリプト、主ログとスナップショットを収める。秘密を含むローカル設定はディレクトリ0700・ファイル0600で保持し、返却用には鍵・認証ヘッダ・秘密パス・非公開入力を除いた別コピーを作る。失敗と再試行は attempt を別ディレクトリにし、上書きせず開始・停止・判定を保存する。既存環境を変更する試験はその差分と元設定、使用したモデル配置・環境変数、明示停止から元に戻す手順を復元用スクリプトに残す。シェルの終了コードは元プロセスの `wait` または実行直後に採取し、`tee` 等の終了コードと混同しない。ログと観測には boot ID／PID／開始時刻と物理 GPU UUID の対応を記録し、別プロセスの行を回収と読み替えない。保存・復元と証跡の照合も受入項目とする。
+
 ## 7. 実装開始可否
 
-B-4A は設計レビューに進める。固定点のメモリ管理と制御経路、CPU で確認した ComfyUI 結合を土台に、§4 の選択と ChatGPT のレビューを経てユーザーが承認した時点で B-4B 着手可。B-4A では製品の実装と Gentoo の正式受入には着手していない。
+B-4A は設計レビューに進める。D01〜D05 は反映済み。R01〜R04 の差分の ChatGPT 再レビューとユーザーの工程承認が揃った時点で B-4B 着手可。B-4A では製品の実装と Gentoo の正式受入には着手していない。
 
 [c47-tree]: https://github.com/Comfy-Org/ComfyUI/tree/7f20a415bf002e077efb04698fe8e49bf610a01c
 [c49-tree]: https://github.com/Comfy-Org/ComfyUI/tree/48fda4d98b8af6057f294cc2e41f2d1750149455
@@ -240,6 +301,10 @@ B-4A は設計レビューに進める。固定点のメモリ管理と制御経
 [f21-match]: https://github.com/Comfy-Org/ComfyUI_frontend/blob/1082394b04f364e9298afc4a00741fff05ecc423/src/core/graph/widgets/dynamicWidgets.ts#L406-L502
 [b73-load]: https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/service_load.py#L84-L150
 [b73-native]: https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/src/platform/memory_available.cpp#L155-L291
+[b73-native-guard]: https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/src/platform/memory_available.cpp#L302-L365
+[b73-native-start]: https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/src/program/cli/startup.cpp#L181-L190
+[b73-native-default]: https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/include/basalt/platform/memory.hpp#L220-L225
+[b80-native-default]: https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/include/basalt/platform/memory.hpp#L220-L225
 [b73-floors]: https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/docs/running.md#L342-L359
 [b73-wake]: https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/service_load.py#L366-L412
 [b73-engine]: https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/engine/process_control.py#L91-L142

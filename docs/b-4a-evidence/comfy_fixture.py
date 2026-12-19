@@ -10,6 +10,7 @@ from server import PromptServer
 MESSAGES = io.Custom("BASALT_MESSAGES")
 COUNTS = Counter()
 VALUES = {}
+STATE = {"resident": False}
 
 
 class PolicyLoader(io.ComfyNode):
@@ -47,6 +48,7 @@ class Generate(io.ComfyNode):
     def execute(cls, policy, seed):
         COUNTS["generate"] += 1
         COUNTS["policy:" + policy] += 1
+        STATE["resident"] = policy == "Keep"
         texts = [f"{seed}:first", f"{seed}:second", f"{seed}:third"]
         images = [torch.full((2, 2, 3, 3), 0.25), torch.full((1, 3, 2, 3), 0.75)]
         messages = [(("user", texts[0]),), (("user", texts[1]), ("assistant", texts[2]))]
@@ -77,6 +79,8 @@ class ControlFixture:
     def execute(cls, value, operation, fingerprint):
         selected, = operation
         COUNTS["control:" + selected] += 1
+        if selected != "No-op":
+            STATE["resident"] = False
         return io.NodeOutput(value)
 
 
@@ -157,10 +161,29 @@ class EmptySink(Sink):
         return io.NodeOutput()
 
 
+class ReviewSink(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="B4AProbeReviewSink", is_output_node=True, is_input_list=True,
+            inputs=[io.String.Input("value", force_input=True), io.Int.Input("image_seed"),
+                    io.Boolean.Input("needs_release", default=True, optional=True)],
+        )
+
+    @classmethod
+    def execute(cls, value, image_seed, needs_release=(True,)):
+        assert len(value) == 3 and all(text.startswith(("41:", "42:")) for text in value)
+        if needs_release[0] and STATE["resident"]:
+            COUNTS["review:blocked-image-work"] += 1
+            raise RuntimeError("Synthetic image processing requires a free GPU")
+        COUNTS["review:image-work"] += 1
+        return io.NodeOutput()
+
+
 class Fixture(ComfyExtension):
     async def get_node_list(self):
         return [PolicyLoader, Generate, Control, TerminalControl, Sink, ImageSink, MessagesSink, Independent,
-                Empty, EmptySink]
+                Empty, EmptySink, ReviewSink]
 
 
 async def comfy_entrypoint():
@@ -172,3 +195,10 @@ async def counts(request):
     from aiohttp import web
 
     return web.json_response(dict(COUNTS))
+
+
+@PromptServer.instance.routes.get("/b4a-probe-state")
+async def state(request):
+    from aiohttp import web
+
+    return web.json_response(STATE)

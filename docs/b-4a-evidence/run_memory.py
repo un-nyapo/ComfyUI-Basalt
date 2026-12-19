@@ -73,3 +73,34 @@ finally:
     memory.set_ram_cache_release_state(None, 0)
 assert not torch.cuda.is_initialized()
 print(f"only inactive cache entry removed; live tensor reference preserved PASS ({sha})")
+
+# Check a protected model on the same device as well as a live model on the other device.
+protected = Mock(device=target)
+other_model.reset_mock()
+target_model.reset_mock()
+allocator_cache = {target: 8, other: 4}
+live_other = other_model.model
+
+
+def empty_unused_allocator():
+    # Emulate the all-device loop in Torch native emptyCache.
+    for device in allocator_cache:
+        allocator_cache[device] = 0
+
+
+with (
+    patch.object(models, "current_loaded_models", [target_model, protected, other_model]),
+    patch.object(models, "cleanup_models_gc"),
+    patch.object(models, "get_free_memory", return_value=0),
+    patch.object(models, "soft_empty_cache", side_effect=empty_unused_allocator) as empty,
+):
+    assert models.free_memory(100, target, keep_loaded=[protected, other_model]) == [target_model]
+    target_model.model_unload.assert_called_once()
+    protected.model_unload.assert_not_called()
+    other_model.model_unload.assert_not_called()
+    assert models.current_loaded_models == [protected, other_model] and other_model.model is live_other
+    empty.assert_called_once()
+    assert allocator_cache == {target: 0, other: 0}
+
+assert not torch.cuda.is_initialized()
+print("Protected and unrelated live models preserved; optional allocator side effect modeled separately PASS")

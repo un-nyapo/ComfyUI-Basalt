@@ -79,3 +79,38 @@ python3.12 -B -m unittest discover -q
 ```
 
 Bridge の単体・結合回帰は143件成功。B-4 の実装後は固定版ごとの追加 CI と Gentoo の単独測定・切替を区別して記録する。
+
+<a id="review-evidence"></a>
+
+## R01〜R04 追加検証
+
+旧試行の保存結果はそのまま履歴として参照できる。B-4A-R01〜R04 は固定2版で下記を追加した。
+
+- R01 の数値 fixture は四象限、退避前後の予算、Wake の冷間側、未計測初回の許可と拒否、Auto の診断区別を5件で照合した。数値と手順の検証用であり、製品 Runtime の入場判定は B-4B で結合する。
+- R02 は上流の `free_memory()` と CPU のモデルダブルを用い、対象1件に限定した `keep_loaded`、対象外・保護モデルの退避0、allocator 解放呼出を検証した。他デバイスの未使用 cache 解放は Torch ソースに沿ったダブルを使った。
+- R03 は現行 Runtime の既存6ケースを抜粋再実行した。外部停止の取消、停止競合、監督喪失と後着通知、回収期限超過、signal の重複抑止、所有 GPU 返却未確認のフラグを確認した。新しい明示 Shutdown と Auto 側停止の競合は B-4B の受入項目。
+- R04 は実 ComfyUI の CPU executor で、模擬状態を使って Auto → 別グラフ Keep → 元の Auto → 画像側だけ変更 → 明示解放を確認した。Cloud の既定 RAM pressure では別グラフへの切替時に古い Auto 出力が回収され得るため、既定でも発生した分岐を記録した。キャッシュヒット経路は上流の試験起動オプション `--cache-ram 0 0` を使い、Runtime 呼出0に相当する生成カウンタを照合した。この設定は CPU 実験だけに適用する。新しい製品操作と Gentoo／MOSS は後続工程で検証する。
+
+上の環境準備を済ませ、同じ checkout から実行する。ComfyUI 用の Python は上で用意した CPU wheel を使用する。固定2版の出力を別々の作業先に保存する。
+
+```bash
+python3.12 -B "$b4a_probe/run_review_memory.py"
+
+for b4a_version in 047 049; do
+    "$b4a_cpu" -B "$b4a_probe/run_memory.py" "work/b4a/comfy$b4a_version"
+    "$b4a_cpu" -B "$b4a_probe/run_review_comfy.py" \
+        "work/b4a/comfy$b4a_version" "work/b4a/review-comfy-$b4a_version"
+    "$b4a_cpu" -B "$b4a_probe/run_review_comfy.py" \
+        "work/b4a/comfy$b4a_version" "work/b4a/review-default-$b4a_version" --observe-default
+done
+
+python3.12 -B -m unittest -v \
+    tests.test_generate.ManagedGenerateTests.test_b11_unverified_release_suppresses_output_and_latches \
+    tests.test_generate.ManagedGenerateTests.test_b12_public_stop_cancels_in_flight_without_resend \
+    tests.test_runtime.ManagedTests.test_c12_stop_timeout_preserves_handle_if_kill_cannot_reap \
+    tests.test_runtime.ManagedTests.test_c13_start_cancelled_and_duplicate_stop_share_result \
+    tests.test_supervisor.SupervisorTests.test_lost_supervisor_recovers_only_after_exit_and_late_callback_cannot_change_next_attempt \
+    tests.test_supervisor.SupervisorTests.test_single_child_does_not_resend_same_stop_signal
+```
+
+[R01 数値 fixture](results/review-r01.txt) · [R02／R04 ComfyUI 0.47.0](results/review-comfy-047.txt) · [R02／R04 ComfyUI 0.49.0](results/review-comfy-049.txt) · [R03 Runtime 回帰](results/review-r03.txt)
