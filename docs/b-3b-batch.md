@@ -1,6 +1,6 @@
 # B-3B Basalt Batch Generate
 
-B-3A 段階レビュー対象 `535dd87f6d3e0047919bd4381246ba4858634e08` を基準とする。[B-3 のドラフト PR](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
+B-3A 段階レビュー対象 `535dd87f6d3e0047919bd4381246ba4858634e08` を基準とする。[B-3 の PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
 
 ## 使い方
 

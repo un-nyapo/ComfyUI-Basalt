@@ -301,3 +301,7 @@ B-2 の正式対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。
 ## B-3C の会話履歴
 
 2026-12-18 に同じ固定 SHA の 0.7.3／0.8.0 で、OpenAI 変換が `content` と `reasoning_content` を別に扱うことを確認した。Bridge は応答の `content` をそのまま履歴に入れ、構造化された reasoning は別出力に残す。両版は assistant 本文の冒頭にある完全な `<think>…</think>` ブロックをテンプレート向けに保持する。このため本文に含まれるタグを上流が思考として扱う場合がある。固定版試験でも OpenAI 変換とタグ処理を確認する。[0.7.3 のタグ処理](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/frontend.py#L498-L539) · [0.8.0 のタグ処理](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/frontend.py#L499-L540)
+
+## B-4A の固定版確認
+
+2026-12-19 UTC。ComfyUI `7f20a415bf002e077efb04698fe8e49bf610a01c`／`48fda4d98b8af6057f294cc2e41f2d1750149455`、Frontend 1.61.13／1.61.21、Basalt `7bfd9828d1e3884098b591988b09e1d44c4429a0`／`bb70ebecd4fa0a0413aceaa42922f36b3fe810b7` を照合した。RAM と GPU の退避経路、`pins_required` と `ram_required`、全体 Sleep の hold、V3 MatchType の GUI／API の差と標準キャッシュを確認した。対応下限は B-2 の受入値を継続する。ネイティブ GPU 動作と正式受入は B-4D／E で判定する。[固定 SHA のソースと設計案](b-4a-memory-design.md) · [CPU 技術検証の手順と結果](b-4a-evidence/README.md)

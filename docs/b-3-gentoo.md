@@ -1,6 +1,6 @@
 # Gentoo での B-3 正式受入
 
-正式受入対象の Bridge SHA は `56f3d0433384285da8c44d6de4d5d8a27847c104`。G01〜G18 の返却証跡は別の記録で判定する。補足試験も同じ SHA のクリーンな worktree で実施する。[証跡レビュー](b-3-gentoo-record.md) · [ドラフト PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
+正式受入対象の Bridge SHA は `56f3d0433384285da8c44d6de4d5d8a27847c104`。G01〜G18 の返却証跡は別の記録で判定する。補足試験も同じ SHA のクリーンな worktree で実施する。[証跡レビュー](b-3-gentoo-record.md) · [PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
 
 ## 1. 試験用のチェックアウトとデータ
 
