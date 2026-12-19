@@ -87,3 +87,7 @@ python -B -m tests.upstream_memory_models /path/to/ComfyUI
 python -B -m tests.upstream_cpu /path/to/ComfyUI
 python -B -m tests.upstream_basalt /path/to/Basalt
 ```
+
+### CI の既存 C17 同期競合
+
+先行 HEAD `30c6c5ca` の push CI の Python 3.12 で、既存 C17 がソケットの権限を `0755` と観測した。ローカルでも先行 HEAD で `0700` を一度観測した。どちらもホストの umask に従った `bind()` 直後の値で、テストの待ち条件は `chmod(0600)` と `listen()` の完了を待っていなかった。テストは既存の import 完了通知を期限付きで読み、その後に従来の権限・接続・拒否のアサーションを実行する。製品の IPC 実装と既存の待機期限は維持した。[失敗ジョブ](https://github.com/un-nyapo/ComfyUI-Basalt/actions/runs/50489075395/job/155787504571) · [IPC 初期化](../basalt_bridge/testing.py)
