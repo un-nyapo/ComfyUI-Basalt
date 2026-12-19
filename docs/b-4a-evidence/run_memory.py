@@ -104,3 +104,33 @@ with (
 
 assert not torch.cuda.is_initialized()
 print("Protected and unrelated live models preserved; optional allocator side effect modeled separately PASS")
+
+# Exercise the fixed upstream's real model_unload branch with a patcher double.
+gib = 1 << 30
+card_total, candidate_bound = 16 * gib, 4 * gib
+patcher = Mock(parent=None, load_device=target, offload_device=torch.device("cpu"))
+patcher.loaded_size.return_value = candidate_bound
+patcher.model_size.return_value = candidate_bound
+candidate = models.LoadedModel(patcher)
+candidate.real_model = Mock()
+candidate.model_finalizer = Mock()
+protected.reset_mock()
+other_model.reset_mock()
+with (
+    patch.object(models, "current_loaded_models", [candidate, protected, other_model]),
+    patch.object(models, "cleanup_models_gc"),
+    patch.object(models, "get_free_memory", return_value=card_total),
+    patch.object(models, "DISABLE_SMART_MEMORY", False),
+    patch.object(models, "soft_empty_cache") as empty,
+):
+    evicted = models.free_memory(card_total + candidate_bound, target, keep_loaded=[protected, other_model],
+                                 for_dynamic=False, pins_required=0)
+    assert evicted == [candidate] and models.current_loaded_models == [protected, other_model]
+    patcher.detach.assert_called_once_with(True)
+    patcher.partially_unload.assert_not_called()
+    protected.model_unload.assert_not_called()
+    other_model.model_unload.assert_not_called()
+    empty.assert_called_once()
+
+assert not torch.cuda.is_initialized()
+print(f"R05: capacity plus candidate bound forces only the selected whole detach PASS ({sha})")

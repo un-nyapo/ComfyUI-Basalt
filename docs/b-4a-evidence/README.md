@@ -114,3 +114,22 @@ python3.12 -B -m unittest -v \
 ```
 
 [R01 数値 fixture](results/review-r01.txt) · [R02／R04 ComfyUI 0.47.0](results/review-comfy-047.txt) · [R02／R04 ComfyUI 0.49.0](results/review-comfy-049.txt) · [R03 Runtime 回帰](results/review-r03.txt)
+
+<a id="r05-evidence"></a>
+
+## R05 初回メモリ仲介
+
+修正開始点はドラフト PR #5 の `6bf4cdb00a7bcdf07fcd1cb615dbf88998cbba34`。数値 fixture の8ケースで、基準なしのアイドル、事前常駐からの候補限定退避と初回採取、全退避 RAM 予算不足、観測不能・管理外、既知コンテキストと説明可能な変動、未使用 allocator だけの回収、初回 Wake の冷間予算を照合した。GPU UUID・PID／開始時刻の証拠、ケース終端の RAM／圧力／期限／取消も入力として与えている。
+
+固定2版の `free_memory()` と `LoadedModel.model_unload()` を CPU で呼び出し、アイドル基準を使わず、総容量＋候補の常駐上限によって、対象候補だけが全 detach に進むことを確認した。パッチャー、観測値、allocator 解放はダブルを使用した。実 GPU のコンテキスト帰属、採取時期、退避と POST の統合は B-4B の B01-R05、実機の初回経路は B-4D の GD02-R05 で確認する。
+
+```bash
+python3.12 -B "$b4a_probe/run_review_idle.py"
+python3.12 -B "$b4a_probe/run_review_memory.py"
+for b4a_version in 047 049; do
+    "$b4a_cpu" -B "$b4a_probe/run_memory.py" "work/b4a/comfy$b4a_version"
+done
+python3.12 -B -m unittest discover -q
+```
+
+[数値 fixture と固定2版の結果](results/review-r05.txt) · [設計と GD02-R05](../b-4a-memory-design.md#review-r05)
