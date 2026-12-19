@@ -52,6 +52,12 @@ def _file_identity(path: Path, label: str, *, execute=False):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _shipped_profiles(root: Path):
+    directory = root / "data" / "profiles"
+    return tuple((path, _file_identity(path, "a Basalt profile"))
+                 for path in sorted(directory.rglob("*")) if path.is_file())
+
+
 def _child_environment(python: Path) -> tuple:
     environment = os.environ.copy()
     host_python_roots = {
@@ -397,6 +403,7 @@ class ProcessManager:
         for source in sorted(server.rglob("*")):
             if source.suffix in (".py", ".jinja") and "tests" not in source.relative_to(server).parts:
                 files.append((source, _file_identity(source, "an installed Basalt server source")))
+        files.extend(_shipped_profiles(root))
         entry = {"model": str(path), "alias": model.model_id, "vision": vision,
                  "ram-reserve-mib": MANAGED_NATIVE_RAM_MIB}
         if model.gpu is not None:

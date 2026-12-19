@@ -68,6 +68,8 @@ class ErrorCode(str, Enum):
     STOP = "stop"
     RAM = "ram"
     VRAM = "vram"
+    CAPACITY = "capacity"
+    OBSERVATION = "observation"
 
 
 class BasaltError(Exception):

@@ -13,6 +13,7 @@ from pathlib import Path
 from ..config import strict_json
 from ..types import BasaltError, ErrorCode
 from .memory_observation import NVIDIA, RAM, cuda_bound_uuid, display_process, read_ram
+from .planning import PlanBudget, command_for, profile_identity, run_probe
 from .process import _process_stat
 
 _LOG = logging.getLogger(__name__)
@@ -219,10 +220,15 @@ class Admission:
     evicted: list = field(default_factory=list)
     recovered_ram: bool = False
     flushed: bool = False
+    plan_attempted: bool = False
+    plan_budget: PlanBudget | None = None
 
 
 class ManagedMemory:
-    def __init__(self, gpu, environment, *, plan, floor_mib, history, deadline=None):
+    # Only an internal verification factory can supply measured qualification.
+    _qualification = None
+
+    def __init__(self, gpu, environment, *, plan, floor_mib, history, deadline=None, qualification=None):
         from comfy.cli_args import args
         from comfy import model_management, model_patcher
         import torch
@@ -256,6 +262,7 @@ class ManagedMemory:
         self._floor = floor_mib * _MIB
         self._plan = plan
         self._history = history
+        self._qualification = qualification
         self._native_verified = False
         entry, = strict_json(plan.config_json.encode())["models"]
         self._native_reserve = entry["ram-reserve-mib"] * _MIB
@@ -545,6 +552,49 @@ class ManagedMemory:
         gpu_goal = max([item[1] for item in requirements] + [self._min_free_vram, (self._saved_vram or 0) if waking else 0])
         return key, ram_goal, gpu_goal, unknown
 
+    def _native_plan(self, admission, ram, gpu, leader, deadline, check):
+        qualification = self._qualification
+        if qualification is None or self._plan.vision != "off" or len(self._topology) != 1:
+            return None
+        if (qualification.plan != self._plan or qualification.epoch != self._epoch
+                or qualification.limits != ram.limits or qualification.profiles != profile_identity(self._plan)):
+            raise BasaltError(ErrorCode.CONFLICT, "Native probe qualification no longer matches this Managed launch.")
+        if admission.plan_attempted:
+            return admission.plan_budget
+        if ram.pressured or ram.available < self._floor + qualification.probe_ram:
+            raise BasaltError(ErrorCode.RAM, "Insufficient RAM for the native memory probe.")
+        if gpu.free < qualification.probe_vram:
+            raise _vram("Insufficient measured VRAM for the native memory probe.")
+        command = command_for(self._plan, self.uuid, self._card_at_start.index)
+        admission.plan_attempted = True
+
+        def observe(pid):
+            sample = read_ram(pid)
+            if sample.changed_pressure(ram) or sample.available < max(self._floor, ram.available - qualification.probe_ram):
+                raise BasaltError(ErrorCode.RAM, "Native probe exceeded its RAM scope or safety floor.")
+            actual = self._snapshot()
+            if actual.total != gpu.total or actual.free < max(0, gpu.free - qualification.probe_vram):
+                raise _vram("Native probe exhausted its observed VRAM allowance.")
+
+        estimate = run_probe(
+            self._plan, command, deadline, check, observe,
+            lambda pid, started: not any(row.pid == pid and row.started == started
+                                         for row in self._snapshot().rows),
+            inspect_child=observe,
+        )
+        self._verify_binding()
+        check()
+        after, actual = read_ram(leader), self._snapshot()
+        if actual.total != gpu.total:
+            raise _vram("GPU capacity changed during native planning.")
+        if after.changed_pressure(ram):
+            raise BasaltError(ErrorCode.RAM, "RAM scope or pressure changed during native planning.")
+        if estimate is not None:
+            budget = PlanBudget(estimate, qualification, after, actual.free, actual.total)
+            budget.verify(after, actual)
+            admission.plan_budget = budget
+        return admission.plan_budget
+
     def prepare(self, *, waking, leader, deadline, check, admission=None):
         """Keep recovery limits across pre-spawn, registration, and dispatch."""
         admission = Admission() if admission is None else admission
@@ -579,6 +629,20 @@ class ManagedMemory:
         ram, gpu = read()
         if gpu_goal > gpu.total:
             raise _vram("Managed VRAM budget exceeds the physical GPU capacity.")
+        plan_budget = None
+        if unknown and self._history.get((key, False)) is None:
+            if waking and self.used(leader):
+                raise _vram("Pre-Wake Managed GPU release is unverified.")
+            plan_budget = self._native_plan(admission, ram, gpu, leader, deadline, boundary)
+            if admission.plan_attempted:
+                ram, gpu = read()
+            if plan_budget is not None:
+                plan_budget.verify(ram, gpu)
+                ram_goal = max(ram_goal, self._floor + plan_budget.ram)
+                gpu_goal = max(gpu_goal, plan_budget.vram)
+                unknown = False
+                if gpu_goal > gpu.total:
+                    raise _vram("Native plan budget exceeds the physical GPU capacity.")
         if admission.candidates is None:
             admission.candidates = self._models()
         evicted = None
@@ -647,6 +711,8 @@ class ManagedMemory:
                 raise _vram("GPU process identity changed across idle observations.")
             free = min(free, second.free)
             gpu = second
+        if plan_budget is not None:
+            plan_budget.verify(ram, gpu)
         if ram.available < ram_goal:
             raise BasaltError(ErrorCode.RAM, "Insufficient RAM at final Managed admission.")
         if free < gpu_goal:
@@ -655,6 +721,7 @@ class ManagedMemory:
             admission.start_ram = ram
         self._load_base = (key, ram, gpu)
         self._load_requirements = (ram_goal, gpu_goal, unknown)
+        self._load_plan_budget = plan_budget
         self._load_peak = (0, 0)
         self._load_pids = {(row.pid, row.started) for row in gpu.rows if row.pid in self._seen}
         self._next_sample = time.monotonic()
@@ -670,6 +737,10 @@ class ManagedMemory:
         if self.used(leader):
             raise _vram("Managed GPU is still occupied by the server before Load or Wake.")
         ram, gpu = read_ram(leader), self._snapshot()
+        if self._load_plan_budget is not None:
+            if self._load_plan_budget.qualification.profiles != profile_identity(self._plan):
+                raise BasaltError(ErrorCode.CONFLICT, "Basalt profiles changed before Load or Wake dispatch.")
+            self._load_plan_budget.verify(ram, gpu)
         if ram.changed_pressure(previous) or ram.available < ram_goal:
             raise BasaltError(ErrorCode.RAM, "Managed RAM changed before Load or Wake dispatch.")
         if gpu.free < gpu_goal or gpu.total != first_gpu.total:

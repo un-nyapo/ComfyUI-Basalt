@@ -14,6 +14,7 @@ from .integration.http import BasaltClient, ChatAttempt, HTTPPolicy, PostRoute, 
 from .integration.images import MAX_IMAGES, image_storage
 from .integration.memory import Admission, ManagedMemory
 from .integration.models import external_model_rows, input_modalities
+from .integration.planning import ProbeRecoveryError
 from .integration.observation import Observation, external_activity, observe
 from .integration.process import LOOPBACK, LaunchPlan, OwnedProcess, ProcessManager
 from .messages import history_images, validate_history
@@ -94,6 +95,7 @@ class Runtime:
         self._memory_history = {}
         self._gpu_owner = None
         self._gpu_fault = False
+        self._probe_fault = False
         self._post_sequence = 0
 
     @property
@@ -159,6 +161,8 @@ class Runtime:
                 raise self._cancelled()
             if self._operation is not operation:
                 raise BasaltError(ErrorCode.CONFLICT, "Basalt Generate is already in progress.")
+            if self._probe_fault:
+                raise ProbeRecoveryError()
             if self._cleanup_failed or self._gpu_fault:
                 raise BasaltError(ErrorCode.STOP, "Previous cleanup is incomplete. Verify GPU release and retry stop.")
             if self._plan is not None and self._plan != plan:
@@ -242,7 +246,9 @@ class Runtime:
                 error = BasaltError(ErrorCode.STOP, "Cleanup was interrupted. Retry stop before starting.")
 
         with self._lock:
-            if request.cancelled.is_set():
+            if isinstance(error, ProbeRecoveryError):
+                self._probe_fault = True
+            if request.cancelled.is_set() and not isinstance(error, ProbeRecoveryError):
                 error = self._cancelled()
             else:
                 phase = Phase.ERROR
@@ -259,7 +265,8 @@ class Runtime:
                 self._state = self._new_state(phase, observation=snapshot, error=error)
                 self._log_state()
             self._read = None
-            request.result.set_exception(BasaltError(error.code, error.message))
+            request.result.set_exception(error if isinstance(error, ProbeRecoveryError)
+                                         else BasaltError(error.code, error.message))
         if interrupted is not None:
             raise interrupted
 
@@ -435,6 +442,8 @@ class Runtime:
             with self._lock:
                 if epoch != self._stop_epoch or self._stopping or self._exiting:
                     raise self._cancelled()
+                if self._probe_fault and not recover:
+                    raise ProbeRecoveryError()
                 if (self._cleanup_failed or self._gpu_fault) and not recover:
                     raise BasaltError(ErrorCode.STOP, "Previous Managed GPU release is unverified. Verify GPU and retry stop.")
                 if self._read:
@@ -717,7 +726,10 @@ class Runtime:
                 if live.models[0].phase is not ModelPhase.AWAKE or live.external_sleep:
                     raise BasaltError(ErrorCode.INCONSISTENT, "Managed Keep could not confirm an awake model.")
         except BaseException as error:
-            failure = operation.interruption or error
+            if isinstance(error, ProbeRecoveryError):
+                with self._lock:
+                    self._probe_fault = True
+            failure = error if isinstance(error, ProbeRecoveryError) else operation.interruption or error
             if isinstance(failure, BasaltError) and failure.code is ErrorCode.REGISTRATION:
                 if plan.vision == "dynamic":
                     failure = BasaltError(ErrorCode.REGISTRATION, "Basalt rejected registration with dynamic Vision. Check the model's Vision support and the selected KV, context and GPU settings.")
@@ -1152,7 +1164,7 @@ def cache_available(config: ServerConfig) -> bool:
     if runtime is None:
         return True
     with runtime._lock:
-        return runtime.config == config and not (runtime._gpu_fault or runtime._cleanup_failed)
+        return runtime.config == config and not (runtime._gpu_fault or runtime._cleanup_failed or runtime._probe_fault)
 
 
 

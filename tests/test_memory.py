@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 from basalt_bridge.integration import memory, memory_observation
 from basalt_bridge.integration.memory_observation import GPURow, GPUUsage, RAM, read_ram
+from basalt_bridge.integration.planning import Estimate, Qualification
+from basalt_bridge.integration.process import LaunchPlan
 from basalt_bridge.types import BasaltError, ErrorCode
 
 
@@ -350,6 +352,82 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(BasaltError, "limits or pressure changed"):
             self.prepare(admission=admission)
         self.assertTrue(self.memory._requirements(self.ram, False)[3])
+
+    def qualify(self):
+        plan = LaunchPlan(Path("/fixture"), Path("/fixture/basalt"), Path("/fixture/python"), 2000, "sample",
+                          "{}", (), ())
+        self.memory._plan = plan
+        self.key = (plan, self.memory._epoch, self.ram.limits)
+        self.memory._history.clear()
+        self.memory._topology = (1,)
+        self.memory._card_at_start = memory.GPU(0, self.memory.uuid, "bus", gib(16), gib(12))
+        self.memory._qualification = Qualification(plan, self.memory._epoch, (), (), gib(2), gib(1), gib(4), gib(10))
+        self.mock(memory, "profile_identity", return_value=())
+        self.mock(memory, "command_for")
+        self.mock(self.memory, "used", return_value=0)
+        return self.mock(memory, "run_probe", return_value=Estimate(gib(10), gib(3), gib(12)))
+
+    def test_r01b_one_plan_before_spawn_and_dispatch_no_calibration(self):
+        probe = self.qualify()
+        self.capacity(13, rows=(GPURow(777, 11, gib(3), True, False),))
+        admission = memory.Admission()
+        self.prepare(leader=None, admission=admission)
+        self.prepare(admission=admission)
+        self.memory.confirm_admission(52)
+        self.memory.remember_load()
+        probe.assert_called_once()
+        self.assertEqual(self.memory._history, {})
+        self.comfy.free_memory.assert_not_called()
+        self.capacity(12)
+        with self.assertRaisesRegex(BasaltError, "GPU observations have expired"):
+            self.memory.confirm_admission(52)
+
+    def test_r01b_no_probe_for_history_or_unqualified_launch(self):
+        probe = self.qualify()
+        self.memory._history[(self.key, False)] = (gib(4), gib(10))
+        self.prepare()
+        self.memory._history.clear()
+        self.memory._qualification = None
+        self.first()
+        self.prepare()
+        probe.assert_not_called()
+
+    def test_r01b_probe_needs_its_own_capacity_and_plan_needs_load_capacity(self):
+        probe = self.qualify()
+        self.headroom(9)
+        with self.assertRaisesRegex(BasaltError, "RAM for the native memory probe"):
+            self.prepare()
+        self.headroom(16)
+        self.capacity(0)
+        with self.assertRaisesRegex(BasaltError, "VRAM for the native memory probe"):
+            self.prepare()
+        probe.assert_not_called()
+        self.capacity(13)
+        self.headroom(11)
+        with self.assertRaisesRegex(BasaltError, "Insufficient RAM after"):
+            self.prepare()
+        probe.assert_called_once()
+
+    def test_r01b_cold_budget_and_saved_wake_vram(self):
+        probe = self.qualify()
+        self.memory._saved_vram = gib(14)
+        self.capacity(13)
+        with self.assertRaisesRegex(BasaltError, "Insufficient confirmed free VRAM"):
+            self.prepare(waking=True)
+        self.capacity(14)
+        self.prepare(waking=True)
+        self.assertEqual(self.memory._load_requirements[:2], (gib(12), gib(14)))
+        self.assertEqual(probe.call_count, 2)
+
+    def test_r01b_only_normal_unsupported_uses_idle_guard(self):
+        probe = self.qualify()
+        probe.return_value = None
+        self.capacity(16)
+        self.prepare()
+        self.assertTrue(self.memory._load_requirements[2])
+        probe.side_effect = BasaltError(ErrorCode.RESPONSE, "malformed plan")
+        with self.assertRaisesRegex(BasaltError, "malformed plan"):
+            self.prepare()
 
     def test_b04_flush_is_separate_from_candidate_eviction(self):
         self.capacity(10)

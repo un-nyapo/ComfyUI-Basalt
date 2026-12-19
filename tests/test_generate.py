@@ -12,6 +12,7 @@ from basalt_bridge.config import ServerConfig
 from basalt_bridge.generation import chat_payload, chat_result
 from basalt_bridge.integration.http import BasaltClient, PostRoute
 from basalt_bridge.integration.memory import GPU, _physical_gpu
+from basalt_bridge.integration.planning import ProbeRecoveryError
 from basalt_bridge.runtime import Runtime, cache_available
 from basalt_bridge.types import BasaltError, ErrorCode, MemoryControl, MemoryPolicy, Mode, ModelPhase, ModelSpec
 
@@ -91,7 +92,8 @@ class GenerateInputs(unittest.TestCase):
                                           "finish_reason": "stop"}]}, {}
             return (*sample_response(path, "sample"), {})
 
-        with http_server(reply) as (port, requests):
+        with (http_server(reply) as (port, requests),
+              patch("basalt_bridge.integration.memory.run_probe") as probe):
             runtime = Runtime(ServerConfig(mode=Mode.EXTERNAL, external_url=f"http://127.0.0.1:{port}"),
                               timing=FAST, processes=object(), memory=None)
             payload = self.payload()
@@ -105,6 +107,7 @@ class GenerateInputs(unittest.TestCase):
             self.assertEqual(runtime.generate(self.model, payload, refresh=None, interrupt=lambda: None,
                                               memory_policy=MemoryPolicy.AUTO), ("text", "", False))
             self.assertEqual([route for method, route, _ in requests if method == "POST"], [PostRoute.CHAT.value])
+            probe.assert_not_called()
 
     def test_b4b_r03_cuda_driver_proves_effective_native_order(self):
         first = GPU(0, "gpu-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "0000:4a:00.0", 16000, 10000)
@@ -504,3 +507,24 @@ class ManagedGenerateTests(unittest.TestCase):
         factory.assert_called_once()
         self.assertEqual(len(self.install.starts()), 2)
         self.assertIs(self.runtime._gpu_owner[1], replacement)
+
+    def test_r01b_probe_cleanup_fault_blocks_spawn_and_future_load(self):
+        self.memory.prepare = Mock(side_effect=ProbeRecoveryError())
+        with self.assertRaises(ProbeRecoveryError):
+            self.generate()
+        self.runtime.stop()
+        with self.assertRaises(ProbeRecoveryError):
+            self.generate()
+        self.memory.prepare.assert_called_once()
+        self.assertEqual(self.install.starts(), [])
+        self.assertEqual(self.routes(), [])
+
+    def test_r01b_rejected_cold_fallback_budget_prevents_wake(self):
+        self.generate()
+        self.assertIn("/sleep", self.routes())
+        self.memory.confirm_admission = Mock(side_effect=BasaltError(ErrorCode.VRAM, "cold fallback budget is short"))
+        with self.assertRaisesRegex(BasaltError, "cold fallback budget"):
+            self.generate()
+        self.memory.confirm_admission.assert_called_once()
+        self.assertNotIn("/wake", self.routes())
+        self.assertEqual(self.routes().count("/v1/load"), 1)
