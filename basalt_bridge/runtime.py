@@ -289,7 +289,12 @@ class Runtime:
             return child, generation, snapshot
 
         if child is not None:
-            self._end_child(child)
+            if request.before_spawn is not None:
+                # A Generate can lose its old child between inventory and the
+                # readiness read. Verify GPU release before admitting its replacement.
+                self._stop_gpu_owner(child)
+            else:
+                self._end_child(child)
             if not request.may_start:
                 raise BasaltError(ErrorCode.EXITED, "The owned Basalt child exited. Request a new start.")
         deadline = time.monotonic() + self._timing.startup
@@ -597,7 +602,11 @@ class Runtime:
         admission = Admission()
 
         def preflight(startup_deadline):
+            nonlocal memory, cold_prepared
             check_model()
+            if not cold_prepared:
+                memory = self._new_memory(model, plan, startup_deadline)
+                cold_prepared = True
             memory.prepare(waking=False, leader=None, deadline=startup_deadline,
                            check=operation.check, admission=admission)
 

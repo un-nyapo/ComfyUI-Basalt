@@ -318,6 +318,11 @@ class AdmissionTests(unittest.TestCase):
         self.reclaim.assert_called_once()
         self.memory._min_free_vram = gib(15)
         self.assertEqual(self.memory._requirements(self.ram, False)[2], gib(15))
+        self.memory._min_free_vram = gib(17)
+        with self.assertRaisesRegex(BasaltError, "physical GPU capacity"):
+            self.prepare()
+        self.comfy.free_memory.assert_not_called()
+        self.reclaim.assert_called_once()
 
     def test_b4b_r02_native_guard_needs_positive_config_and_flag(self):
         self.memory._native_verified = False

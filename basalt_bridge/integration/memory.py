@@ -577,6 +577,8 @@ class ManagedMemory:
         if unknown:
             self._verify_native(deadline)
         ram, gpu = read()
+        if gpu_goal > gpu.total:
+            raise _vram("Managed VRAM budget exceeds the physical GPU capacity.")
         if admission.candidates is None:
             admission.candidates = self._models()
         evicted = None

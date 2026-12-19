@@ -6,7 +6,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from basalt_bridge.config import ServerConfig
 from basalt_bridge.generation import chat_payload, chat_result
@@ -475,3 +475,32 @@ class ManagedGenerateTests(unittest.TestCase):
         self.assertEqual(self.install.starts(), [first_pid])
         self.assertEqual(self.routes(), before)
         self.assertIsNone(self.runtime.status().pid)
+
+    def test_b4b_r02_exit_during_readiness_reaps_old_owner_before_new_preflight(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        old = self.runtime._child
+        original_alive = old.alive
+        calls = 0
+
+        def disappears_during_readiness():
+            nonlocal calls
+            calls += 1
+            return calls != 2 and original_alive()
+
+        replacement = GPUStub([])
+        first_release = self.memory.released
+
+        def preflight(*, waking, leader, **kwargs):
+            if leader is None:
+                self.assertEqual(release.call_count, 1)
+                self.assertFalse(Path(f"/proc/{old.pid}").exists())
+
+        replacement.prepare = preflight
+        factory = Mock(return_value=replacement)
+        with (patch.object(old, "alive", side_effect=disappears_during_readiness),
+              patch.object(self.memory, "released", wraps=first_release) as release,
+              patch.object(self.runtime, "_memory_factory", factory)):
+            self.generate(policy=MemoryPolicy.KEEP)
+        factory.assert_called_once()
+        self.assertEqual(len(self.install.starts()), 2)
+        self.assertIs(self.runtime._gpu_owner[1], replacement)

@@ -63,7 +63,7 @@ XFCE の X11 セッションでは、X サーバーと GLX を利用する `xfwm
 
 ### R02・R03 — 起動前、登録後、送信直前
 
-Generate が起動する場合と hold 付き Unload から再起動する場合は、Lazy の `serve` を起動する直前に、親の RAM・cgroup と対象 GPU を確認し、必要に応じて標準経路で仲介する。起動後は実際の子の cgroup と認証済み状態を確認して同じ入場に戻る。送信直前にも再確認する。共通の入場期限内で、旧キャッシュ回収と追加 allocator 解放はそれぞれ1回まで、対象候補も各1回まで。起動前失敗では `serve` 起動・登録・Load が0件。独立した既存の lifecycle 診断 `ensure_ready()` は未ロード登録を確認する経路で、Generate はその子を使う場合にもロード前判定を適用する。[Runtime の回帰](../tests/test_generate.py)
+Generate が起動する場合と hold 付き Unload から再起動する場合は、Lazy の `serve` を起動する直前に、親の RAM・cgroup と対象 GPU を確認し、必要に応じて標準経路で仲介する。起動後は実際の子の cgroup と認証済み状態を確認して同じ入場に戻る。送信直前にも再確認する。既存子が readiness 確認中に終了した場合は、旧世代の GPU 回収を確認してから新世代の起動前判定を行う。共通の入場期限内で、旧キャッシュ回収と追加 allocator 解放はそれぞれ1回まで、対象候補も各1回まで。起動前失敗では `serve` 起動・登録・Load が0件。独立した既存の lifecycle 診断 `ensure_ready()` は未ロード登録を確認する経路で、Generate はその子を使う場合にもロード前判定を適用する。[Runtime の回帰](../tests/test_generate.py)
 
 Bridge が生成する非公開設定のモデルエントリに `ram-reserve-mib=2048` を渡す。両固定版の設定パーサーで、共有フラグのスキップ対象外のモデル固有フラグとしてエンジン引数に残ることを確認した。未計測時には native の `--list-flags` による能力も確認する。固定版の native 引数処理はその値をバイトに変換して native guard に設定する。Managed は `min-free-vram-mib` を指定せず、固定版サーバーの `a.min_free_vram_mib or 0` により実効値は0。非公開エントリに正の値があれば VRAM 下限に加味する。これは別のネイティブ `vram-reserve-mib` 設定と区別する。[0.7.3 設定パーサー](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/config.py#L330-L389) · [0.8.0 サーバー](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/server.py) · [native 引数](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/src/program/cli/arguments.cpp#L310-L319)
 
