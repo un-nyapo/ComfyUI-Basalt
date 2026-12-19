@@ -236,7 +236,7 @@ class BasaltClient:
         return self._request("GET", route, deadline, authenticated=authenticated, challenge=challenge,
                              status_only=status_only, check=check, idle=self._policy.read_timeout)
 
-    def post(self, route: PostRoute, payload: dict | ChatBody, deadline: float, *, check=None, attempt=None):
+    def post(self, route: PostRoute, payload: dict | ChatBody, deadline: float, *, check=None, attempt=None, before_send=None):
         if not isinstance(route, PostRoute) or (attempt is not None and route is not PostRoute.CHAT):
             raise ValueError("Expected a fixed Basalt POST route")
         if route is not PostRoute.CHAT and self._verify_connection is None:
@@ -253,10 +253,10 @@ class BasaltClient:
         if len(body) > limit:
             raise BasaltError(ErrorCode.CONFIG, "Basalt request exceeds the size limit.")
         return self._request("POST", route, deadline, body=body, check=check, attempt=attempt,
-                             chat_model=model)
+                             chat_model=model, before_send=before_send)
 
     def _request(self, method, route, deadline, *, authenticated=True, challenge=None, status_only=False,
-                 body=None, check=None, idle=None, attempt=None, chat_model=None):
+                 body=None, check=None, idle=None, attempt=None, chat_model=None, before_send=None):
         if check is not None:
             check()
         connection = http.client.HTTPConnection(self._url.hostname, self._url.port)
@@ -307,6 +307,8 @@ class BasaltClient:
                 self._verify_connection(sock, min(deadline, time.monotonic() + self._policy.connect_timeout))
             if check is not None:
                 check()
+            if before_send is not None:
+                before_send()
             remaining = _remaining(deadline)
             sock.settimeout(min(remaining, idle) if idle is not None else remaining)
             connection.sock = sock

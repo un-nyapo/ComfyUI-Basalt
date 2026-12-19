@@ -14,7 +14,7 @@ from basalt_bridge.generation import MAX_SEED, chat_payload, chat_result
 from basalt_bridge.integration.http import PostRoute, prepare_chat
 from basalt_bridge.integration.images import EncodedImage
 from basalt_bridge.runtime import Runtime
-from basalt_bridge.types import BasaltError, ErrorCode, Mode, ModelSpec, Phase
+from basalt_bridge.types import BasaltError, ErrorCode, MemoryPolicy, Mode, ModelSpec, Phase
 
 from .fake_basalt import sample_response
 from .support import FAST, Installation, http_server
@@ -55,13 +55,13 @@ class ManagedBatchTests(unittest.TestCase):
         self.events = []
         self.memory = GPUStub(self.events)
         self.runtime = Runtime(self.install.config(), timing=replace(FAST, load=2, generate=3, park=1, settle=2),
-                               memory=lambda *args: self.memory)
+                               memory=lambda *args, **kwargs: self.memory)
         self.addCleanup(self.runtime.stop)
 
-    def batch(self, seed=MAX_SEED, images=IMAGES, interrupt=no_interrupt, refresh=None):
+    def batch(self, seed=MAX_SEED, images=IMAGES, interrupt=no_interrupt, refresh=None, policy=MemoryPolicy.AUTO):
         model = self.install.model
         return self.runtime.generate_batch(model, payload_for(model, seed), images=images,
-                                           refresh=refresh or (lambda: model), interrupt=interrupt)
+                                           refresh=refresh or (lambda: model), interrupt=interrupt, memory_policy=policy)
 
     def records(self):
         path = self.install.root / "operations"
@@ -88,10 +88,16 @@ class ManagedBatchTests(unittest.TestCase):
         self.assertEqual([p["messages"][0]["role"] for p in chats], ["system"] * 3)
         self.assertEqual([len(p["messages"]) for p in chats], [2, 2, 2])
         self.assertEqual(self.routes(), ["/v1/load", CHAT, CHAT, CHAT, "/sleep"])
-        self.assertEqual(self.events, [("prepare", False), ("release", int(self.install.starts()[0]))])
+        pid = int(self.install.starts()[0])
+        self.assertEqual(self.events, [("prepare", False), ("release", pid), ("ram", pid)])
         self.assertEqual(self.batch(7, IMAGES[:1]), [("frame 7", "thought 7", False)])
         self.assertEqual(self.routes()[5:], ["/wake", CHAT, "/sleep"])
         self.assertEqual(len(self.install.starts()), 1)
+
+    def test_b4b_explicit_unload_runs_once_after_the_logical_batch(self):
+        self.assertEqual(len(self.batch(policy=MemoryPolicy.UNLOAD)), 3)
+        self.assertEqual(self.routes(), ["/v1/load", CHAT, CHAT, CHAT, "/v1/unload"])
+        self.assertNotIn("ram", [kind for kind, _ in self.events])
 
     def test_second_frame_size_rejected_before_base64_process_or_gpu(self):
         large = EncodedImage(b"x" * 100, 1)

@@ -1,19 +1,25 @@
 """Observe shared Linux/NVIDIA memory and evict only on the matching Torch device."""
 
+import hashlib
 import logging
 import os
 import re
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..types import BasaltError, ErrorCode
+from .memory_observation import NVIDIA, display_process, read_ram
 from .process import _process_stat
 
 _LOG = logging.getLogger(__name__)
 _MIB = 1024**2
-_RAM_MARGIN = 8192
+_NATIVE_RESERVE = 2048 * _MIB
+_STARTUP_CONTEXTS = {}
+_CHECKED_VERSIONS = {b"v0.7.3", b"v0.8.0"}
+_STOCK_WEBSOCKET = "3727e903705dba69924c390775a0d6aedfeb717400800e08793fcb77a8c331da"
 _UUID = re.compile(r"GPU-[0-9a-f-]{36}", re.IGNORECASE)
 
 
@@ -79,54 +85,8 @@ def _physical_gpu(cards, index, visibility):
         raise BasaltError(ErrorCode.UNSUPPORTED, "Cannot map the Basalt GPU index to a physical NVIDIA GPU UUID.") from None
 
 
-def _ram_mib():
-    try:
-        with Path("/proc/meminfo").open(encoding="ascii") as memory:
-            available = next(int(line.split()[1]) // 1024 for line in memory if line.startswith("MemAvailable:"))
-        lines = Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
-        for line in lines:
-            _, controllers, location = line.split(":", 2)
-            if controllers and "memory" not in controllers.split(","):
-                continue
-            version2 = not controllers
-            with Path("/proc/self/mountinfo").open(encoding="ascii") as mounts:
-                for mount in mounts:
-                    left, right = mount.split(" - ", 1)
-                    system, _, options = right.split()
-                    if ((version2 and system == "cgroup2")
-                            or (not version2 and system == "cgroup" and "memory" in options.split(","))):
-                        root, point = left.split()[3:5]
-                        mountpoint = Path(point)
-                        relative = Path(location).relative_to(root)
-                        group = mountpoint / relative
-                        if ".." in group.parts:
-                            raise ValueError
-                        for directory in (group, *group.parents):
-                            if not directory.is_relative_to(mountpoint):
-                                break
-                            limit_name, usage_name = (("memory.max", "memory.current") if version2 else
-                                                      ("memory.limit_in_bytes", "memory.usage_in_bytes"))
-                            limit_file = directory / limit_name
-                            try:
-                                limit = limit_file.read_text(encoding="ascii").strip()
-                            except FileNotFoundError:
-                                # The unified root can omit memory.max.
-                                if version2 and directory == mountpoint and root == "/":
-                                    continue
-                                raise
-                            if limit != "max":
-                                usage = int((directory / usage_name).read_text(encoding="ascii"))
-                                available = min(available, max(0, int(limit) - usage) // _MIB)
-                        break
-                else:
-                    raise ValueError
-        return available
-    except (OSError, ValueError, StopIteration, IndexError):
-        raise _unavailable() from None
-
-
 def _session_pids(leader):
-    pids = set()
+    pids = {}
     if leader is None:
         return pids
     try:
@@ -134,7 +94,7 @@ def _session_pids(leader):
             if not entry.name.isdecimal():
                 continue
             try:
-                state, session, _ = _process_stat(entry)
+                state, session, started = _process_stat(entry)
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except PermissionError:
@@ -142,92 +102,580 @@ def _session_pids(leader):
                 # the managed process's session.
                 raise _unavailable() from None
             if session == leader and state not in (b"Z", b"X"):
-                pids.add(int(entry.name))
+                pids[int(entry.name)] = started
         return pids
     except (OSError, ValueError, IndexError):
         raise _unavailable() from None
 
 
-class ManagedMemory:
-    def __init__(self, gpu, environment):
+def _pid_start(pid):
+    return _process_stat(Path(f"/proc/{pid}"))[2]
+
+
+def _gpu_key(card, cuda):
+    return (Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
+            Path("/sys/module/nvidia/version").read_text(encoding="ascii").strip(),
+            card.uuid, card.bus, card.total, os.getpid(), _pid_start(os.getpid()),
+            os.environ.get("CUDA_VISIBLE_DEVICES"), cuda.get_allocator_backend())
+
+
+def record_startup_contexts(extension, folders):
+    """Capture only the local process charge before queuing, without initializing CUDA."""
+    try:
         from comfy.cli_args import args
         from comfy import model_management
         import torch
 
+        cuda = torch.cuda
+        if not cuda.is_initialized() or model_management.current_loaded_models or args.enable_manager:
+            return
+        for directory in folders:
+            path = Path(directory)
+            if not path.exists():
+                continue
+            for item in path.iterdir():
+                if (item.resolve() == extension or item.name.endswith(".disabled") or item.name == "__pycache__"
+                        or (item.is_file() and item.suffix != ".py")):
+                    continue
+                if args.disable_all_custom_nodes and item.name not in args.whitelist_custom_nodes:
+                    continue
+                if (item.name == "websocket_image_save.py" and item.stat().st_size <= 16384
+                        and hashlib.sha256(item.read_bytes()).hexdigest() == _STOCK_WEBSOCKET):
+                    continue
+                # Startup order alone cannot establish what a third-party extension allocated.
+                return
+        sensor = NVIDIA()
+        for card in _gpus():
+            # Only the current initialized device is sampled. No CUDA device switch at startup.
+            device = cuda.current_device()
+            if _torch_uuid(cuda, device) != card.uuid or _allocator(cuda, device) != (0, 0):
+                continue
+            state = sensor.snapshot(card.uuid)
+            own = [row for row in state.rows if row.pid == os.getpid()]
+            if len(own) == 1 and own[0].compute and not own[0].graphics:
+                _STARTUP_CONTEXTS[_gpu_key(card, cuda)] = own[0].used
+    except (BasaltError, OSError, RuntimeError, AttributeError, KeyError, ValueError):
+        # Telemetry is optional at extension registration. Admission still checks ownership.
+        _LOG.debug("Managed startup CUDA context could not be attributed.")
+
+
+def _torch_uuid(cuda, device):
+    return "gpu-" + str(cuda.get_device_properties(device).uuid).lower().removeprefix("gpu-")
+
+
+def _allocator(cuda, device):
+    if device is None:
+        return 0, 0
+    if cuda.get_allocator_backend() not in ("native", "cudaMallocAsync"):
+        raise _vram("Unsupported ComfyUI CUDA allocator.")
+    stats = cuda.memory_stats(device)
+    active = int(stats["active_bytes.all.current"])
+    reserved = int(stats["reserved_bytes.all.current"])
+    if active < 0 or reserved < active:
+        raise _vram("Inconsistent ComfyUI allocator observations.")
+    return active, reserved
+
+
+def _gpu_roles(observed):
+    return tuple((row.pid, row.started, row.compute, row.graphics) for row in observed.rows)
+
+
+def _vram(message):
+    return BasaltError(ErrorCode.VRAM, message)
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    loaded: object
+    resident: int
+    ram: int
+    torch_storage: tuple
+    extra_gpu: int
+
+
+class ManagedMemory:
+    def __init__(self, gpu, environment, *, plan, floor_mib, history):
+        from comfy.cli_args import args
+        from comfy import model_management, model_patcher
+        import torch
+
         if args.max_concurrent_workflows != 1:
-            raise BasaltError(ErrorCode.UNSUPPORTED, "Managed Auto requires --max-concurrent-workflows 1.")
+            raise BasaltError(ErrorCode.UNSUPPORTED, "Managed memory requires --max-concurrent-workflows 1.")
         card = _physical_gpu(_gpus(), 0 if gpu is None else gpu, dict(environment).get("CUDA_VISIBLE_DEVICES"))
         self.uuid = card.uuid
         self._management = model_management
+        self._patcher_types = (model_patcher.ModelPatcher, model_patcher.ModelPatcherDynamic)
+        self._cuda = torch.cuda
         try:
-            matches = [i for i in range(torch.cuda.device_count())
-                       if ("gpu-" + str(torch.cuda.get_device_properties(i).uuid).lower().removeprefix("gpu-")) == self.uuid]
-        except (AttributeError, RuntimeError):
-            raise _unavailable() from None
+            devices = {i: _torch_uuid(self._cuda, i) for i in range(self._cuda.device_count())}
+            matches = [i for i, uuid in devices.items() if uuid == self.uuid]
+            self._devices = devices
+            self._card_at_start = card
+            self._device = torch.device("cuda", matches[0]) if matches else None
+            self._epoch = _gpu_key(card, self._cuda)
+        except (AttributeError, RuntimeError, OSError, ValueError) as error:
+            raise _unavailable() from error
         if len(matches) > 1:
             raise _unavailable()
-        self._device = torch.device("cuda", matches[0]) if matches else None
-        self._seen = set()
-        self.wake_mib = None
+        self._sensor = NVIDIA()
+        self._seen = {}
+        self._leader = None
+        self._floor = floor_mib * _MIB
+        self._plan = plan
+        self._history = history
+        self._native_verified = False
+        self._saved_vram = None
+        self._sleep_sample = None
+        self._sleep_pids = set()
+        self._pending_budget = None
+        self._load_base = None
+        self._load_peak = (0, 0)
+        self._load_pids = None
 
-    def prepare(self, *, waking):
-        initial = self._card()
-        ram = _ram_mib()
-        if ram < _RAM_MARGIN:
-            raise BasaltError(ErrorCode.UNSUPPORTED, "Managed Auto requires memory headroom before Load or Wake.")
-        required = self.wake_mib if waking else None
-        if self._device is not None and (required is None or initial.free < required):
-            # free_memory compares against PyTorch free + reclaimable allocator
-            # blocks. For an unknown cold-load requirement, release only the
-            # selected GPU's managed models and verify driver-visible bytes.
-            with self._management.torch.cuda.device(self._device):
-                goal = (initial.total + 1 if required is None else required) * _MIB
-                self._management.free_memory(goal, self._device)
-                self._management.soft_empty_cache()
-        available = self._card().free
-        ram_after = _ram_mib()
-        _LOG.info("Managed Auto prepare gpu=%s vram_free_mib=%d ram_available_mib=%d wake_mib=%s",
-                  self.uuid, available, ram_after, required)
-        if ram_after < _RAM_MARGIN:
-            raise BasaltError(ErrorCode.UNSUPPORTED, "Managed Auto has insufficient RAM after GPU preparation. Load or Wake was refused.")
-        if available < (required if required is not None else min(512, initial.total)):
-            raise BasaltError(ErrorCode.UNSUPPORTED, "The Basalt GPU has insufficient confirmed free VRAM.")
+    def _verify_native(self, deadline):
+        if self._native_verified:
+            return
+        plan = self._plan
+        try:
+            command = [str(plan.executable), "--version"]
+            remaining = min(2, deadline - time.monotonic())
+            if remaining <= 0:
+                raise BasaltError(ErrorCode.DEADLINE, "Managed admission expired before checking the native guard.")
+            result = subprocess.run(command, cwd=plan.root, env=dict(plan.environment), check=True, timeout=remaining,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if result.stdout.strip() in _CHECKED_VERSIONS:
+                self._native_verified = True
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise BasaltError(ErrorCode.UNSUPPORTED, "Cannot verify the native RAM guard for an unmeasured load.")
 
-    def _card(self):
-        for card in _gpus():
-            if card.uuid == self.uuid:
-                return card
-        raise _unavailable()
+    def _snapshot(self):
+        try:
+            if _gpu_key(self._card_at_start, self._cuda) != self._epoch:
+                raise _vram("Managed GPU observation changed. Re-evaluate the device and its ownership.")
+            gpu = self._sensor.snapshot(self.uuid)
+            if self._device is not None and _torch_uuid(self._cuda, self._device) != self.uuid:
+                raise _vram("ComfyUI CUDA index no longer maps to the Managed GPU UUID.")
+            return gpu
+        except (OSError, ValueError, RuntimeError, KeyError) as error:
+            raise _vram("Cannot verify the Managed GPU observation.") from error
+
+    def _bound(self, loaded):
+        """Bound supported stock detach paths. Arbitrary callbacks cannot be budgeted."""
+        try:
+            patcher = loaded.model
+            if type(patcher) not in self._patcher_types or str(patcher.offload_device) != "cpu":
+                return None
+            if (patcher.patches or patcher.object_patches or patcher.weight_wrapper_patches
+                    or patcher.attachments or patcher.injections or patcher.forced_hooks or patcher.hook_patches
+                    or any(values for group in patcher.callbacks.values() for values in group.values())
+                    or any(values for group in patcher.wrappers.values() for values in group.values())):
+                return None
+            module = patcher.model
+            if getattr(module, "comfy_writable", False):
+                return None
+            if patcher.is_dynamic():
+                pins = module.dynamic_pins[self._device]
+                if pins["prompt_refs"]:
+                    return None
+                host_buffers = patcher.loaded_ram_size()
+                vbar = module.dynamic_vbars.get(self._device)
+                extra_gpu = vbar.loaded_size() if vbar is not None else 0
+            else:
+                host_buffers = extra_gpu = 0
+            storages = {}
+            torch_storage = {}
+            torch = self._management.torch
+            if any(not m.__class__.__module__.startswith(("comfy.", "torch.nn."))
+                   or m.__class__._apply is not torch.nn.Module._apply for m in module.modules()):
+                return None
+            weights = [*module.parameters(), *module.buffers()]
+            weights.extend(value.weight for value in patcher.backup.values())
+            weights.extend(value[1] for value in getattr(patcher, "backup_buffers", {}).values())
+            for tensor in weights:
+                storage = tensor.untyped_storage()
+                size = storage.nbytes()
+                address = storage.data_ptr()
+                device = storage.device
+                if device.type != "cpu" and device != self._device:
+                    return None
+                storages[device, address] = size
+                if device == self._device and size:
+                    torch_storage[address] = size
+            resident = max(loaded.model_loaded_memory(), sum(torch_storage.values()) + extra_gpu)
+            scratch = max(0, module.model_offload_buffer_memory)
+            ram = max(loaded.model_memory(), sum(storages.values())) + host_buffers + scratch
+            if type(resident) is int and type(ram) is int and 0 < resident and 0 < ram:
+                return _Candidate(loaded, resident, ram, tuple(torch_storage.items()), extra_gpu)
+        except (AttributeError, KeyError, TypeError, RuntimeError, ValueError):
+            return None
+        return None
+
+    def _models(self):
+        if self._device is None:
+            return ()
+        try:
+            return tuple(loaded for loaded in self._management.current_loaded_models
+                         if loaded.device == self._device and not loaded.is_dead() and loaded.model_loaded_memory())
+        except (AttributeError, RuntimeError, ValueError) as error:
+            raise _vram("Cannot inspect the target ComfyUI model inventory.") from error
+
+    def _shared_module(self, model):
+        return any(other is not model and other.model is not None and other.model.model is model.model.model
+                   for other in self._management.current_loaded_models)
+
+    def _inventory(self, models):
+        bounds = [self._bound(model) for model in models]
+        if any(bound is None for bound in bounds):
+            raise _vram("A live ComfyUI model has no safe, verifiable detach budget.")
+        # A shared module, even via a different patcher, could move too.
+        if any(self._shared_module(model) for model in models):
+            raise _vram("A target ComfyUI model shares its live module with another managed entry.")
+        return bounds
+
+    def _allocator_proves(self, active, inventory):
+        storages = dict(item for bound in inventory for item in bound.torch_storage)
+        if self._cuda.get_allocator_backend() == "cudaMallocAsync":
+            # The default CUDA memory pool reports used bytes, but has no per-block snapshot.
+            return active == sum(storages.values())
+        if not active:
+            return not storages
+        blocks = {}
+        for segment in self._cuda.memory_snapshot():
+            if segment["device"] == self._device.index:
+                for block in segment["blocks"]:
+                    if block["state"] != "inactive":
+                        blocks[block["address"]] = (block["requested_size"], block["size"], block["state"])
+        return (sum(size for _, size, _ in blocks.values()) == active and
+                all(state == "active_allocated" and size == storages.get(address)
+                    for address, (size, _, state) in blocks.items()) and blocks.keys() == storages.keys())
+
+    def _check_initial_owners(self, gpu, active, reserved, inventory):
+        """Demand positive accounting before evicting in an unmeasured admission."""
+        try:
+            if not self._allocator_proves(active, inventory):
+                raise _vram("The target has a live GPU allocation outside eligible ComfyUI models.")
+            own_start = self._epoch[5]
+            context = _STARTUP_CONTEXTS.get(self._epoch)
+            dynamic_bytes = sum(bound.extra_gpu for bound in inventory)
+            own_bytes = reserved + dynamic_bytes
+            explained = 0
+            observed_own = False
+            for row in gpu.rows:
+                if row.pid == os.getpid() and row.started == own_start and row.compute and not row.graphics:
+                    observed_own = True
+                    if row.used != own_bytes and (context is None or row.used != own_bytes + context):
+                        raise _vram("Cannot attribute the ComfyUI process charge to its models, allocator, and CUDA context.")
+                elif row.pid in self._seen and row.started == self._seen[row.pid] and row.used == 0:
+                    pass
+                elif not display_process(row):
+                    raise _vram("The target GPU has an unmanaged or unknown process allocation.")
+                explained += row.used
+            if explained != gpu.used or (own_bytes and not observed_own):
+                raise _vram("The target GPU has an unattributed driver allocation.")
+        except (RuntimeError, AttributeError, KeyError, TypeError, ValueError) as error:
+            raise _vram("Cannot attribute live ComfyUI CUDA allocator blocks.") from error
+
+    def _other_devices_idle(self):
+        for index, uuid in self._devices.items():
+            if uuid != self.uuid:
+                if (_allocator(self._cuda, index) != (0, 0)
+                        or any(row.pid == os.getpid() and row.used for row in self._sensor.snapshot(uuid).rows)
+                        or any(loaded.device.index == index and loaded.device.type == "cuda"
+                               and not loaded.is_dead() and loaded.model_loaded_memory()
+                               for loaded in self._management.current_loaded_models)):
+                    return False
+        return True
+
+    def _old_ram(self, required, observed):
+        from comfy import memory_management, system_memory
+
+        if memory_management.extra_ram_release_callback is None or not self._other_devices_idle():
+            return
+        target = system_memory.virtual_memory_available() + max(0, required - observed.available)
+        memory_management.extra_ram_release(target, free_active=False)
+
+    def _evict(self, candidate, target):
+        keep = [entry for entry in self._management.current_loaded_models if entry is not candidate.loaded]
+        if candidate.loaded in keep:
+            raise _vram("ComfyUI's candidate also matches a protected model.")
+        with self._cuda.device(self._device):
+            self._management.free_memory(target, self._device, keep_loaded=keep, for_dynamic=False, pins_required=0)
+
+    def _flush(self):
+        with self._cuda.device(self._device):
+            self._management.soft_empty_cache()
+
+    def _requirements(self, ram, waking):
+        key = (self._plan, self._epoch, ram.charges_keys)
+        cold = self._history.get((key, False))
+        warm = self._history.get((key, True)) if waking else cold
+        unknown = cold is None or warm is None
+        requirements = tuple(item for item in (cold, warm) if item is not None)
+        ram_goal = self._floor + max([item[0] for item in requirements] + [_NATIVE_RESERVE if unknown else 0])
+        gpu_goal = max([item[1] for item in requirements] + [(self._saved_vram or 0) if waking else 0])
+        return key, ram_goal, gpu_goal, unknown
+
+    def prepare(self, *, waking, leader, deadline, check):
+        """Re-observe after every action. The only authorization is the final observation."""
+        def boundary():
+            check()
+            if time.monotonic() >= deadline:
+                raise BasaltError(ErrorCode.DEADLINE, "Managed memory preparation exceeded its deadline.")
+
+        def read():
+            boundary()
+            self._track(leader)
+            observed_ram = read_ram(leader)
+            gpu = self._snapshot()
+            boundary()
+            if observed_ram.changed_pressure(initial):
+                raise BasaltError(ErrorCode.RAM, "Managed RAM pressure increased during preparation.")
+            return observed_ram, gpu
+
+        boundary()
+        self._load_base = self._pending_budget = None
+        self._load_confirmed = False
+        if waking and self._saved_vram is None:
+            raise _vram("Cannot verify the saved Managed GPU state for Wake.")
+        initial = read_ram(leader)
+        key, ram_goal, gpu_goal, unknown = self._requirements(initial, waking)
+        if unknown:
+            self._verify_native(deadline)
+        ram, gpu = read()
+        recovered_ram = flushed = False
+        tried = set()
+        evicted = None
+        original_models = self._models()
+        while True:
+            current_models = self._models()
+            if any(not any(model is old for old in original_models) for model in current_models):
+                raise _vram("Managed ComfyUI model inventory changed during preparation.")
+            if unknown and any(model is evicted for model in current_models):
+                raise _vram("The selected ComfyUI model still has GPU residency after detach.")
+            active, reserved = _allocator(self._cuda, self._device)
+            inventory = self._inventory(current_models) if unknown else ()
+            if unknown:
+                self._check_initial_owners(gpu, active, reserved, inventory)
+            if waking and any(self._seen.get(row.pid) == row.started and row.used for row in gpu.rows):
+                raise _vram("Pre-Wake Managed GPU release is unverified.")
+            needs_gpu = gpu.free < gpu_goal or (unknown and (current_models or reserved))
+            flush = (needs_gpu and not flushed and reserved > active
+                     and (not current_models or (not unknown and gpu.free + reserved - active >= gpu_goal)))
+            candidate = None
+            if needs_gpu and not flush:
+                # Preserve the ordering used by ComfyUI, preferring weights already partly offloaded.
+                candidates = inventory if unknown else filter(
+                    None, (self._bound(model) for model in current_models if not self._shared_module(model)))
+                candidate = next(iter(sorted(
+                    (item for item in candidates if id(item.loaded) not in tried),
+                    key=lambda item: (-item.loaded.model_offloaded_memory(),
+                                      sys.getrefcount(item.loaded.model), item.loaded.model_memory()),
+                )), None)
+            required = ram_goal + (candidate.ram if candidate is not None else 0)
+            if ram.available < required:
+                if recovered_ram:
+                    raise BasaltError(ErrorCode.RAM, "Insufficient RAM after Managed memory preparation.")
+                recovered_ram = True
+                boundary()
+                self._old_ram(required, ram)
+            elif flush:
+                flushed = True
+                boundary()
+                self._flush()
+            elif candidate is not None:
+                boundary()
+                target = gpu_goal
+                if unknown:
+                    effective = self._management.get_free_memory(self._device)
+                    if not 0 <= effective <= gpu.total:
+                        raise _vram("Torch free memory disagrees with the driver's device capacity.")
+                    target = gpu.total + candidate.resident
+                if self._bound(candidate.loaded) != candidate or self._shared_module(candidate.loaded):
+                    raise _vram("The selected ComfyUI model changed before eviction.")
+                self._evict(candidate, target)
+                evicted = candidate.loaded
+                tried.add(id(candidate.loaded))
+            elif needs_gpu:
+                raise _vram("Insufficient confirmed free VRAM or no safe ComfyUI eviction candidate.")
+            else:
+                break
+            ram, gpu = read()
+
+        free = gpu.free
+        if unknown:
+            ram, second = read()
+            if self._models() or _allocator(self._cuda, self._device) != (0, 0) or active:
+                raise _vram("The target GPU is not demonstrably idle.")
+            self._check_initial_owners(second, 0, 0, ())
+            if _gpu_roles(gpu) != _gpu_roles(second):
+                raise _vram("GPU process identity changed across idle observations.")
+            free = min(free, second.free)
+            gpu = second
+        if ram.available < ram_goal:
+            raise BasaltError(ErrorCode.RAM, "Insufficient RAM at final Managed admission.")
+        if free < gpu_goal:
+            raise _vram("Insufficient confirmed free VRAM at final Managed admission.")
+        self._load_base = (key, ram, gpu)
+        self._load_requirements = (ram_goal, gpu_goal, unknown)
+        self._load_peak = (0, 0)
+        self._load_pids = {(row.pid, row.started) for row in gpu.rows if row.pid in self._seen}
+        self._next_sample = time.monotonic()
+        _LOG.info("Managed Auto prepare gpu=%s vram_free_mib=%d ram_available_mib=%d waking=%s idle=%s",
+                  self.uuid, free // _MIB, ram.available // _MIB, waking, unknown)
+        boundary()
+
+    def confirm_admission(self, leader):
+        """Recheck the budget after authenticating the Load/Wake socket and before writing."""
+        key, previous, first_gpu = self._load_base
+        ram_goal, gpu_goal, unknown = self._load_requirements
+        if self.used(leader):
+            raise _vram("Managed GPU is still occupied by the server before Load or Wake.")
+        ram, gpu = read_ram(leader), self._snapshot()
+        if ram.changed_pressure(previous) or ram.available < ram_goal:
+            raise BasaltError(ErrorCode.RAM, "Managed RAM changed before Load or Wake dispatch.")
+        if gpu.free < gpu_goal or gpu.total != first_gpu.total:
+            raise _vram("Managed GPU capacity changed before Load or Wake dispatch.")
+        if unknown:
+            if self._models() or _allocator(self._cuda, self._device) != (0, 0):
+                raise _vram("The target GPU is no longer idle before Load or Wake dispatch.")
+            self._check_initial_owners(gpu, 0, 0, ())
+            if _gpu_roles(gpu) != _gpu_roles(first_gpu):
+                raise _vram("GPU process identity changed before Load or Wake dispatch.")
+        self._load_base = (key, ram, gpu)
+        self._load_confirmed = True
+        self._next_sample = time.monotonic() + 0.25
+
+    def observe_load(self, leader, *, final=False):
+        """Sample opportunistically from the existing cancellable HTTP poll."""
+        if (self._load_base is None or not self._load_confirmed
+                or (not final and time.monotonic() < self._next_sample)):
+            return
+        self._next_sample = time.monotonic() + 0.25
+        _, initial_ram, initial_gpu = self._load_base
+        try:
+            self._track(leader)
+            ram = read_ram(leader)
+            gpu = self._snapshot()
+            if ram.changed_pressure(initial_ram):
+                self._load_base = None
+                return
+            def unrelated(observed):
+                return tuple(row for row in observed.rows if self._seen.get(row.pid) != row.started)
+            if unrelated(initial_gpu) != unrelated(gpu):
+                self._load_base = None
+                return
+            charges = dict(initial_ram.charges)
+            ram_delta = max([initial_ram.available - ram.available, 0]
+                            + [charge - charges[group] for group, charge in ram.charges])
+            owned = [row for row in gpu.rows if self._seen.get(row.pid) == row.started and row.used]
+            gpu_delta = max(initial_gpu.free - gpu.free, sum(row.used for row in owned))
+            self._load_peak = (max(self._load_peak[0], ram_delta), max(self._load_peak[1], gpu_delta))
+            if final:
+                self._load_pids = {(row.pid, row.started) for row in owned}
+        except BasaltError:
+            self._load_base = None
+
+    def finish_load(self, leader, *, waking):
+        self.observe_load(leader, final=True)
+        if self._load_base is not None and self._load_pids and (not waking or self._load_pids == self._sleep_pids):
+            self._pending_budget = ((self._load_base[0], waking), self._load_peak)
+        self._load_base = None
+
+    def remember_load(self):
+        if self._pending_budget is not None:
+            key, observation = self._pending_budget
+            self._pending_budget = None
+            self._remember(key, observation)
+
+    def _remember(self, key, observation):
+        previous = self._history.pop(key, (0, 0))
+        self._history[key] = tuple(max(a, b) for a, b in zip(previous, observation))
+        if len(self._history) > 32:
+            del self._history[next(iter(self._history))]
+
+    def _track(self, leader):
+        if leader is None:
+            return
+        if self._leader is None:
+            try:
+                self._leader = leader, _pid_start(leader)
+            except (OSError, ValueError, IndexError):
+                raise _unavailable() from None
+        if self._leader[0] != leader:
+            raise _vram("Managed GPU observation refers to a different process generation.")
+        try:
+            actual = _pid_start(leader)
+        except (FileNotFoundError, ProcessLookupError):
+            actual = None
+        except (OSError, ValueError, IndexError):
+            raise _unavailable() from None
+        if actual is not None and actual != self._leader[1]:
+            # A reused session number is not authority to adopt the new process.
+            return
+        self._seen.update(_session_pids(leader))
+
+    def _owned_rows(self, leader):
+        self._track(leader)
+        rows = []
+        cards = _gpus()
+        if not any(card.uuid == self.uuid for card in cards):
+            raise _vram("Managed GPU is missing from physical device telemetry.")
+        for card in cards:
+            gpu = self._snapshot() if card.uuid == self.uuid else self._sensor.snapshot(card.uuid)
+            for row in gpu.rows:
+                if self._seen.get(row.pid) != row.started:
+                    continue
+                if card.uuid != self.uuid and row.used:
+                    raise _vram("An owned Managed process uses a different physical GPU.")
+                if row.used:
+                    rows.append(row)
+        return rows
 
     def used(self, leader):
-        self._seen.update(_session_pids(leader))
-        query = "--query-compute-apps=pid,gpu_uuid,used_gpu_memory"
-        used = 0
-        try:
-            for row in _smi(query):
-                pid, uuid, memory = row
-                if int(pid) not in self._seen:
-                    continue
-                if uuid.lower() != self.uuid or int(memory) < 0:
-                    raise ValueError
-                used += int(memory)
-            return used
-        except ValueError:
-            raise _unavailable() from None
+        return sum(row.used for row in self._owned_rows(leader))
+
+    def require_ram(self, leader=None):
+        ram = read_ram(leader)
+        if ram.available < self._floor or ram.pressured:
+            raise BasaltError(ErrorCode.RAM, "Managed RAM safety floor is not met.")
 
     def can_sleep(self, leader):
-        used = self.used(leader)
-        ram = _ram_mib()
-        self.wake_mib = used if used else None
-        _LOG.info("Managed Auto sleep check gpu=%s owned_vram_mib=%d ram_available_mib=%d", self.uuid, used, ram)
-        return used > 0 and ram >= used + _RAM_MARGIN
+        rows = self._owned_rows(leader)
+        used = sum(row.used for row in rows)
+        ram = read_ram(leader)
+        key = (self._plan, self._epoch, ram.charges_keys)
+        previous = self._history.get((key, "sleep"), (0, 0))[0]
+        safe = not ram.pressured and ram.available >= self._floor + max(used, previous)
+        if safe:
+            self._sleep_pids = {(row.pid, row.started) for row in rows}
+            self._saved_vram = used or self._saved_vram
+            self._sleep_sample = (key, ram)
+        return safe
+
+    def remember_sleep(self, leader):
+        if self._sleep_sample is None:
+            return
+        key, initial = self._sleep_sample
+        self._sleep_sample = None
+        try:
+            ram = read_ram(leader)
+            if ram.changed_pressure(initial):
+                return
+            charges = dict(initial.charges)
+            used = max([0, initial.available - ram.available]
+                       + [charge - charges[group] for group, charge in ram.charges])
+            self._remember((key, "sleep"), (used, 0))
+        except BasaltError:
+            pass
 
     def released(self, leader, deadline):
         while True:
-            used = self.used(leader)
-            if used == 0:
-                _LOG.info("Managed Auto release gpu=%s owned_vram_mib=0 vram_free_mib=%d", self.uuid, self._card().free)
+            gpu = self._snapshot()
+            if not self._owned_rows(leader):
+                _LOG.info("Managed Auto release gpu=%s owned_vram_mib=0 vram_free_mib=%d", self.uuid, gpu.free // _MIB)
                 return True
             if time.monotonic() >= deadline:
                 return False
-            time.sleep(0.1)
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))

@@ -38,6 +38,7 @@ class LaunchPlan:
     files: tuple = field(repr=False)
     environment: tuple = field(repr=False)
     vision: str = "off"
+    gpu: int | None = None
 
 
 def _file_identity(path: Path, label: str, *, execute=False):
@@ -414,7 +415,7 @@ class ProcessManager:
             "models": [entry],
         })
         return LaunchPlan(root, executable, python, self._config.managed_port, model.model_id,
-                          config_json, tuple(files), _child_environment(python), vision)
+                          config_json, tuple(files), _child_environment(python), vision, model.gpu)
 
     def port_candidate(self, port: int | str) -> int:
         self._require_managed()

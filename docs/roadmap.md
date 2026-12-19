@@ -116,12 +116,12 @@ JSON 設定のエラー表示は受入ツールの今後の改善事項として
 
 ComfyUI-Basalt は汎用の ComfyUI／Basalt 連携。MOSS Image は GPU／RAM を大きく消費する実機試験対象の一つであり、製品の方針には MOSS 固有のモデル名・ノード名・構成や固定閾値を導入しない。MOSS 単独の問題、一般の連携契約の不良、判定保留を受入で区別する。
 
-B-4A-R01〜R04 で D01〜D05 を設計に反映し、入場予算、停止経路、Keep の交差ワークフロー、GD01〜GD03・M01〜M05 の実機反復と永続証跡を定義した。B-4B のゲートは ChatGPT の差分再レビューとユーザーの工程承認。[設計と着手条件](b-4a-memory-design.md#7-実装開始可否)
+B-4A の D01〜D05・R01〜R05 は設計レビューと工程承認を完了した。B-4B はドラフト PR #5 上でコードレビューとユーザーの次工程承認を待つ。[承認済み設計](b-4a-memory-design.md) · [B-4B 実装と検証](b-4b-implementation.md)
 
 | 工程 | 対象 |
 | --- | --- |
 | B-4A | 上流固定点の調査、CPU 技術検証、RAM／VRAM 仲介と明示制御の設計。ChatGPT レビューとユーザーの承認をゲートとする。 |
-| B-4B | Runtime とメモリ仲介の拡張、所有・回復の GPU 不要試験。 |
+| B-4B | Runtime 内部のメモリ方針・制御、RAM／VRAM 仲介と初回入場、所有回復の GPU 不要試験を実装。 |
 | B-4C | Memory Policy、Memory Control、標準型・list・キャッシュの結合。 |
 | B-4D | Gentoo の基礎試験と安全な切替の測定。 |
 | B-4E | MOSS Image との双方向切替と正式受入。 |

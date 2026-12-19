@@ -13,7 +13,7 @@ from pathlib import Path
 
 from basalt_bridge.config import read_settings
 from basalt_bridge.generation import MAX_TOKENS
-from basalt_bridge.integration.memory import _ram_mib
+from basalt_bridge.integration.memory_observation import read_ram
 from basalt_bridge.integration.models import KV_FORMATS, MAX_CONTEXT, profile_load_settings
 from basalt_bridge.types import BasaltError
 from tools.b1_acceptance import evidence, linux
@@ -145,7 +145,7 @@ def preflight(settings, env, *, external=False, selected=(), observations=None):
             observations["kv_upstream_source_clean"] = source_clean
             if not source_clean:
                 observations["prerequisites"]["G03"] = "対応 KV のドライランを確認した上流ソースと一致しません"
-    initial_ram = _ram_mib()
+    initial_ram = read_ram().available // 1024**2
     gpus = evidence.gpu_rows("gpu", ("index", "uuid", "driver_version", "memory.free", "memory.total"))
     if initial_ram < 8192 or not gpus:
         raise Held("NVIDIA GPU と 8192 MiB 以上の利用可能 RAM を確認してください")

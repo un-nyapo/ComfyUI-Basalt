@@ -88,7 +88,7 @@ def result(entry, *, include_rejection=False, targets=None):
     for name, value in events:
         if name == "execution_error" and value.get("exception_type", "").endswith(".BasaltError"):
             message = value.get("exception_message", "")
-            if re.match(r"unsupported: (Cannot verify Managed GPU/RAM|Managed Auto requires memory headroom|"
+            if re.match(r"(?:ram|vram): |unsupported: (Cannot verify Managed GPU/RAM|Managed Auto requires memory headroom|"
                         r"Managed Auto has insufficient RAM|The Basalt GPU has insufficient confirmed free VRAM)", message):
                 condition = "resource_unverified_or_insufficient"
     details = {}

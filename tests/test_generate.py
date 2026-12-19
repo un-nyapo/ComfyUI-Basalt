@@ -6,13 +6,14 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from basalt_bridge.config import ServerConfig
 from basalt_bridge.generation import chat_payload, chat_result
 from basalt_bridge.integration.http import BasaltClient, PostRoute
 from basalt_bridge.integration.memory import GPU, _physical_gpu
-from basalt_bridge.runtime import Runtime
-from basalt_bridge.types import BasaltError, ErrorCode, Mode, ModelSpec
+from basalt_bridge.runtime import Runtime, cache_available
+from basalt_bridge.types import BasaltError, ErrorCode, MemoryControl, MemoryPolicy, Mode, ModelPhase, ModelSpec
 
 from .fake_basalt import sample_response
 from .support import FAST, Installation, http_server
@@ -82,6 +83,29 @@ class GenerateInputs(unittest.TestCase):
                 BasaltClient(url, "configured-secret").post(PostRoute.SLEEP, {}, time.monotonic() + 1)
             self.assertEqual([path for method, path, _ in requests if method == "POST"], [PostRoute.CHAT.value])
 
+    def test_b4b_external_explicit_policies_and_operations(self):
+        def reply(path, key):
+            if path == PostRoute.CHAT.value:
+                return 200, {"object": "chat.completion", "id": "explicit-auto", "model": "sample",
+                             "choices": [{"index": 0, "message": {"role": "assistant", "content": "text"},
+                                          "finish_reason": "stop"}]}, {}
+            return (*sample_response(path, "sample"), {})
+
+        with http_server(reply) as (port, requests):
+            runtime = Runtime(ServerConfig(mode=Mode.EXTERNAL, external_url=f"http://127.0.0.1:{port}"),
+                              timing=FAST, processes=object(), memory=None)
+            payload = self.payload()
+            for policy in (MemoryPolicy.KEEP, MemoryPolicy.SLEEP, MemoryPolicy.UNLOAD):
+                with self.assertRaisesRegex(BasaltError, "External"):
+                    runtime.generate(self.model, payload, refresh=None, interrupt=lambda: None, memory_policy=policy)
+            for action in MemoryControl:
+                with self.assertRaisesRegex(BasaltError, "External"):
+                    runtime.memory_control(action)
+            self.assertEqual(requests, [])
+            self.assertEqual(runtime.generate(self.model, payload, refresh=None, interrupt=lambda: None,
+                                              memory_policy=MemoryPolicy.AUTO), ("text", "", False))
+            self.assertEqual([route for method, route, _ in requests if method == "POST"], [PostRoute.CHAT.value])
+
     def test_b05_gpu_mapping_uses_uuid_and_visibility(self):
         gpu0 = GPU(0, "gpu-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "0000:32:00.0", 16000, 10000)
         gpu1 = GPU(1, "gpu-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "0000:4a:00.0", 16000, 10000)
@@ -96,12 +120,33 @@ class GPUStub:
         self.events = events
         self.sleep = sleep
         self.is_released = released
+        self.ram_ok = True
 
-    def prepare(self, *, waking):
+    def prepare(self, *, waking, leader, deadline, check):
         self.events.append(("prepare", waking))
 
     def used(self, pid):
         return 0
+
+    def confirm_admission(self, pid):
+        pass
+
+    def observe_load(self, pid):
+        pass
+
+    def finish_load(self, pid, *, waking):
+        pass
+
+    def remember_load(self):
+        pass
+
+    def remember_sleep(self, pid):
+        pass
+
+    def require_ram(self, leader=None):
+        self.events.append(("ram", leader))
+        if not self.ram_ok:
+            raise BasaltError(ErrorCode.RAM, "Fixture RAM safety floor is not met.")
 
     def can_sleep(self, pid):
         return self.sleep
@@ -120,24 +165,24 @@ class ManagedGenerateTests(unittest.TestCase):
         self.events = []
         self.memory = GPUStub(self.events)
         self.runtime = Runtime(self.install.config(), timing=dataclasses.replace(FAST, load=2, generate=3, park=1, settle=0.5),
-                               memory=lambda *args: self.memory)
+                               memory=lambda *args, **kwargs: self.memory)
         self.addCleanup(self.runtime.stop)
 
     def routes(self):
         path = self.install.root / "operations"
         return [json.loads(line)[0] for line in path.read_text().splitlines()] if path.exists() else []
 
-    def generate(self, model=None, interrupt=lambda: None):
+    def generate(self, model=None, interrupt=lambda: None, policy=MemoryPolicy.AUTO):
         model = model or self.install.model
         payload = chat_payload(model, "", "prompt", 128, {"sampling_mode": "model_default"}, 0)
-        return self.runtime.generate(model, payload, refresh=lambda: model, interrupt=interrupt)
+        return self.runtime.generate(model, payload, refresh=lambda: model, interrupt=interrupt, memory_policy=policy)
 
     def test_b06_sleep_before_output_same_config_wake(self):
         self.assertEqual(self.generate(), ("  <tag>本文 ", " thought ", False))
         initial = self.runtime.status()
         self.assertTrue(initial.external_sleep)
         self.assertEqual(self.events[0], ("prepare", False))
-        self.assertEqual(self.events[-1][0], "release")
+        self.assertEqual([event[0] for event in self.events[-2:]], ["release", "ram"])
         alternative_profile = dataclasses.replace(self.install.model, profile_digest="different")
         self.assertEqual(self.generate(alternative_profile)[0], "  <tag>本文 ")
         self.assertEqual(self.install.starts(), [str(initial.pid)])
@@ -231,7 +276,7 @@ class ManagedGenerateTests(unittest.TestCase):
         previous = self.routes()
         self.assertEqual(previous[-1], "/sleep")
 
-        def shortfall(*, waking):
+        def shortfall(*, waking, **kwargs):
             self.assertTrue(waking)
             raise BasaltError(ErrorCode.UNSUPPORTED, "RAM after preparation is insufficient.")
 
@@ -239,3 +284,137 @@ class ManagedGenerateTests(unittest.TestCase):
         with self.assertRaisesRegex(BasaltError, "RAM after preparation"):
             self.generate()
         self.assertEqual(self.routes(), previous)
+
+
+    def test_b4b_b02_post_sleep_ram_routes_to_unload_then_shutdown(self):
+        self.memory.ram_ok = False
+        with patch("basalt_bridge.runtime._runtime", self.runtime):
+            with self.assertRaises(BasaltError) as failure:
+                self.generate()
+            self.assertIs(failure.exception.code, ErrorCode.RAM)
+            self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/sleep", "/v1/unload"])
+            self.assertIsNone(self.runtime.status().pid)
+            ram_samples = [leader for kind, leader in self.events if kind == "ram"]
+            self.assertEqual(len(ram_samples), 3)
+            self.assertEqual(ram_samples[:2], [int(self.install.starts()[0])] * 2)
+            self.assertIsNone(ram_samples[-1])
+            self.assertTrue(cache_available(self.runtime.config))
+            self.memory.ram_ok = True
+            self.assertTrue(self.generate()[0])
+
+    def test_b4b_b02_explicit_unload_and_shutdown_do_not_check_floor(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        self.memory.ram_ok = False
+        self.assertTrue(self.runtime.memory_control(MemoryControl.UNLOAD).changed)
+        self.assertFalse(self.runtime.memory_control(MemoryControl.UNLOAD).changed)
+        self.assertTrue(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+        self.assertFalse(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+        self.assertNotIn("ram", [kind for kind, _ in self.events])
+
+    def test_b4b_b02_explicit_sleep_failure_distinct_from_recovery(self):
+        self.install.behavior("b2_no_ram")
+        self.generate(policy=MemoryPolicy.KEEP)
+        with self.assertRaisesRegex(BasaltError, "Separate GPU recovery succeeded"):
+            self.runtime.memory_control(MemoryControl.SLEEP)
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/sleep", "/v1/unload"])
+        self.assertIs(self.runtime.status().models[0].phase, ModelPhase.UNLOADED)
+
+    def test_b4b_b03_shutdown_race_and_cache(self):
+        with patch("basalt_bridge.runtime._runtime", self.runtime):
+            self.assertFalse(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+            self.assertFalse(self.runtime.memory_control(MemoryControl.SLEEP).changed)
+            self.assertFalse(self.runtime.memory_control(MemoryControl.UNLOAD).changed)
+            self.assertEqual(self.install.starts(), [])
+            self.generate(policy=MemoryPolicy.KEEP)
+            self.assertTrue(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+            self.assertTrue(cache_available(self.runtime.config))
+
+            self.generate(policy=MemoryPolicy.KEEP)
+            invoked = threading.Event()
+            proceed = threading.Event()
+            release = self.runtime._processes.stop
+            calls = []
+
+            def blocked(child, *args):
+                calls.append(child)
+                invoked.set()
+                if not proceed.wait(5):
+                    raise AssertionError("shutdown gate was not released")
+                return release(child, *args)
+
+            with patch.object(self.runtime._processes, "stop", side_effect=blocked):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    explicit = pool.submit(self.runtime.memory_control, MemoryControl.SHUTDOWN)
+                    try:
+                        self.assertTrue(invoked.wait(3))
+                        external = pool.submit(self.runtime.stop)
+                        wait_until(lambda: self.runtime._stopping is not None)
+                    finally:
+                        proceed.set()
+                    with self.assertRaises(BasaltError) as failure:
+                        explicit.result(timeout=6)
+                    self.assertIs(failure.exception.code, ErrorCode.CANCELLED)
+                    self.assertIsNone(external.result(timeout=6).pid)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(cache_available(self.runtime.config))
+
+    def test_b4b_b03_shutdown_cancel_and_unverified_recovery(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        pid = self.runtime.status().pid
+
+        def cancel():
+            raise BasaltError(ErrorCode.CANCELLED, "fixture interrupt")
+
+        with self.assertRaisesRegex(BasaltError, "fixture interrupt"):
+            self.runtime.memory_control(MemoryControl.SHUTDOWN, interrupt=cancel)
+        self.assertEqual(self.runtime.status().pid, pid)
+        self.memory.is_released = False
+        try:
+            with patch("basalt_bridge.runtime._runtime", self.runtime):
+                with self.assertRaises(BasaltError) as failure:
+                    self.runtime.memory_control(MemoryControl.SHUTDOWN)
+                self.assertIs(failure.exception.code, ErrorCode.STOP)
+                self.assertFalse(cache_available(self.runtime.config))
+        finally:
+            self.memory.is_released = True
+        self.assertTrue(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+
+    def test_b4b_b04_four_policies_share_effective_plan(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        first = self.runtime.status().pid
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions"])
+        self.generate(policy=MemoryPolicy.SLEEP)
+        self.assertFalse(self.runtime.memory_control(MemoryControl.SLEEP).changed)
+        self.generate(policy=MemoryPolicy.UNLOAD)
+        self.assertIs(self.runtime.status().models[0].phase, ModelPhase.UNLOADED)
+        self.generate()
+        self.assertEqual(self.install.starts(), [str(first)])
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/v1/chat/completions", "/sleep",
+                                         "/wake", "/v1/chat/completions", "/v1/unload", "/v1/load",
+                                         "/v1/chat/completions", "/sleep"])
+
+    def test_b4b_b04_keep_on_failure_still_recovers(self):
+        self.install.behavior("b2_wrong_model")
+        with self.assertRaises(BasaltError) as failure:
+            self.generate(policy=MemoryPolicy.KEEP)
+        self.assertIs(failure.exception.code, ErrorCode.RESPONSE)
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/sleep"])
+
+    def test_b4b_preparation_failure_never_dispatches_first_load(self):
+        def shortfall(*, waking, **kwargs):
+            self.assertFalse(waking)
+            raise BasaltError(ErrorCode.VRAM, "fixture cannot attribute target context")
+
+        self.memory.prepare = shortfall
+        with self.assertRaisesRegex(BasaltError, "cannot attribute"):
+            self.generate()
+        self.assertEqual(self.routes(), [])
+
+    def test_b4b_dispatch_rechecks_ram_after_listener_verification(self):
+        def shortfall(pid):
+            raise BasaltError(ErrorCode.RAM, "fixture RAM changed before dispatch")
+
+        self.memory.confirm_admission = shortfall
+        with self.assertRaisesRegex(BasaltError, "RAM changed before dispatch"):
+            self.generate()
+        self.assertEqual(self.routes(), [])
