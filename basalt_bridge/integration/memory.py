@@ -390,16 +390,26 @@ class ManagedMemory:
 
     def _old_ram(self, required, observed):
         from comfy import memory_management, system_memory
+        from comfy_execution.caching import RAMPressureCache
 
-        if memory_management.extra_ram_release_callback is None or not self._other_devices_idle():
+        callback = memory_management.extra_ram_release_callback
+        if (type(getattr(callback, "__self__", None)) is not RAMPressureCache
+                or getattr(callback, "__func__", None) is not RAMPressureCache.ram_release):
+            _LOG.info("Managed RAM recovery skipped: no active standard RAM-pressure cache.")
+            return
+        if not self._other_devices_idle():
+            _LOG.info("Managed RAM recovery skipped: cannot isolate another GPU's live references.")
             return
         target = system_memory.virtual_memory_available() + max(0, required - observed.available)
-        memory_management.extra_ram_release(target, free_active=False)
+        released = memory_management.extra_ram_release(target, free_active=False)
+        _LOG.info("Managed old cache recovery goal_bytes=%d estimated_released_bytes=%d", target, released)
 
     def _evict(self, candidate, target):
         keep = [entry for entry in self._management.current_loaded_models if entry is not candidate.loaded]
         if candidate.loaded in keep:
             raise _vram("ComfyUI's candidate also matches a protected model.")
+        _LOG.info("Managed GPU eviction gpu=%s requested_free_bytes=%d candidate_gpu_bytes=%d candidate_ram_bytes=%d",
+                  self.uuid, target, candidate.resident, candidate.ram)
         with self._cuda.device(self._device):
             self._management.free_memory(target, self._device, keep_loaded=keep, for_dynamic=False, pins_required=0)
 

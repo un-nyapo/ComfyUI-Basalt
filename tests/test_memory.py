@@ -1,10 +1,12 @@
 import dataclasses
 import os
+import sys
 import tempfile
 import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from basalt_bridge.integration import memory
@@ -276,6 +278,29 @@ class AdmissionTests(unittest.TestCase):
         self.prepare()
         self.comfy.soft_empty_cache.assert_called_once_with()
         self.comfy.free_memory.assert_not_called()
+
+    def test_b01_only_active_standard_callback_with_inactive_only_budget(self):
+        class RAMPressureCache:
+            def ram_release(self, required, free_active):
+                raise AssertionError("test calls the upstream public hook")
+
+        release = Mock(return_value=gib(1))
+        standard = RAMPressureCache()
+        manager = SimpleNamespace(extra_ram_release_callback=standard.ram_release, extra_ram_release=release)
+        comfy = SimpleNamespace(memory_management=manager,
+                               system_memory=SimpleNamespace(virtual_memory_available=lambda: gib(13)))
+        caching = SimpleNamespace(RAMPressureCache=RAMPressureCache)
+        protected = self.mock(self.memory, "_other_devices_idle", return_value=True)
+        self.headroom(10)
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy_execution.caching": caching}):
+            memory.ManagedMemory._old_ram(self.memory, gib(12), self.ram)
+            release.assert_called_once_with(gib(15), free_active=False)
+            protected.return_value = False
+            memory.ManagedMemory._old_ram(self.memory, gib(12), self.ram)
+            protected.return_value = True
+            manager.extra_ram_release_callback = Mock()
+            memory.ManagedMemory._old_ram(self.memory, gib(12), self.ram)
+            release.assert_called_once()
 
     def test_b04_no_unscoped_old_ram_release_with_other_gpu_live(self):
         self.memory._devices = {0: "other", 1: "gpu-test"}
