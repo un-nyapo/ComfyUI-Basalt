@@ -1,0 +1,10 @@
+test_auto_diagnostics_are_independent (__main__.ReviewScenarios.test_auto_diagnostics_are_independent) ... ok
+test_four_states (__main__.ReviewScenarios.test_four_states) ... ok
+test_full_eviction_budget_and_recheck (__main__.ReviewScenarios.test_full_eviction_budget_and_recheck) ... ok
+test_unknown_start_requires_native_guard_idle_and_telemetry (__main__.ReviewScenarios.test_unknown_start_requires_native_guard_idle_and_telemetry) ... ok
+test_wake_budgets_for_cold_fallback (__main__.ReviewScenarios.test_wake_budgets_for_cold_fallback) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.000s
+
+OK

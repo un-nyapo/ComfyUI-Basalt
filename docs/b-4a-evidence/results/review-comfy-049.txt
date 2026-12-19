@@ -1,0 +1,41 @@
+## Memory paths
+device=None and ram_required do not evict models or pins PASS
+target-only managed model eviction; pin request not a RAM guarantee PASS
+only inactive cache entry removed; live tensor reference preserved PASS (48fda4d98b8af6057f294cc2e41f2d1750149455)
+Protected and unrelated live models preserved; optional allocator side effect modeled separately PASS
+
+## Cross-workflow, cache hit
+ComfyUI 48fda4d98b8af6057f294cc2e41f2d1750149455, cache flags ['--cache-ram', '0', '0']
+Auto fills cache PASS {"generate": 1, "loader": 1, "policy:Auto": 1, "review:image-work": 1}
+separate Keep leaves the synthetic owner resident PASS {"generate": 1, "loader": 1, "policy:Keep": 1, "review:image-work": 1}
+original Auto is cached without releasing Keep PASS
+image-only change reached shared-resource guard without new generation PASS
+explicit release allows image-only change without regenerating PASS {"control:Unload": 1, "review:image-work": 1}
+
+## Cross-workflow, default cache
+ComfyUI 48fda4d98b8af6057f294cc2e41f2d1750149455, cache flags default
+Auto fills cache PASS {"generate": 1, "loader": 1, "policy:Auto": 1, "review:image-work": 1}
+separate Keep leaves the synthetic owner resident PASS {"generate": 1, "loader": 1, "policy:Keep": 1, "review:image-work": 1}
+Default cache: the old Auto entry was evicted, so Auto executed again PASS
+
+## ComfyUI and Frontend regression
+ComfyUI 48fda4d98b8af6057f294cc2e41f2d1750149455 Frontend 1.61.21 Python 3.12.14 Torch 2.12.0+cpu Chromium 156.0.8078.79 built on Debian GNU/Linux 13 (trixie)
+fan-out first PASS {"control:No-op": 1, "generate": 1, "independent": 1, "loader": 1, "policy:Auto": 1, "sink:left": 1, "sink:right": 1}
+always / No-op replay PASS {"control:No-op": 1, "sink:left": 1, "sink:right": 1}
+partial / reachable PASS {"control:No-op": 1, "sink:right": 1}
+partial / unreachable PASS {}
+two controls in series PASS {"control:No-op": 1, "control:Sleep": 1, "sink:chain": 1}
+two terminal IDs / same inputs PASS {"control:Unload": 2, "generate": 1, "policy:Auto": 1}
+Output Node and NOT_IDEMPOTENT cache same IDs PASS {}
+unconsumed terminal control selected PASS {"control:Unload": 1}
+unconsumed non-output control PASS {"generate": 1, "policy:Auto": 1, "sink:plain": 1}
+ordinary Auto unchanged PASS {}
+policy change with same effective fingerprint PASS {"generate": 1, "loader": 1, "policy:Keep": 1, "sink:plain": 1}
+Keep cached / no release side effect PASS {}
+explicit release after cached Keep PASS {"control:Shutdown": 1, "sink:plain": 1}
+API STRING, IMAGE, BASALT_MESSAGES and native lists PASS {"control:No-op": 3, "generate": 1, "loader": 1, "policy:Auto": 1, "sink:BASALT_MESSAGES": 1, "sink:IMAGE": 1, "sink:STRING": 1}
+API mismatch accepted by prompt validation, discovered by typed sink PASS
+empty native list PASS {"control:No-op": 1, "empty": 1}
+GUI concrete types, rejection, serialization, reload and exported API execution PASS
+forced output first PASS {"control:Sleep": 1, "generate": 1, "loader": 1, "policy:Auto": 1}
+force-output-rerun only reruns terminal PASS {"control:Sleep": 1}

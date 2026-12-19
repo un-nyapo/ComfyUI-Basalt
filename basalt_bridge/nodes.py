@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+from pathlib import Path
 
 import folder_paths
 from comfy_api.latest import ComfyExtension, io
@@ -267,7 +268,15 @@ class BasaltExtension(ComfyExtension):
     async def on_load(self):
         from server import PromptServer
 
+        from .integration.memory import record_startup_contexts
+
         register_folders(folder_paths)
+        try:
+            if load_server_config().mode is Mode.MANAGED:
+                record_startup_contexts(Path(__file__).resolve().parents[1], folder_paths.get_folder_paths("custom_nodes"))
+        except BasaltError:
+            # Configuration errors are reported through the normal nodes on execution.
+            _LOG.debug("Skipped Managed startup context observation.")
         server = getattr(PromptServer, "instance", None)
         if server is not None:
             if _validate_prompt_types not in server.on_prompt_handlers:

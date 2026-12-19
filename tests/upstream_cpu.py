@@ -87,7 +87,25 @@ class Memory:
     def used(self, pid):
         return 1024
 
-    def prepare(self, *, waking):
+    def prepare(self, *, waking, leader, deadline, check, admission=None):
+        pass
+
+    def confirm_admission(self, pid):
+        pass
+
+    def observe_load(self, pid):
+        pass
+
+    def finish_load(self, pid, *, waking):
+        pass
+
+    def remember_load(self):
+        pass
+
+    def remember_sleep(self, pid):
+        pass
+
+    def require_ram(self, leader=None):
         pass
 
     def can_sleep(self, pid):
@@ -100,7 +118,7 @@ def install_adapter(data):
     generator = nodes.NODE_CLASS_MAPPINGS["BasaltGenerate"]
     package = generator.__module__.rsplit(".", 1)[0]
     runtime = importlib.import_module(package + ".runtime").get_runtime()
-    runtime._memory_factory = lambda *args: Memory(runtime.config.basalt_root)
+    runtime._memory_factory = lambda *args, **kwargs: Memory(runtime.config.basalt_root)
     return data
 
 PromptServer.instance.add_on_prompt_handler(install_adapter)
@@ -638,6 +656,7 @@ if __name__ == "__main__":
         sys.exit(1)
     with tempfile.TemporaryDirectory(prefix="basalt-upstream-cpu-") as temporary:
         comfy = args.comfy.resolve()
+        subprocess.run([sys.executable, "-B", "-m", "tests.upstream_memory_models", str(comfy)], check=True)
         run(comfy, Path(temporary), args.chromium)
         real_interrupt_exception(comfy)
         supplements = Path(temporary) / "supplements"

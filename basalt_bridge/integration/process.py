@@ -21,6 +21,7 @@ from pathlib import Path
 from ..config import ServerConfig, absolute_path, strict_json
 from ..types import BasaltError, ErrorCode, Mode, ModelSpec
 
+MANAGED_NATIVE_RAM_MIB = 2048
 LOOPBACK = "127.0.0.1"
 _PYTHON_PROBE_TIMEOUT = 3.0
 _PYTHON_PROBE_LIMIT = 16 * 1024
@@ -38,6 +39,7 @@ class LaunchPlan:
     files: tuple = field(repr=False)
     environment: tuple = field(repr=False)
     vision: str = "off"
+    gpu: int | None = None
 
 
 def _file_identity(path: Path, label: str, *, execute=False):
@@ -48,6 +50,12 @@ def _file_identity(path: Path, label: str, *, execute=False):
     except (OSError, ValueError):
         raise BasaltError(ErrorCode.CONFIG, f"Check that {label} exists and is accessible.") from None
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _shipped_profiles(root: Path):
+    directory = root / "data" / "profiles"
+    return tuple((path, _file_identity(path, "a Basalt profile"))
+                 for path in sorted(directory.rglob("*")) if path.is_file())
 
 
 def _child_environment(python: Path) -> tuple:
@@ -395,7 +403,9 @@ class ProcessManager:
         for source in sorted(server.rglob("*")):
             if source.suffix in (".py", ".jinja") and "tests" not in source.relative_to(server).parts:
                 files.append((source, _file_identity(source, "an installed Basalt server source")))
-        entry = {"model": str(path), "alias": model.model_id, "vision": vision}
+        files.extend(_shipped_profiles(root))
+        entry = {"model": str(path), "alias": model.model_id, "vision": vision,
+                 "ram-reserve-mib": MANAGED_NATIVE_RAM_MIB}
         if model.gpu is not None:
             if type(model.gpu) is not int or model.gpu < 0:
                 raise BasaltError(ErrorCode.CONFIG, "gpu must be a non-negative device index.")
@@ -414,7 +424,7 @@ class ProcessManager:
             "models": [entry],
         })
         return LaunchPlan(root, executable, python, self._config.managed_port, model.model_id,
-                          config_json, tuple(files), _child_environment(python), vision)
+                          config_json, tuple(files), _child_environment(python), vision, model.gpu)
 
     def port_candidate(self, port: int | str) -> int:
         self._require_managed()

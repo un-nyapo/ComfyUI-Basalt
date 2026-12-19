@@ -111,10 +111,13 @@ class ServerConfig:
     external_url: str | None = field(default=None, repr=False)
     external_key: str | None = field(default=None, repr=False)
     stop_on_exit: bool = True
+    ram_floor_mib: int = 8192
 
     def __post_init__(self):
         if not isinstance(self.mode, Mode) or type(self.stop_on_exit) is not bool:
             raise BasaltError(ErrorCode.CONFIG, "Check mode and stop_on_exit.")
+        if type(self.ram_floor_mib) is not int or self.ram_floor_mib < 8192:
+            raise BasaltError(ErrorCode.CONFIG, "ram_floor_mib must be an integer of at least 8192 MiB.")
         if self.managed_port != "auto" and (
             type(self.managed_port) is not int or not 1 <= self.managed_port <= 65535
         ):
@@ -142,7 +145,7 @@ def load_server_config() -> ServerConfig:
         path = base / "comfyui-basalt" / "server.json"
     data = read_settings(path, "server settings", missing_ok=override is None)
     allowed = {"mode", "basalt_root", "basalt_python", "managed_port", "external_url",
-               "external_key_file", "stop_on_exit"}
+               "external_key_file", "stop_on_exit", "ram_floor_mib"}
     if data.keys() - allowed:
         raise BasaltError(ErrorCode.CONFIG, "Server settings contain an unknown key.")
     try:
