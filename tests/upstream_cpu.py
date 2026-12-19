@@ -87,7 +87,7 @@ class Memory:
     def used(self, pid):
         return 1024
 
-    def prepare(self, *, waking, leader, deadline, check):
+    def prepare(self, *, waking, leader, deadline, check, admission=None):
         pass
 
     def confirm_admission(self, pid):
@@ -656,6 +656,7 @@ if __name__ == "__main__":
         sys.exit(1)
     with tempfile.TemporaryDirectory(prefix="basalt-upstream-cpu-") as temporary:
         comfy = args.comfy.resolve()
+        subprocess.run([sys.executable, "-B", "-m", "tests.upstream_memory_models", str(comfy)], check=True)
         run(comfy, Path(temporary), args.chromium)
         real_interrupt_exception(comfy)
         supplements = Path(temporary) / "supplements"

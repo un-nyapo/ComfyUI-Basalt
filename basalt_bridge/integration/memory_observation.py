@@ -3,6 +3,9 @@
 import ctypes as C
 import os
 import re
+import subprocess
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,14 +19,15 @@ class RAM:
     charges: tuple
     events: tuple
     pressured: bool
+    limits: tuple = ()
 
-    def changed_pressure(self, previous):
-        return (self.pressured or self.charges_keys != previous.charges_keys or self.events != previous.events)
-
-    @property
-    def charges_keys(self):
-        return tuple(group for group, _ in self.charges)
-
+    def changed_pressure(self, previous, *, new_child=False):
+        if self.pressured:
+            return True
+        if new_child:
+            return (not set(previous.limits) <= set(self.limits)
+                    or not set(previous.events) <= set(self.events))
+        return self.limits != previous.limits or self.events != previous.events
 
 def _number(path):
     value = int(path.read_text(encoding="ascii"))
@@ -40,14 +44,20 @@ def _unescape(value):
     return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
 
 
+# Linux nsfs reserves this inode for init_cgroup_ns (linux/nsfs.h and proc_ns.h).
+_INITIAL_CGROUP_NS = "cgroup:[4026531835]"
+
+
 def _memory_groups(proc, leader):
+    if os.readlink(proc / "self/ns/cgroup") != _INITIAL_CGROUP_NS:
+        raise ValueError("cgroup namespace hides the host hierarchy")
     mounts = []
     for line in (proc / "self/mountinfo").read_text(encoding="ascii").splitlines():
         left, right = line.split(" - ", 1)
         system, _, options = right.split()
         if system == "cgroup2" or (system == "cgroup" and "memory" in options.split(",")):
             root, point = map(_unescape, left.split()[3:5])
-            mounts.append((system == "cgroup2", Path(root), Path(point)))
+            mounts.append((system == "cgroup2", Path(root), Path(point), left.split()[2]))
 
     groups = set()
     members = ("self",) if leader is None else ("self", str(leader))
@@ -55,17 +65,26 @@ def _memory_groups(proc, leader):
         rows = [line.split(":", 2) for line in (proc / member / "cgroup").read_text(encoding="ascii").splitlines()]
         memory = [(False, loc) for _, names, loc in rows if "memory" in names.split(",")]
         unified = [(True, loc) for _, names, loc in rows if not names]
+        if len(memory or unified) > 1:
+            raise ValueError("ambiguous memory hierarchy")
+        if not (memory or unified):
+            controllers = dict((name, enabled) for name, _, _, enabled in
+                               (line.split() for line in (proc / "cgroups").read_text().splitlines()
+                                if line and not line.startswith("#")))
+            if controllers.get("memory", "0") != "0":
+                raise ValueError("enabled memory controller has no visible membership")
         for v2, loc in memory or unified:
             path = Path(loc)
             if not path.is_absolute() or ".." in path.parts:
                 raise ValueError
             # A subtree mount alone cannot reveal enclosing hard limits.
-            roots = [point for version, root, point in mounts if version == v2 and root == Path("/")]
-            if not roots:
+            roots = [(point, device) for version, root, point, device in mounts
+                     if version == v2 and root == Path("/")]
+            if not roots or len({device for _, device in roots}) != 1:
                 raise ValueError
-            root = roots[0]
+            root, device = roots[0]
             for relative in (path, *path.parents):
-                groups.add((v2, root / relative.relative_to("/"), relative == Path("/")))
+                groups.add((v2, root / relative.relative_to("/"), relative == Path("/"), device))
     return sorted(groups)
 
 
@@ -75,9 +94,11 @@ def read_ram(leader=None, proc=Path("/proc")):
             available = next(int(line.split()[1]) * 1024 for line in stream if line.startswith("MemAvailable:"))
         if available < 0:
             raise ValueError
-        charges, events = [], []
+        charges, events, limits = [], [], []
         pressured = False
-        for v2, group, root in _memory_groups(proc, leader):
+        groups = _memory_groups(proc, leader)
+        for v2, group, root, device in groups:
+            identity = (v2, device, group, group.stat().st_ino)
             limit_name, usage_name = ("memory.max", "memory.current") if v2 else (
                 "memory.limit_in_bytes", "memory.usage_in_bytes")
             try:
@@ -87,8 +108,12 @@ def read_ram(leader=None, proc=Path("/proc")):
                     raise
                 # A unified root or an undelegated subgroup can lack its own controller.
                 # Reading cgroup.controllers distinguishes it from a vanished path.
-                if "memory" in (group / "cgroup.controllers").read_text(encoding="ascii").split() and not root:
-                    raise ValueError
+                available_controllers = (group / "cgroup.controllers").read_text(encoding="ascii").split()
+                if not root:
+                    enabled = (group.parent / "cgroup.subtree_control").read_text(encoding="ascii").split()
+                    if "memory" in enabled or "memory" in available_controllers:
+                        raise ValueError
+                limits.append((identity, None, None))
                 continue
             usage = _number(group / usage_name)
             charges.append((group, usage))
@@ -99,18 +124,24 @@ def read_ram(leader=None, proc=Path("/proc")):
                 # Linux v1 represents unlimited memory by a page-aligned LONG_MAX.
                 if v2 or maximum < (1 << 63) - os.sysconf("SC_PAGE_SIZE"):
                     available = min(available, max(0, maximum - usage))
+            high = None
             if v2:
-                high = (group / "memory.high").read_text(encoding="ascii").strip()
-                if high != "max":
-                    pressured |= usage >= int(high)
+                ceiling = (group / "memory.high").read_text(encoding="ascii").strip()
+                if ceiling != "max":
+                    high = int(ceiling)
+                    if high < 0:
+                        raise ValueError
+                    pressured |= usage >= high
+                    available = min(available, max(0, high - usage))
                 counters = _words(group / "memory.events")
                 events.extend(((group, key), int(counters[key])) for key in ("high", "max", "oom", "oom_kill"))
             else:
                 pressured |= _words(group / "memory.oom_control")["under_oom"] != "0"
                 events.append(((group, "failcnt"), _number(group / "memory.failcnt")))
-        if any(value < 0 for _, value in events):
+            limits.append((identity, limit, high))
+        if groups != _memory_groups(proc, leader) or any(value < 0 for _, value in events):
             raise ValueError
-        return RAM(available, tuple(charges), tuple(events), pressured)
+        return RAM(available, tuple(charges), tuple(events), pressured, tuple(limits))
     except (OSError, ValueError, IndexError, KeyError, StopIteration):
         raise BasaltError(ErrorCode.RAM, "Cannot verify Managed RAM or cgroup limits.") from None
 
@@ -160,6 +191,32 @@ class NVIDIA:
         except AttributeError:
             raise _gpu_unknown() from None
 
+    def compute_ordinals(self):
+        """Use the same ordered compute inventory as the fixed native launcher."""
+        if self.call("nvmlInit_v2") != 0:
+            raise _gpu_unknown()
+        try:
+            count = C.c_uint()
+            if self.call("nvmlDeviceGetCount_v2", C.byref(count)) != 0 or not 0 < count.value <= 65536:
+                raise _gpu_unknown()
+            cards = []
+            for index in range(count.value):
+                handle, major, minor = C.c_void_p(), C.c_int(), C.c_int()
+                if self.call("nvmlDeviceGetHandleByIndex_v2", index, C.byref(handle)) != 0:
+                    raise _gpu_unknown()
+                capability = self.call("nvmlDeviceGetCudaComputeCapability", handle, C.byref(major), C.byref(minor))
+                if capability == 3:  # Native selection skips NVML_ERROR_NOT_SUPPORTED devices.
+                    continue
+                identifier = C.create_string_buffer(96)
+                if capability != 0 or self.call("nvmlDeviceGetUUID", handle, identifier, len(identifier)) != 0:
+                    raise _gpu_unknown()
+                cards.append((index, identifier.value.decode("ascii").lower()))
+            return tuple(cards)
+        except (UnicodeError, ValueError):
+            raise _gpu_unknown() from None
+        finally:
+            self.call("nvmlShutdown")
+
     def _rows(self, handle, kind):
         name = f"nvmlDeviceGet{kind}RunningProcesses_v3"
         count = C.c_uint()
@@ -207,14 +264,18 @@ class NVIDIA:
                 raise _gpu_unknown()
             memory = _Memory()
             memory.version = C.sizeof(_Memory) | (2 << 24)
-            rows = self._read_rows(handle)
-            if self.call("nvmlDeviceGetMemoryInfo_v2", handle, C.byref(memory)) != 0:
-                raise _gpu_unknown()
             actual = C.create_string_buffer(96)
-            if (self.call("nvmlDeviceGetUUID", handle, actual, len(actual)) != 0
-                    or actual.value.lower() != identifier.lower() or rows != self._read_rows(handle)
-                    or not 0 <= memory.free <= memory.total
-                    or memory.total - memory.free != memory.used):
+            for _ in range(3):
+                rows = self._read_rows(handle)
+                if (self.call("nvmlDeviceGetMemoryInfo_v2", handle, C.byref(memory)) != 0
+                        or self.call("nvmlDeviceGetUUID", handle, actual, len(actual)) != 0
+                        or actual.value.lower() != identifier.lower()
+                        or not 0 <= memory.free <= memory.total
+                        or memory.total - memory.free != memory.used):
+                    raise _gpu_unknown()
+                if rows == self._read_rows(handle):
+                    break
+            else:
                 raise _gpu_unknown()
             # NVML v2 includes reserved in used. Normalize to process-chargeable usage.
             used = memory.total - memory.free - memory.reserved
@@ -225,6 +286,34 @@ class NVIDIA:
             raise _gpu_unknown() from None
         finally:
             self.call("nvmlShutdown")
+
+
+# Only enumerate devices in a fresh CUDA process. No context or CUDA allocation
+# is made, and the current Torch allocator is untouched.
+_CUDA_UUID_PROBE = """\
+import ctypes as C
+from uuid import UUID
+lib = C.CDLL('libcuda.so.1')
+count, device = C.c_int(), C.c_int()
+raw = (C.c_ubyte * 16)()
+if (lib.cuInit(0) or lib.cuDeviceGetCount(C.byref(count)) or count.value != 1
+        or lib.cuDeviceGet(C.byref(device), 0) or lib.cuDeviceGetUuid_v2(C.byref(raw), device)):
+    raise SystemExit(1)
+print('gpu-' + str(UUID(bytes=bytes(raw))))
+"""
+
+
+def cuda_bound_uuid(environment, deadline):
+    timeout = min(2, deadline - time.monotonic())
+    if timeout <= 0:
+        raise BasaltError(ErrorCode.DEADLINE, "Managed CUDA device observation exceeded its deadline.")
+    try:
+        result = subprocess.run([sys.executable, "-I", "-S", "-c", _CUDA_UUID_PROBE],
+                                timeout=timeout, env=environment, check=True, text=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return result.stdout.strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        raise _gpu_unknown() from None
 
 
 _DISPLAY = {"Xorg", "Xwayland", "gnome-shell", "kwin_wayland", "sway", "weston"}

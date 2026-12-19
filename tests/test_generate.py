@@ -106,13 +106,32 @@ class GenerateInputs(unittest.TestCase):
                                               memory_policy=MemoryPolicy.AUTO), ("text", "", False))
             self.assertEqual([route for method, route, _ in requests if method == "POST"], [PostRoute.CHAT.value])
 
-    def test_b05_gpu_mapping_uses_uuid_and_visibility(self):
-        gpu0 = GPU(0, "gpu-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "0000:32:00.0", 16000, 10000)
-        gpu1 = GPU(1, "gpu-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "0000:4a:00.0", 16000, 10000)
-        self.assertEqual(_physical_gpu((gpu0, gpu1), 0, "1,0"), gpu1)
-        self.assertEqual(_physical_gpu((gpu0, gpu1), 0, "GPU-aaaa"), gpu0)
-        with self.assertRaises(BasaltError):
-            _physical_gpu((gpu0, gpu1), 0, "-1")
+    def test_b4b_r03_cuda_driver_proves_effective_native_order(self):
+        first = GPU(0, "gpu-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "0000:4a:00.0", 16000, 10000)
+        second = GPU(1, "gpu-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "0000:32:00.0", 16000, 10000)
+        cards = (second, first)
+        ordinals = ((0, first.uuid), (1, second.uuid))
+        for order in ("FASTEST_FIRST", "PCI_BUS_ID", None):
+            environment = {"CUDA_DEVICE_ORDER": order} if order is not None else {}
+            with self.subTest(order=order), patch("basalt_bridge.integration.memory.cuda_bound_uuid") as cuda:
+                # NVML index 0 points at A, but the actual CUDA PCI ordinal 0 points at B.
+                cuda.return_value = second.uuid
+                with self.assertRaisesRegex(BasaltError, "actual CUDA device UUID"):
+                    _physical_gpu(cards, ordinals, 0, environment, 50)
+                cuda.assert_called_once_with({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0"}, 50)
+
+                # The actual probe agrees after selection through a visibility list.
+                cuda.return_value = first.uuid
+                self.assertEqual(_physical_gpu(cards, ordinals, 1,
+                                               environment | {"CUDA_VISIBLE_DEVICES": "1,0"}, 50), first)
+                self.assertEqual(_physical_gpu(cards, ordinals, 0,
+                                               environment | {"CUDA_VISIBLE_DEVICES": "GPU-aaaa,GPU-bbbb"}, 50), first)
+                for invalid, index in (("-1,0", 1), ("GPU-aaaa,,GPU-bbbb", 2), ("GPU-unknown", 0)):
+                    with self.assertRaises(BasaltError):
+                        _physical_gpu(cards, ordinals, index, environment | {"CUDA_VISIBLE_DEVICES": invalid}, 50)
+        with patch("basalt_bridge.integration.memory.cuda_bound_uuid", return_value=second.uuid):
+            # Reordering the NVML inventory also changes its default native selection.
+            self.assertEqual(_physical_gpu(cards, ((0, second.uuid), (1, first.uuid)), 0, {}, 50), second)
 
 
 class GPUStub:
@@ -122,8 +141,9 @@ class GPUStub:
         self.is_released = released
         self.ram_ok = True
 
-    def prepare(self, *, waking, leader, deadline, check):
-        self.events.append(("prepare", waking))
+    def prepare(self, *, waking, leader, deadline, check, admission=None):
+        if leader is not None:
+            self.events.append(("prepare", waking))
 
     def used(self, pid):
         return 0
@@ -409,6 +429,8 @@ class ManagedGenerateTests(unittest.TestCase):
         with self.assertRaisesRegex(BasaltError, "cannot attribute"):
             self.generate()
         self.assertEqual(self.routes(), [])
+        self.assertEqual(self.install.starts(), [])
+        self.assertFalse((self.install.root / "last_launch").exists())
 
     def test_b4b_dispatch_rechecks_ram_after_listener_verification(self):
         def shortfall(pid):
@@ -418,3 +440,38 @@ class ManagedGenerateTests(unittest.TestCase):
         with self.assertRaisesRegex(BasaltError, "RAM changed before dispatch"):
             self.generate()
         self.assertEqual(self.routes(), [])
+
+    def test_b4b_r02_post_registration_rechecks_child_and_shares_admission(self):
+        observations = []
+
+        def prepare(*, waking, leader, deadline, check, admission):
+            observations.append((leader, deadline, admission))
+            if leader is not None:
+                raise BasaltError(ErrorCode.RAM, "fixture child RAM budget is insufficient")
+
+        self.memory.prepare = prepare
+        with self.assertRaisesRegex(BasaltError, "child RAM budget"):
+            self.generate()
+        self.assertIsNone(observations[0][0])
+        self.assertEqual(observations[1][0], int(self.install.starts()[0]))
+        self.assertLessEqual(observations[0][1], observations[1][1])
+        self.assertIs(observations[0][2], observations[1][2])
+        self.assertEqual(self.routes(), [])
+
+    def test_b4b_r02_hold_restart_rechecks_before_new_spawn(self):
+        self.install.behavior("b2_no_ram")
+        self.generate()
+        before = self.routes()
+        first_pid, = self.install.starts()
+
+        def prepare(*, waking, leader, **kwargs):
+            self.assertIsNone(leader)
+            self.assertFalse(waking)
+            raise BasaltError(ErrorCode.RAM, "fixture cannot afford restart")
+
+        self.memory.prepare = prepare
+        with self.assertRaisesRegex(BasaltError, "cannot afford restart"):
+            self.generate()
+        self.assertEqual(self.install.starts(), [first_pid])
+        self.assertEqual(self.routes(), before)
+        self.assertIsNone(self.runtime.status().pid)

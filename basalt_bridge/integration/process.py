@@ -21,6 +21,7 @@ from pathlib import Path
 from ..config import ServerConfig, absolute_path, strict_json
 from ..types import BasaltError, ErrorCode, Mode, ModelSpec
 
+MANAGED_NATIVE_RAM_MIB = 2048
 LOOPBACK = "127.0.0.1"
 _PYTHON_PROBE_TIMEOUT = 3.0
 _PYTHON_PROBE_LIMIT = 16 * 1024
@@ -396,7 +397,8 @@ class ProcessManager:
         for source in sorted(server.rglob("*")):
             if source.suffix in (".py", ".jinja") and "tests" not in source.relative_to(server).parts:
                 files.append((source, _file_identity(source, "an installed Basalt server source")))
-        entry = {"model": str(path), "alias": model.model_id, "vision": vision}
+        entry = {"model": str(path), "alias": model.model_id, "vision": vision,
+                 "ram-reserve-mib": MANAGED_NATIVE_RAM_MIB}
         if model.gpu is not None:
             if type(model.gpu) is not int or model.gpu < 0:
                 raise BasaltError(ErrorCode.CONFIG, "gpu must be a non-negative device index.")

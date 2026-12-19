@@ -36,7 +36,7 @@ class Memory:
     def used(self, pid):
         return 0
 
-    def prepare(self, *, waking, leader, deadline, check):
+    def prepare(self, *, waking, leader, deadline, check, admission=None):
         pass
 
     def confirm_admission(self, pid):

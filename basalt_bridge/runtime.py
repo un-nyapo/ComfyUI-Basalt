@@ -12,7 +12,7 @@ from .config import ServerConfig, load_server_config
 from .generation import MAX_SEED, chat_result
 from .integration.http import BasaltClient, ChatAttempt, HTTPPolicy, PostRoute, ReadRoute, prepare_chat, validate_vision_chat
 from .integration.images import MAX_IMAGES, image_storage
-from .integration.memory import ManagedMemory
+from .integration.memory import Admission, ManagedMemory
 from .integration.models import external_model_rows, input_modalities
 from .integration.observation import Observation, external_activity, observe
 from .integration.process import LOOPBACK, LaunchPlan, OwnedProcess, ProcessManager
@@ -47,6 +47,7 @@ class _Read:
     check: object = None
     thread: int = field(default_factory=threading.get_ident)
     deadline: float | None = None
+    before_spawn: object = None
     cancelled: threading.Event = field(default_factory=threading.Event)
     result: Future = field(default_factory=Future)
 
@@ -125,14 +126,14 @@ class Runtime:
         if request.check is not None:
             request.check()
 
-    def _begin(self, plan, may_start, check=None, deadline=None):
+    def _begin(self, plan, may_start, check=None, deadline=None, before_spawn=None):
         request = self._read
         if request is not None:
             self._check_current(request)
             if request.plan != plan:
                 raise BasaltError(ErrorCode.CONFLICT, "A different configuration is being checked.")
             return request, False
-        request = self._read = _Read(plan, may_start, check, deadline=deadline)
+        request = self._read = _Read(plan, may_start, check, deadline=deadline, before_spawn=before_spawn)
         if self.config.mode is Mode.EXTERNAL:
             self._state = self._new_state(Phase.CONNECTING)
         elif self._child is None:
@@ -152,7 +153,7 @@ class Runtime:
             raise BasaltError(ErrorCode.PERMISSION, "External mode does not accept a local model specification.")
         return self._ensure_plan(plan)
 
-    def _ensure_plan(self, plan, operation=None, deadline=None):
+    def _ensure_plan(self, plan, operation=None, deadline=None, before_spawn=None):
         with self._lock:
             if self._exiting or self._stopping is not None:
                 raise self._cancelled()
@@ -162,7 +163,8 @@ class Runtime:
                 raise BasaltError(ErrorCode.STOP, "Previous cleanup is incomplete. Verify GPU release and retry stop.")
             if self._plan is not None and self._plan != plan:
                 raise BasaltError(ErrorCode.CONFLICT, "The owned server has a different model or launch configuration. Stop it first.")
-            request, leader = self._begin(plan, may_start=True, check=operation.check if operation else None, deadline=deadline)
+            request, leader = self._begin(plan, may_start=True, check=operation.check if operation else None,
+                                          deadline=deadline, before_spawn=before_spawn)
         return self._read_result(request, leader)
 
     def status(self) -> RuntimeState:
@@ -278,7 +280,10 @@ class Runtime:
             child = self._child
             generation = self._generation
         if child is not None and child.alive():
-            snapshot = self._probe_child(request, child, time.monotonic() + self._timing.observation, lazy=False)
+            deadline = time.monotonic() + self._timing.observation
+            if request.deadline is not None:
+                deadline = min(deadline, request.deadline)
+            snapshot = self._probe_child(request, child, deadline, lazy=False)
             if snapshot is None or snapshot.registering:
                 raise BasaltError(ErrorCode.INCONSISTENT, "The existing managed server no longer reports completed registration.")
             return child, generation, snapshot
@@ -298,6 +303,10 @@ class Runtime:
                 if time.monotonic() >= deadline:
                     raise BasaltError(ErrorCode.DEADLINE, "Managed startup exceeded its deadline.")
             port = self._processes.port_candidate(request.plan.port)
+            if request.before_spawn is not None:
+                request.before_spawn(deadline)
+                with self._lock:
+                    self._check_current(request)
             child = self._processes.spawn(request.plan, port)
             with self._lock:
                 # Keep the handle for stop(), even if it cancelled this read during spawn.
@@ -585,6 +594,14 @@ class Runtime:
             if model != refresh() or plan != self._processes.prepare(model, images=vision):
                 raise BasaltError(ErrorCode.CONFLICT, "Model or launch configuration changed. Re-queue the workflow.")
 
+        admission = Admission()
+
+        def preflight(startup_deadline):
+            check_model()
+            memory.prepare(waking=False, leader=None, deadline=startup_deadline,
+                           check=operation.check, admission=admission)
+
+        deadline = time.monotonic() + self._timing.load
         plan = self._processes.prepare(model, images=vision)
         check_model()
         with self._lock:
@@ -594,12 +611,11 @@ class Runtime:
             self._stop_gpu_owner(old)
             old = None
         memory = (self._gpu_owner[1] if self._gpu_owner and self._gpu_owner[0] is old and old is not None
-                  else self._new_memory(model, plan))
+                  else self._new_memory(model, plan, deadline))
         child = None
         client = None
         generation = None
         cold_prepared = old is None
-        deadline = time.monotonic() + self._timing.load
         attempted = False
         failure = None
         answers = []
@@ -608,7 +624,7 @@ class Runtime:
             if cold_prepared:
                 check_model()
                 operation.check()
-            state = self._ensure_plan(plan, operation, deadline)
+            state = self._ensure_plan(plan, operation, deadline, preflight)
             with self._lock:
                 child = self._child
                 generation = self._generation
@@ -630,11 +646,11 @@ class Runtime:
                 self._stop_gpu_owner(child)
                 child = old = None
                 operation.check()
-                memory = self._new_memory(model, plan)
+                memory = self._new_memory(model, plan, deadline)
                 cold_prepared = True
                 check_model()
                 operation.check()
-                state = self._ensure_plan(plan, operation, deadline)
+                state = self._ensure_plan(plan, operation, deadline, preflight)
                 with self._lock:
                     child, generation = self._child, self._generation
                 if child is None or generation != state.generation:
@@ -652,7 +668,8 @@ class Runtime:
                 if waking and not live.external_sleep:
                     raise BasaltError(ErrorCode.INCONSISTENT, "Managed Wake requires a verified external Sleep hold.")
                 check_model()
-                memory.prepare(waking=waking, leader=child.pid, deadline=deadline, check=check_live)
+                memory.prepare(waking=waking, leader=child.pid, deadline=deadline,
+                               check=check_live, admission=admission)
                 check_live()
                 self._remaining(deadline)
                 attempted = True
@@ -731,8 +748,8 @@ class Runtime:
         memory.remember_load()
         return answers
 
-    def _new_memory(self, model, plan):
-        return self._memory_factory(model.gpu, plan.environment, plan=plan,
+    def _new_memory(self, model, plan, deadline):
+        return self._memory_factory(model.gpu, plan.environment, plan=plan, deadline=deadline,
                                     floor_mib=self.config.ram_floor_mib, history=self._memory_history)
 
     @staticmethod

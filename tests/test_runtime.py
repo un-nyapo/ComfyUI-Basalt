@@ -169,7 +169,7 @@ class ManagedTests(unittest.TestCase):
         self.assertEqual(config, {
             "version": 2, "server": {"image-remote-only": True, "totals-file": "off"},
             "models": [{"alias": "sample", "model": str(self.install.model_file), "vision": "off",
-                        "gpu": "0", "max-context": 8192, "kv": "int8"}],
+                        "gpu": "0", "max-context": 8192, "kv": "int8", "ram-reserve-mib": 2048}],
         })
 
     def test_r02_rejects_the_host_environment_even_through_a_directory_alias(self):

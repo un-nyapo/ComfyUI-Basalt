@@ -7,9 +7,9 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
-from basalt_bridge.integration import memory
+from basalt_bridge.integration import memory, memory_observation
 from basalt_bridge.integration.memory_observation import GPURow, GPUUsage, RAM, read_ram
 from basalt_bridge.types import BasaltError, ErrorCode
 
@@ -35,6 +35,8 @@ class AdmissionTests(unittest.TestCase):
         self.memory._epoch = ("boot", "driver", "gpu-test", "bus", 16 * GIB, 91)
         self.memory._plan = "sample"
         self.memory._floor = gib(8)
+        self.memory._native_reserve = gib(2)
+        self.memory._min_free_vram = 0
         self.memory._seen = {}
         self.memory._saved_vram = None
         self.key = (self.memory._plan, self.memory._epoch, ())
@@ -47,6 +49,7 @@ class AdmissionTests(unittest.TestCase):
         self.mock(memory, "read_ram", side_effect=lambda _: self.ram)
         self.mock(memory, "_allocator", side_effect=lambda *_: self.allocator)
         self.mock(self.memory, "_snapshot", side_effect=lambda: self.gpu)
+        self.mock(self.memory, "_verify_binding")
         self.mock(self.memory, "_track")
         self.guard = self.mock(self.memory, "_verify_native")
         self.reclaim = self.mock(self.memory, "_old_ram")
@@ -59,8 +62,9 @@ class AdmissionTests(unittest.TestCase):
         self.addCleanup(replacement.stop)
         return replacement.start()
 
-    def prepare(self, *, waking=False, deadline=None, check=lambda: None):
-        self.memory.prepare(waking=waking, leader=52, deadline=deadline or time.monotonic() + 1, check=check)
+    def prepare(self, *, waking=False, leader=52, deadline=None, check=lambda: None, admission=None):
+        self.memory.prepare(waking=waking, leader=leader, deadline=deadline or time.monotonic() + 1,
+                            check=check, admission=admission)
 
     def headroom(self, ram):
         self.ram = dataclasses.replace(self.ram, available=gib(ram))
@@ -269,6 +273,79 @@ class AdmissionTests(unittest.TestCase):
         self.memory.confirm_admission(52)
         self.assertTrue(self.memory._load_confirmed)
 
+    def test_b4b_r05_native_allocator_addresses_and_async_totals(self):
+        inventory = [memory._Candidate(None, 100, 200, ((50, 70),), 0)]
+        self.memory._device = SimpleNamespace(index=1)
+        self.assertTrue(self.memory._allocator_proves(70, inventory))
+        self.assertFalse(self.memory._allocator_proves(71, inventory))
+        self.memory._cuda.memory_snapshot.assert_not_called()
+
+        self.memory._cuda.get_allocator_backend.return_value = "native"
+        block = {"state": "active_allocated", "address": 50, "requested_size": 70, "size": 128}
+        other = {"state": "active_allocated", "address": 500, "requested_size": 70, "size": 128}
+        self.memory._cuda.memory_snapshot.return_value = [{"device": 0, "blocks": [other]},
+                                                           {"device": 1, "blocks": [block]}]
+        self.assertTrue(self.memory._allocator_proves(128, inventory))
+        block["state"] = "active_awaiting_free"
+        self.assertFalse(self.memory._allocator_proves(128, inventory))
+        block["state"], block["address"] = "active_allocated", 51
+        self.assertFalse(self.memory._allocator_proves(128, inventory))
+
+    def test_b4b_r01_mixed_nodes_can_use_fully_attributed_live_observation(self):
+        self.first()
+        self.prepare()
+        self.first_with_model()
+        self.comfy.free_memory.side_effect = lambda *args, **kwargs: self.detach(11, 16)
+        with patch.dict(memory._STARTUP_CONTEXTS, clear=True):
+            self.prepare()
+            self.comfy.free_memory.assert_called_once()
+            self.first_with_model()
+            # The same evidence with an unexplained byte fails despite being the same PID.
+            row, = self.gpu.rows
+            self.gpu = dataclasses.replace(self.gpu, used=row.used + 1, rows=(dataclasses.replace(row, used=row.used + 1),))
+            with self.assertRaisesRegex(BasaltError, "Cannot attribute"):
+                self.prepare()
+            self.comfy.free_memory.assert_called_once()
+
+    def test_b4b_r02_cached_recovery_limit_and_upstream_guard(self):
+        self.headroom(10)
+        self.reclaim.side_effect = lambda *args: self.headroom(13)
+        admission = memory.Admission()
+        self.prepare(leader=None, admission=admission)
+        self.headroom(11)
+        with self.assertRaisesRegex(BasaltError, "Insufficient RAM"):
+            self.prepare(admission=admission)
+        self.reclaim.assert_called_once()
+        self.memory._min_free_vram = gib(15)
+        self.assertEqual(self.memory._requirements(self.ram, False)[2], gib(15))
+
+    def test_b4b_r02_native_guard_needs_positive_config_and_flag(self):
+        self.memory._native_verified = False
+        query = self.mock(self.memory, "_native_query", return_value=b"--ram-reserve-mib")
+        native = memory.ManagedMemory._verify_native
+        self.memory._native_reserve = 0
+        with self.assertRaisesRegex(BasaltError, "positive native"):
+            native(self.memory, 50)
+        self.memory._native_reserve = gib(2)
+        query.return_value = b"--other"
+        with self.assertRaisesRegex(BasaltError, "positive native"):
+            native(self.memory, 50)
+        query.return_value = b"--ram-reserve-mib"
+        native(self.memory, 50)
+        self.assertTrue(self.memory._native_verified)
+
+    def test_b4b_r04_revised_scope_cannot_reuse_calibration(self):
+        self.ram = dataclasses.replace(self.ram, limits=(("group", "2048", "max"),))
+        self.assertTrue(self.memory._requirements(self.ram, False)[3])
+        self.memory._history[((self.memory._plan, self.memory._epoch, self.ram.limits), False)] = (gib(4), gib(12))
+        self.assertFalse(self.memory._requirements(self.ram, False)[3])
+        admission = memory.Admission()
+        self.prepare(leader=None, admission=admission)
+        self.ram = dataclasses.replace(self.ram, limits=(("group", "2048", 2024),))
+        with self.assertRaisesRegex(BasaltError, "limits or pressure changed"):
+            self.prepare(admission=admission)
+        self.assertTrue(self.memory._requirements(self.ram, False)[3])
+
     def test_b04_flush_is_separate_from_candidate_eviction(self):
         self.capacity(10)
         self.allocator = (gib(2), gib(6))
@@ -314,7 +391,8 @@ class LinuxObservationTests(unittest.TestCase):
             with self.subTest(v2=v2), tempfile.TemporaryDirectory() as directory:
                 local = Path(directory)
                 proc, mount = local / "proc", local / "group"
-                (proc / "self").mkdir(parents=True)
+                (proc / "self/ns").mkdir(parents=True)
+                (proc / "self/ns/cgroup").symlink_to("cgroup:[4026531835]")
                 (proc / "52").mkdir()
                 (proc / "meminfo").write_text("MemAvailable: 41943040 kB\n")
                 system = "cgroup2 none rw" if v2 else "cgroup none rw,memory"
@@ -343,6 +421,34 @@ class LinuxObservationTests(unittest.TestCase):
                 with self.assertRaisesRegex(BasaltError, "cgroup limits"):
                     read_ram(52, proc)
 
+    def test_b4b_r04_root_mount_with_hidden_namespace_and_missing_controller(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory)
+            proc, mount = local / "proc", local / "group"
+            (proc / "self/ns").mkdir(parents=True)
+            namespace = proc / "self/ns/cgroup"
+            namespace.symlink_to("cgroup:[4026532299]")
+            mount.mkdir()
+            (proc / "meminfo").write_text("MemAvailable: 41943040 kB\n")
+            (proc / "self/mountinfo").write_text(f"1 2 0:2 / {mount} rw - cgroup2 none rw\n")
+            (proc / "self/cgroup").write_text("0::/\n")
+            (mount / "cgroup.controllers").write_text("memory")
+            with self.assertRaisesRegex(BasaltError, "cgroup limits"):
+                read_ram(proc=proc)
+            namespace.unlink()
+            namespace.symlink_to("cgroup:[4026531835]")
+            self.assertEqual(read_ram(proc=proc).available, gib(40))
+            # An enabled controller below the root must expose its memory files.
+            child = mount / "child"
+            child.mkdir()
+            (proc / "self/cgroup").write_text("0::/child\n")
+            (child / "cgroup.controllers").write_text("")
+            (mount / "cgroup.subtree_control").write_text("memory")
+            with self.assertRaisesRegex(BasaltError, "cgroup limits"):
+                read_ram(proc=proc)
+            (mount / "cgroup.subtree_control").write_text("")
+            self.assertEqual(read_ram(proc=proc).available, gib(40))
+
     def test_b03_pid_reuse_cannot_be_adopted(self):
         managed = memory.ManagedMemory.__new__(memory.ManagedMemory)
         managed._leader = (52, 11)
@@ -353,6 +459,89 @@ class LinuxObservationTests(unittest.TestCase):
             self.assertEqual(managed._seen, {52: 11, 55: 22})
             with self.assertRaisesRegex(BasaltError, "different process generation"):
                 managed._track(56)
+
+    def test_b4b_r01_startup_capture_checks_executable_extensions_and_identity(self):
+        cuda = Mock()
+        cuda.is_initialized.return_value = True
+        cuda.current_device.return_value = 0
+        cuda.memory_stats.return_value = {"active_bytes.all.current": 0, "reserved_bytes.all.current": 0}
+        cuda.get_allocator_backend.return_value = "native"
+        args = SimpleNamespace(enable_manager=False, disable_all_custom_nodes=False, whitelist_custom_nodes=[])
+        comfy = SimpleNamespace(model_management=SimpleNamespace(current_loaded_models=[]))
+        sensor = Mock()
+        uuid = "gpu-fixture"
+        pid = os.getpid()
+        scope = (None, None, None, None, pid, 21)
+        sensor.snapshot.return_value = GPUUsage(1000, 800, 200, (GPURow(pid, 21, 200, True, False),))
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.dict(sys.modules, {"comfy": comfy, "comfy.cli_args": SimpleNamespace(args=args),
+                                       "torch": SimpleNamespace(cuda=cuda)}),
+              patch.object(memory, "_gpus", return_value=(memory.GPU(0, uuid, "b", 1, 0),)),
+              patch.object(memory, "_torch_uuid", return_value=uuid),
+              patch.object(memory, "_gpu_key", return_value=scope),
+              patch.object(memory, "NVIDIA", return_value=sensor),
+              patch.dict(memory._STARTUP_CONTEXTS, clear=True)):
+            path = Path(directory)
+            extension, installed = path / "ours", path / "installed"
+            extension.mkdir()
+            installed.mkdir()
+            (installed / "README.md").write_text("This directory executes no code.")
+            memory.record_startup_contexts(extension, [path])
+            self.assertEqual(memory._STARTUP_CONTEXTS, {scope: 200})
+
+            memory._STARTUP_CONTEXTS.clear()
+            sensor.snapshot.reset_mock()
+            (installed / "__init__.py").write_text("pass")
+            memory.record_startup_contexts(extension, [path])
+            sensor.snapshot.assert_not_called()
+            self.assertEqual(memory._STARTUP_CONTEXTS, {})
+
+            args.disable_all_custom_nodes = True
+            sensor.snapshot.return_value = GPUUsage(1000, 800, 200, (GPURow(pid, 22, 200, True, False),))
+            memory.record_startup_contexts(extension, [path])
+            self.assertEqual(memory._STARTUP_CONTEXTS, {})
+            cuda.is_initialized.return_value = False
+            cuda.current_device.reset_mock()
+            memory.record_startup_contexts(extension, [path])
+            cuda.current_device.assert_not_called()
+
+    def test_b4b_r05_nvml_snapshot_subtracts_reserve_and_retries_changed_rows(self):
+        uuid = "gpu-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        driver = memory.NVIDIA.__new__(memory.NVIDIA)
+
+        def dispatch(name, *arguments):
+            if name == "nvmlDeviceGetMemoryInfo_v2":
+                mem = arguments[1]._obj
+                mem.total, mem.free, mem.used, mem.reserved = 110, 30, 80, 10
+            if name == "nvmlDeviceGetUUID":
+                arguments[1].value = ("GPU-" + uuid[4:]).encode()
+            return 0
+
+        row = (GPURow(7, 52, 70, True, False),)
+        transient = (GPURow(7, 52, 68, True, False),)
+        with (patch.object(driver, "call", side_effect=dispatch),
+              patch.object(driver, "_read_rows", side_effect=[transient, row, row, row])):
+            self.assertEqual(driver.snapshot(uuid), GPUUsage(110, 30, 70, row))
+        with (patch.object(driver, "call", side_effect=dispatch),
+              patch.object(driver, "_read_rows", side_effect=[transient, row] * 3)):
+            with self.assertRaisesRegex(BasaltError, "context attribution"):
+                driver.snapshot(uuid)
+
+    def test_b4b_r01_display_reader_requires_process_permission(self):
+        path = MagicMock()
+        process = path.return_value
+        executable = process.__truediv__.return_value.resolve.return_value
+        executable.name = "Xorg"
+        executable.stat.return_value = SimpleNamespace(st_uid=0, st_mode=0o755)
+        executable.is_relative_to.return_value = True
+        row = GPURow(7, 52, 70, False, True)
+        with (patch.object(memory_observation, "Path", path),
+              patch.object(memory_observation, "_socket_inodes", side_effect=PermissionError) as sockets):
+            self.assertFalse(memory_observation.display_process(row))
+            sockets.assert_called_once()
+            sockets.reset_mock()
+            self.assertFalse(memory_observation.display_process(dataclasses.replace(row, compute=True)))
+            sockets.assert_not_called()
 
     def test_r05_nvml_dual_rows_deduplicate_and_distinguish(self):
         driver = memory.NVIDIA.__new__(memory.NVIDIA)

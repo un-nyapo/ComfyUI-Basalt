@@ -4,8 +4,8 @@
 
 ## 観測と Load／Wake
 
-- Integration の `memory_observation.py` が Linux の `MemAvailable` と、ComfyUI・所有子それぞれの cgroup v1/v2 メモリコントローラと可視の祖先を読む。利用可能量はホストと各 hard limit の残りの最小値。現在の圧力、入場中の制限階層や圧力イベントの変化、必要な観測の欠損では拒否する。祖先が見えない subtree mount も拒否する。サーバー設定の `ram_floor_mib` は整数で、既定と最小値は 8192 MiB。
-- `memory.py` が NVML と Torch の UUID を対応付け、RAM・ドライバ空きが両方足りる場合は回収しない。RAM 単独の不足は `extra_ram_release(..., free_active=False)` を1回まで評価する。対象外 GPU の生きた ComfyUI モデルや自プロセスの割り当てを保護できない構成では、この範囲指定のない RAM 回収を使わない。GPU の退避は標準の `free_memory` に対象デバイスと候補1件以外の `keep_loaded` を渡す。1件の全ウェイト、対象 storage、host buffer／offload buffer を含む上限を RAM 予算に足す。任意のパッチ・フック、管理表の共有モジュール、DynamicVRAM の実行中 prompt 参照、上限の確認が難しい派生実装は保護する。候補の前後を計測し、必要時のみ標準 allocator の未使用予約解放を追加で1回許す。上流の allocator 解放には対象外 GPU の未使用予約領域への副作用があり得る。
+- Integration の `memory_observation.py` が Linux の `MemAvailable` と、ComfyUI・所有子それぞれの cgroup v1/v2 メモリコントローラと可視の祖先を読む。利用可能量はホスト、各 hard limit、有限の memory.high の残りの最小値。現在の圧力、入場中の制限階層や圧力イベントの変化、必要な観測の欠損では拒否する。祖先が見えない subtree mount も拒否する。サーバー設定の `ram_floor_mib` は整数で、既定と最小値は 8192 MiB。
+- `memory.py` が NVML と Torch の UUID を対応付け、RAM・ドライバ空きが両方足りる場合は回収しない。RAM 単独の不足は `extra_ram_release(..., free_active=False)` を1回まで評価する。対象外 GPU の生きた ComfyUI モデルや自プロセスの割り当てを保護できない構成では、この範囲指定のない RAM 回収を使わない。GPU の退避は標準の `free_memory` に対象デバイスと候補1件以外の `keep_loaded` を渡す。1件の全ウェイト、対象 storage、host buffer／offload buffer を含む上限を RAM 予算に足す。任意のパッチ・フック、管理表の共有モジュール・storage、DynamicVRAM の実行中 prompt が保持する pin、上限の確認が難しい派生実装は保護する。候補の前後を計測し、必要時のみ標準 allocator の未使用予約解放を追加で1回許す。上流の allocator 解放には対象外 GPU の未使用予約領域への副作用があり得る。
 - RAM の基礎予算は floor に、該当する冷間／Wake の観測最大値を加える。観測が欠ける場合は固定版のネイティブ guard の 2048 MiB 以上を見込む。冷間履歴・保存 VRAM 要件を初回 Wake から落とさない。保存状態が確認できない場合は拒否する。履歴は実効 LaunchPlan・GPU／ホスト観測範囲・cgroup の組で最大32件をメモリ内に保持する。成功した Load／Wake の前後と既存 HTTP 待機中のサンプル、Sleep の前後を利用する。圧力変化、他プロセスの使用変化、観測欠損、Wake の所有 PID 集合の変化を含むサンプルは予算に採用しない。短時間のピークは取りこぼし得る。8 GiB の余裕、ネイティブ guard、事前観測による予算は、後続ワークロードを含む成功を保証しない。[上流根拠と数式](b-4a-memory-design.md#review-r05)
 - 初回の条件は過去の `V_idle` を必要としない。対象の live allocator と管理モデルを帰属できれば、正常な1候補に `T_card+B_gpu` の退避目標を使う。退避後の常駐消失、RAM、UUID・所有、最新の allocator 状態を確認する。連続する2スナップショットで対象をアイドルと確認し、バイトで報告されたドライバ空きの小さい方を既知 VRAM 要件と比較する。期限・取消・RAM 圧力・説明できない占有では Load／Wake を送らない。起動時や過去のカード空き数値を保持して入場条件には使わない。
 
@@ -48,3 +48,42 @@ python -B -m tests.upstream_basalt /path/to/Basalt
 | B05 | ComfyUI 0.47.0／0.49.0、Basalt 0.7.3／0.8.0 の固定 SHA、自動テストにおける既存 Vision・Batch・Messages・External の契約。 |
 
 数値・プロセスの fixture は GPU 不要。GPU の帰属、CUDA での実際の退避、定常・ピーク RAM、二方向切替の実機判定は B-4D／B-4E に引き継ぐ。B-4C では承認後に公開ノードと Policy 入力、MatchType／list／キャッシュの実際のグラフ結合を行う。[工程別受入条件](b-4a-memory-design.md#6-受入条件)
+
+## コードレビュー対応 R01〜R05
+
+修正開始はドラフト PR #5 の `cd4e8d051e60c7221234e4b6af02c1cc70527449`。固定上流は B-4A と同じ。以下の観測・試験は GPU 不要の範囲で実施し、既存の受入工程を維持する。[固定 SHA](b-4a-memory-design.md)
+
+### R01 — カスタムノードと表示系
+
+起動時採取では、無効な拡張や固定版のローダーが実行できる入口を持たないディレクトリを除外する。未知の実行可能な拡張があれば、その時点の自 PID の非ゼロ使用をコンテキスト由来と認定しない。現在の UUID・PID・開始時刻について、allocator の生存ブロック、予約、検証済み VBAR と NVML のバイト数が一致する場合は採取履歴なしで仲介できる。自 PID の行がなく使用もない状態も成立する。CPU fixture ではいずれも許可し、同じ PID で説明できない1バイトがある場合を拒否した。NVML の採取窓は前後の行が一致するサンプルだけを使い、同期していない短い変動では最大3回採り直す。[0.47.0 の prestartup](https://github.com/Comfy-Org/ComfyUI/blob/7f20a415bf002e077efb04698fe8e49bf610a01c/main.py#L185-L237) · [0.49.0 のノード初期化](https://github.com/Comfy-Org/ComfyUI/blob/48fda4d98b8af6057f294cc2e41f2d1750149455/nodes.py)
+
+XFCE の X11 セッションでは、X サーバーと GLX を利用する `xfwm4` が別 PID になり得る。現在の表示系判定には graphics-only、確認済み実行ファイル、所有する表示リスナー、同じ開始時刻が必要。表示に接続したクライアントや compute 兼用 PID はリスナーの本人性を引き継がない。通常ユーザーで同一所有の `/proc/self/exe` を読めること、別プロセスでは `/proc/PID/exe` が Permission denied になり得ることを検証環境で確認した。読み取り可否は実効 UID のほか、dumpability、ptrace 制約、procfs に依存する。GPU 付き Gentoo／XFCE での Xorg または Xwayland の起動形態と GPU 行は GD02 の確認対象に残る。[xfwm4 4.20 GLX](https://github.com/xfce-mirror/xfwm4/blob/xfwm4-4.20.0/src/compositor.c#L1430-L1465) · [proc_pid_exe](https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html) · [proc_pid_fd](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html)
+
+**再レビュー事項。** 固定版には、他のカスタムコードを実行する前に現在の CUDA コンテキストの来歴を通知する拡張 API がない。NVML はプロセス合計を返し、Torch は自 allocator の範囲しか返さない。従って、採取履歴がなく正の残差がある一般の拡張混在構成は、拡張が GPU を使っていない場合も拒否し得る。この安全条件の維持を提案する。対応範囲を広げるには、ComfyUI 上流からコンテキスト初期化の順序と所有を保証する観測点を得るか、CUDA／allocator 側から既存コンテキストの非モデル領域を正に分類できる観測能力が必要。別プロセスで採ったコンテキストのバイト数や、現在値が安定していることは、自プロセスの割り当ての由来を証明しない。[NVML のプロセス計測](https://docs.nvidia.com/deploy/nvml-api/structnvmlProcessInfo__t.html)
+
+### R02・R03 — 起動前、登録後、送信直前
+
+Generate が起動する場合と hold 付き Unload から再起動する場合は、Lazy の `serve` を起動する直前に、親の RAM・cgroup と対象 GPU を確認し、必要に応じて標準経路で仲介する。起動後は実際の子の cgroup と認証済み状態を確認して同じ入場に戻る。送信直前にも再確認する。共通の入場期限内で、旧キャッシュ回収と追加 allocator 解放はそれぞれ1回まで、対象候補も各1回まで。起動前失敗では `serve` 起動・登録・Load が0件。独立した既存の lifecycle 診断 `ensure_ready()` は未ロード登録を確認する経路で、Generate はその子を使う場合にもロード前判定を適用する。[Runtime の回帰](../tests/test_generate.py)
+
+Bridge が生成する非公開設定のモデルエントリに `ram-reserve-mib=2048` を渡す。両固定版の設定パーサーで、共有フラグのスキップ対象外のモデル固有フラグとしてエンジン引数に残ることを確認した。未計測時には native の `--list-flags` による能力も確認する。固定版の native 引数処理はその値をバイトに変換して native guard に設定する。Managed は `min-free-vram-mib` を指定せず、固定版サーバーの `a.min_free_vram_mib or 0` により実効値は0。非公開エントリに正の値があれば VRAM 下限に加味する。これは別のネイティブ `vram-reserve-mib` 設定と区別する。[0.7.3 設定パーサー](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/config.py#L330-L389) · [0.8.0 サーバー](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/server.py) · [native 引数](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/src/program/cli/arguments.cpp#L310-L319)
+
+GPU は固定版の NVML compute 列挙と可視リストから選び、同版がエンジンに適用する `CUDA_DEVICE_ORDER=PCI_BUS_ID` と選択トークンを、独立した CUDA Driver 列挙プロセスに与える。`cuInit`／`cuDeviceGetUuid_v2` による単一 UUID が NVML の選択と一致した場合だけ進む。プローブは CUDA コンテキストを作らない。ComfyUI の Torch device は実際の UUID で対応させる。途中の NVML 順序・PCI トポロジー変更や UUID の食い違いを拒否する。入力の `FASTEST_FIRST` をそのまま native engine の順序とみなさず、上流が再束縛する契約を確認する。GPU 番号・可視リスト・起動環境は書き換えない。[0.7.3 GPU 選択](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/src/program/gpu_select.cpp#L350-L391) · [0.8.0 engine／Vision 環境](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/engine/vision.py#L888-L951)
+
+### R04 — 可視な祖先と予算履歴
+
+`mountinfo` の root だけではホスト祖先まで見えると確認できない。Linux が予約する初期 cgroup namespace の識別情報とルートまで読めるマウントの両方を確認する。namespace 内に見える `/` や subtree mount だけの構成では、隠れた有限祖先より現在の見かけ上の空きが大きい可能性があるため、Managed の入場を拒否する。初期 namespace 内で未委譲の子は、親の `cgroup.subtree_control` と子の `cgroup.controllers` により未適用を確認し、読み取れる全祖先の制約を適用する。委譲済みでファイルが欠ける場合は拒否する。
+
+観測境界と履歴キーには cgroup の階層、マウントのデバイス、パス、inode、hard limit、`memory.high` を含める。有限の `memory.high` に達するまでの残りも安全側の上限に使う。登録後に子の別階層が追加された場合は、共有階層の設定とイベントが変わっていないことを照合し、新しい階層を含む予算を計算する。制約やパス上の実体が変われば、以前の履歴は新しい入場の根拠から外れる。[Linux v5.15 初期 namespace 定義](https://github.com/torvalds/linux/blob/v5.15/include/linux/proc_ns.h) · [cgroup namespace と相対マウント](https://man7.org/linux/man-pages/man7/cgroup_namespaces.7.html)
+
+### R05 — 標準モデルの予算と退避
+
+固定版 ComfyUI の `LoadedModel`、`ModelPatcher`、`ModelPatcherDynamic`、UNet residual block、CLIP attention、VAE encoder、標準 LoRA ローダーで実装の `_bound()`、常駐選択、標準 `free_memory()` と detach を CPU で通す。GPU 常駐量と AIMDO のハードウェア計量だけを fixture で与える。ワークフロー参照を保持したまま常駐を解消できることと、対象外モデルへの退避要求が0件であることを確認した。
+
+標準 LoRA／素の diff・set は、検証できるストレージと backup を見積もって全 detach を選ぶ。任意の変換、hook、書き戻し、別の管理対象とのモジュール・storage 共有は保護する。RAM は別々に複製し得る tensor view を個別に足し、GPU allocator の物理アドレス照合では重複を除く。DynamicVRAM では patch 用を含む6種類の host buffer を計上する。論理 prompt 参照だけでは一律に候補から外さず、保持すべき host pin がある場合や dirty writeback を伴う場合は保護する。native allocator は使用アドレス・requested size・状態を検査し、cudaMallocAsync は標準 pool の使用合計とプロセスの総計で照合する。プール粒度の差や CUDA 上の実行中コピー・AIMDO の実退避量は GD02 で確認する。[固定版の退避](https://github.com/Comfy-Org/ComfyUI/blob/7f20a415bf002e077efb04698fe8e49bf610a01c/comfy/model_management.py#L892-L935) · [0.49.0 ModelPatcher](https://github.com/Comfy-Org/ComfyUI/blob/48fda4d98b8af6057f294cc2e41f2d1750149455/comfy/model_patcher.py)
+
+```sh
+python -B -m unittest -v tests.test_memory tests.test_generate
+python -B -m tests.upstream_memory_models /path/to/ComfyUI
+python -B -m tests.upstream_cpu /path/to/ComfyUI
+python -B -m tests.upstream_basalt /path/to/Basalt
+```
