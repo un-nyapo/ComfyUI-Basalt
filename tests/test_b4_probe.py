@@ -5,10 +5,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from basalt_bridge.integration.memory_observation import GPURow, GPUUsage, RAM
+from basalt_bridge.integration.memory_observation import GPURow, GPUUsage, NVMLObservationError, RAM
 from basalt_bridge.types import BasaltError, ErrorCode
 from tools.b4_plan_evidence import details
-from tools.b4_probe import Capture, TrialStop, _GIB, _minimum, _passive
+from tools.b4_probe import Capture, TrialStop, _GIB, _minimum, _passive, main
 from tests.test_planning import UUID, response
 
 
@@ -120,3 +120,38 @@ class CaptureTests(unittest.TestCase):
             self.capture.sample(sensor, UUID, "before")
         self.assertEqual(observed.exception.outcome, "observation_unavailable")
         self.assertNotIn("/home", str(observed.exception))
+
+
+    def test_nvml_evidence_keeps_the_failure_reason_and_values(self):
+        sensor = Mock()
+        ram = RAM(20 * _GIB, (), (), False)
+        for reason, api, status, counts in (
+            ("api_failure", "nvmlDeviceGetMemoryInfo_v2", 13, None),
+            ("uuid_mismatch", "nvmlDeviceGetUUID", None, None),
+            ("memory_accounting", "nvmlDeviceGetMemoryInfo_v2", None, {"total": 110, "free": 30, "reserved": 10, "used": 75}),
+            ("process_observation", None, None, None),
+        ):
+            sensor.snapshot.side_effect = NVMLObservationError(reason, api=api, status=status, counts=counts)
+            with (self.subTest(reason=reason), patch("tools.b4_probe.read_ram", return_value=ram),
+                  self.assertRaises(TrialStop) as stopped):
+                self.capture.sample(sensor, UUID, "after")
+            self.assertEqual((stopped.exception.outcome, stopped.exception.message), ("observation_unavailable", reason))
+            row = self.rows()[-2]
+            self.assertEqual((row["event"], row["phase"], row["reason"], row["api"], row["status"], row["counts"]),
+                             ("nvml_error", "after", reason, api, status, counts))
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_standalone_probe_does_not_inherit_comfy_root(self):
+        settings = {"comfy_root": "/previous/modified-comfy", "basalt_root": "/basalt", "basalt_python": "/venv/python"}
+        argv = ["b4_probe", "probe", "--settings", "old.json", "--output", "/evidence/probe.jsonl",
+                "--basalt-source", "/source", "--model", "/text.basalt", "--context", "2048", "--kv", "int8"]
+        for extra, expected in (([], None), (["--comfy-root", "/explicit"], Path("/explicit"))):
+            with (self.subTest(extra=extra), patch("sys.argv", argv + extra),
+                  patch("tools.b4_probe.read_settings", return_value=settings),
+                  patch("tools.b4_probe.os.open"), patch("tools.b4_probe.os.fdopen", return_value=io.StringIO()),
+                  patch("tools.b4_probe.run", return_value=0) as run, patch("sys.stdout", new_callable=io.StringIO)):
+                self.assertEqual(main(), 0)
+            args = run.call_args.args[0]
+            self.assertEqual(args.comfy_root, expected)
+            self.assertEqual((args.root, args.python), (Path("/basalt"), Path("/venv/python")))

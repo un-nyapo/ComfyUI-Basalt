@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from basalt_bridge.integration import memory, memory_observation
-from basalt_bridge.integration.memory_observation import GPURow, GPUUsage, RAM, read_ram
+from basalt_bridge.integration.memory_observation import GPURow, GPUUsage, NVMLObservationError, RAM, read_ram
 from basalt_bridge.integration.planning import Estimate, Qualification
 from basalt_bridge.integration.process import LaunchPlan
 from basalt_bridge.types import BasaltError, ErrorCode
@@ -588,27 +588,93 @@ class LinuxObservationTests(unittest.TestCase):
             memory.record_startup_contexts(extension, [path])
             cuda.current_device.assert_not_called()
 
-    def test_b4b_r05_nvml_snapshot_subtracts_reserve_and_retries_changed_rows(self):
+    @staticmethod
+    def _nvml(total, free, used, reserved, *, response_uuid=None, failure=None):
         uuid = "gpu-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         driver = memory.NVIDIA.__new__(memory.NVIDIA)
 
         def dispatch(name, *arguments):
+            if failure and name == failure[0]:
+                return failure[1]
             if name == "nvmlDeviceGetMemoryInfo_v2":
                 mem = arguments[1]._obj
-                mem.total, mem.free, mem.used, mem.reserved = 110, 30, 80, 10
+                mem.total, mem.free, mem.used, mem.reserved = total, free, used, reserved
             if name == "nvmlDeviceGetUUID":
-                arguments[1].value = ("GPU-" + uuid[4:]).encode()
+                arguments[1].value = response_uuid or ("GPU-" + uuid[4:]).encode()
             return 0
 
+        driver.call = Mock(side_effect=dispatch)
+        return driver, uuid
+
+    def test_nvml_normalizes_official_and_gentoo_readings_to_same_usage(self):
+        total, free, reserve = 17_094_934_528, 16_111_960_064, 430_374_912
+        charge = 552_599_552
+        for raw_used in (charge + reserve, charge):
+            driver, uuid = self._nvml(total, free, raw_used, reserve)
+            with self.subTest(raw_used=raw_used), patch.object(driver, "_read_rows", return_value=()):
+                # Admission receives the reported free, with no reserve credited to it.
+                expected = GPUUsage(total, free, charge, ())
+                self.assertEqual(driver.snapshot(uuid), expected)
+                self.assertEqual(expected.total - expected.free - expected.used, reserve)
+                driver.call.assert_called_with("nvmlShutdown")
+
+    def test_nvml_zero_reserve_uses_the_same_reading(self):
+        for raw_used in (0, 80):
+            driver, uuid = self._nvml(110, 110 - raw_used, raw_used, 0)
+            with self.subTest(raw_used=raw_used), patch.object(driver, "_read_rows", return_value=()):
+                self.assertEqual(driver.snapshot(uuid), GPUUsage(110, 110 - raw_used, raw_used, ()))
+
+    def test_nvml_refuses_invalid_accounting_even_with_a_successful_api_status(self):
+        cases = (
+            (110, 30, 75, 10),  # Neither accounting convention matches.
+            (110, 30, 80, 81),  # Normalized usage would be negative.
+            (110, 112, 0, 0),  # Free exceeds physical capacity.
+            (110, 30, 111, 10),  # Used exceeds physical capacity.
+            (0, 0, 0, 0),  # No observed capacity.
+        )
+        for counts in cases:
+            driver, uuid = self._nvml(*counts)
+            with (self.subTest(counts=counts), patch.object(driver, "_read_rows", return_value=()),
+                  self.assertRaises(NVMLObservationError) as invalid):
+                driver.snapshot(uuid)
+            self.assertEqual(invalid.exception.reason, "memory_accounting")
+            self.assertEqual(invalid.exception.counts, dict(zip(("total", "free", "used", "reserved"), counts)))
+
+    def test_nvml_distinguishes_api_failure_uuid_mismatch_and_unknown_processes(self):
+        cases = (
+            ({"failure": ("nvmlDeviceGetMemoryInfo_v2", 13)}, "api_failure", "nvmlDeviceGetMemoryInfo_v2", 13),
+            ({"failure": ("nvmlDeviceGetUUID", 15)}, "api_failure", "nvmlDeviceGetUUID", 15),
+            ({"response_uuid": b"GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}, "uuid_mismatch", "nvmlDeviceGetUUID", None),
+        )
+        for options, reason, api, status in cases:
+            driver, uuid = self._nvml(110, 30, 80, 10, **options)
+            with (self.subTest(options=options), patch.object(driver, "_read_rows", return_value=()),
+                  self.assertRaises(NVMLObservationError) as unknown):
+                driver.snapshot(uuid)
+            self.assertEqual((unknown.exception.reason, unknown.exception.api, unknown.exception.status),
+                             (reason, api, status))
+        driver, uuid = self._nvml(110, 30, 80, 10, failure=("nvmlDeviceGetComputeRunningProcesses_v3", 4))
+        with self.assertRaises(NVMLObservationError) as unknown:
+            driver.snapshot(uuid)
+        self.assertEqual(unknown.exception.reason, "process_observation")
+        self.assertEqual(unknown.exception.api, "nvmlDeviceGetComputeRunningProcesses_v3")
+        self.assertEqual(unknown.exception.status, 4)
+        with (patch.object(driver, "_rows", side_effect=[{7: 70}, {}]),
+              patch.object(memory_observation, "_process_stat", side_effect=PermissionError),
+              self.assertRaises(NVMLObservationError) as unknown):
+            driver.snapshot(uuid)
+        self.assertEqual(unknown.exception.reason, "process_observation")
+
+    def test_nvml_snapshot_retries_changed_rows(self):
+        driver, uuid = self._nvml(110, 30, 80, 10)
         row = (GPURow(7, 52, 70, True, False),)
         transient = (GPURow(7, 52, 68, True, False),)
-        with (patch.object(driver, "call", side_effect=dispatch),
-              patch.object(driver, "_read_rows", side_effect=[transient, row, row, row])):
+        with patch.object(driver, "_read_rows", side_effect=[transient, row, row, row]):
             self.assertEqual(driver.snapshot(uuid), GPUUsage(110, 30, 70, row))
-        with (patch.object(driver, "call", side_effect=dispatch),
-              patch.object(driver, "_read_rows", side_effect=[transient, row] * 3)):
-            with self.assertRaisesRegex(BasaltError, "context attribution"):
-                driver.snapshot(uuid)
+        with (patch.object(driver, "_read_rows", side_effect=[transient, row] * 3),
+              self.assertRaises(NVMLObservationError) as unknown):
+            driver.snapshot(uuid)
+        self.assertEqual(unknown.exception.reason, "process_observation")
 
     def test_b4b_r01_display_reader_requires_process_permission(self):
         path = MagicMock()
@@ -632,6 +698,7 @@ class LinuxObservationTests(unittest.TestCase):
             "basalt_bridge.integration.memory_observation._process_stat", return_value=(b"R", 1, 52),
         ):
             self.assertEqual(driver._read_rows(None), (GPURow(7, 52, 9, True, True), GPURow(12, 52, 3, True, False)))
-        with patch.object(driver, "_rows", side_effect=[{7: 9}, {7: 10}]):
-            with self.assertRaisesRegex(BasaltError, "context attribution"):
-                driver._read_rows(None)
+        with (patch.object(driver, "_rows", side_effect=[{7: 9}, {7: 10}]),
+              self.assertRaises(NVMLObservationError) as unknown):
+            driver._read_rows(None)
+        self.assertEqual(unknown.exception.reason, "process_observation")

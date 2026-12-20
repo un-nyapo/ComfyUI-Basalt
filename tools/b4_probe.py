@@ -11,7 +11,7 @@ from pathlib import Path
 
 from basalt_bridge.config import ServerConfig, read_settings, strict_json
 from basalt_bridge.integration.memory import ManagedMemory, _gpus, _physical_gpu, _pid_start
-from basalt_bridge.integration.memory_observation import NVIDIA, read_ram
+from basalt_bridge.integration.memory_observation import NVIDIA, NVMLObservationError, read_ram
 from basalt_bridge.integration.models import KV_FORMATS
 from basalt_bridge.integration.planning import ProbeRecoveryError, command_for, profile_identity, run_probe
 from basalt_bridge.integration.process import ProcessManager
@@ -49,12 +49,19 @@ class Capture:
         print(json.dumps({"event": event, "seq": self.sequence, "monotonic_ns": time.monotonic_ns(), **values}),
               file=self.log, flush=True)
 
+    def nvml_error(self, error, phase):
+        self.record("nvml_error", phase=phase, reason=error.reason, api=error.api,
+                    status=error.status, counts=error.counts)
+
     def sample(self, sensor, uuid, phase, pid=None):
         started = time.monotonic_ns()
         try:
             ram = read_ram(pid)
             ram_at = time.monotonic_ns()
             gpu = sensor.snapshot(uuid)
+        except NVMLObservationError as error:
+            self.nvml_error(error, phase)
+            self.stop("observation_unavailable", ErrorCode.OBSERVATION, error.reason)
         except (BasaltError, OSError, ValueError, RuntimeError) as error:
             if (phase == "during" and isinstance(error, BasaltError) and error.code is ErrorCode.RAM
                     and not Path(f"/proc/{pid}/exe").exists()):
@@ -148,7 +155,12 @@ def _probe(args, capture, sensor, cards, card, source_sha):
     if version != _UPSTREAM[source_sha]:
         raise TrialStop("failed", ErrorCode.CONFLICT, "binary_version_mismatch")
     capture.record("binary_version", version=version.decode("ascii"))
-    bound = _physical_gpu(cards, sensor.compute_ordinals(), 0, dict(plan.environment), deadline)
+    try:
+        ordinals = sensor.compute_ordinals()
+    except NVMLObservationError as error:
+        capture.nvml_error(error, "gpu_binding")
+        capture.stop("observation_unavailable", ErrorCode.OBSERVATION, error.reason)
+    bound = _physical_gpu(cards, ordinals, 0, dict(plan.environment), deadline)
     if bound.uuid != card.uuid:
         raise TrialStop("failed", ErrorCode.OWNERSHIP, "uuid_mismatch")
     command = command_for(plan, bound.uuid, bound.index)
@@ -247,6 +259,9 @@ def run(args, log):
         try:
             sensor = NVIDIA()
             cards = _gpus()
+        except NVMLObservationError as error:
+            capture.nvml_error(error, "gpu_inventory")
+            capture.stop("observation_unavailable", ErrorCode.OBSERVATION, error.reason)
         except (BasaltError, OSError, ValueError, RuntimeError) as error:
             raise TrialStop("observation_unavailable", ErrorCode.OBSERVATION, "gpu_inventory") from error
         if len(cards) != 1 or (args.uuid is not None and cards[0].uuid != args.uuid):
@@ -286,7 +301,7 @@ def main():
     parser.add_argument("--watch-pid", type=int)
     parser.add_argument("--tag", action="append", default=[], choices=("idle", "xfce", "xfce-mixed"))
     parser.add_argument("--settings", type=Path, help="Reuse paths from an existing private B-2 or B-3 settings file.")
-    parser.add_argument("--comfy-root", type=Path)
+    parser.add_argument("--comfy-root", type=Path, help="Optional ComfyUI provenance. Omit for the standalone probe.")
     parser.add_argument("--expected-sha")
     parser.add_argument("--root", type=Path)
     parser.add_argument("--python", type=Path)
@@ -301,9 +316,11 @@ def main():
     if args.settings is not None:
         try:
             data = read_settings(args.settings, "existing acceptance settings")
-            for arg, key in (("root", "basalt_root"), ("python", "basalt_python"), ("comfy_root", "comfy_root")):
+            for arg, key in (("root", "basalt_root"), ("python", "basalt_python")):
                 if getattr(args, arg) is None and key in data:
                     setattr(args, arg, Path(data[key]))
+            if args.stage != "probe" and args.comfy_root is None and "comfy_root" in data:
+                args.comfy_root = Path(data["comfy_root"])
         except (BasaltError, TypeError):
             parser.error("Use a private acceptance settings file with valid installation paths.")
     if args.stage == "probe" and (args.watch_pid is not None or not all((

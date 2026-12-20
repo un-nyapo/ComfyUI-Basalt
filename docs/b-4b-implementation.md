@@ -11,7 +11,9 @@
 
 ## GPU 帰属の境界
 
-NVML `nvmlDeviceGetMemoryInfo_v2` の driver／firmware 予約を分離し、compute と graphics 両リストの PID・開始時刻を前後で照合する。同一 PID は1回だけ加算する。行や UUID の欠落、分類の矛盾、MIG、API 非対応は観測不能として扱う。数値はバイトで比較し、出所不明の差を許容する定数は設けていない。
+NVML `nvmlDeviceGetMemoryInfo_v2` では `occupied = total - free` を求める。NVIDIA の公開ヘッダーにある `occupied == used` と、Gentoo／RTX 5070 Ti／driver 620.70.06 の第1段階で観測した `occupied == used + reserved` のどちらかが厳密に成り立つ場合を受理する。 `total > 0`、`0 <= free <= total`、`0 <= reserved <= occupied` が必要。内部の `GPUUsage.used` は両方とも `occupied - reserved`、入場に使う空きは NVML の `free`。予約を空きや回収候補に加えない。実機値は `total=17094934528`、`free=16111960064`、`used=552599552`、`reserved=430374912` バイト。両方式と不整合をCPU fixtureで検証した。修正後の実機採取は第1段階で再確認する。[NVIDIA 公開ヘッダー](https://github.com/NVIDIA/go-nvml/blob/6950f761d65243387893bc1e809f3a82c47eac90/pkg/nvml/nvml.h#L6328-L6335) · [Gentoo 第1段階](b-4b-r01b-gentoo.md)
+
+NVML は compute と graphics 両リストの PID・開始時刻を前後で照合する。同一 PID は1回だけ加算する。行や UUID の欠落、分類の矛盾、MIG、API 非対応は観測不能として扱う。数値はバイトで比較し、出所不明の差を許容する定数は設けていない。
 
 | 持ち主 | 照合する根拠 |
 | --- | --- |

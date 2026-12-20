@@ -176,6 +176,28 @@ def _gpu_unknown():
     return BasaltError(ErrorCode.VRAM, "Cannot verify Managed GPU memory, context attribution, or physical UUID.")
 
 
+class NVMLObservationError(BasaltError):
+    """Fixed diagnostic fields safe to include in an evidence record."""
+
+    def __init__(self, reason, *, api=None, status=None, counts=None):
+        super().__init__(ErrorCode.VRAM, f"Cannot verify Managed GPU observation ({reason}).")
+        self.reason = reason
+        self.api = api
+        self.status = status
+        self.counts = counts
+
+
+def _process_chargeable(memory):
+    total, free, used, reserved = (memory.total, memory.free, memory.used, memory.reserved)
+    occupied = total - free
+    chargeable = occupied - reserved
+    # NVML documents used inclusive of reserve. Some drivers report it separately.
+    if total <= 0 or not 0 <= free <= total or not 0 <= reserved <= occupied or used not in (occupied, chargeable):
+        raise NVMLObservationError("memory_accounting", api="nvmlDeviceGetMemoryInfo_v2",
+                                   counts={"total": total, "free": free, "used": used, "reserved": reserved})
+    return chargeable
+
+
 class NVIDIA:
     """NVML reports byte counts. Missing compute or graphics data is an error."""
 
@@ -183,37 +205,42 @@ class NVIDIA:
         try:
             self.lib = C.CDLL("libnvidia-ml.so.1")
         except OSError:
-            raise _gpu_unknown() from None
+            raise NVMLObservationError("api_failure", api="libnvidia-ml.so.1") from None
 
     def call(self, name, *args):
         try:
             return getattr(self.lib, name)(*args)
         except AttributeError:
-            raise _gpu_unknown() from None
+            raise NVMLObservationError("api_failure", api=name) from None
+
+    def _checked(self, name, *args):
+        status = self.call(name, *args)
+        if status != 0:
+            raise NVMLObservationError("api_failure", api=name, status=status)
 
     def compute_ordinals(self):
         """Use the same ordered compute inventory as the fixed native launcher."""
-        if self.call("nvmlInit_v2") != 0:
-            raise _gpu_unknown()
+        self._checked("nvmlInit_v2")
         try:
             count = C.c_uint()
-            if self.call("nvmlDeviceGetCount_v2", C.byref(count)) != 0 or not 0 < count.value <= 65536:
-                raise _gpu_unknown()
+            self._checked("nvmlDeviceGetCount_v2", C.byref(count))
+            if not 0 < count.value <= 65536:
+                raise NVMLObservationError("gpu_inventory")
             cards = []
             for index in range(count.value):
                 handle, major, minor = C.c_void_p(), C.c_int(), C.c_int()
-                if self.call("nvmlDeviceGetHandleByIndex_v2", index, C.byref(handle)) != 0:
-                    raise _gpu_unknown()
+                self._checked("nvmlDeviceGetHandleByIndex_v2", index, C.byref(handle))
                 capability = self.call("nvmlDeviceGetCudaComputeCapability", handle, C.byref(major), C.byref(minor))
                 if capability == 3:  # Native selection skips NVML_ERROR_NOT_SUPPORTED devices.
                     continue
                 identifier = C.create_string_buffer(96)
-                if capability != 0 or self.call("nvmlDeviceGetUUID", handle, identifier, len(identifier)) != 0:
-                    raise _gpu_unknown()
+                if capability != 0:
+                    raise NVMLObservationError("api_failure", api="nvmlDeviceGetCudaComputeCapability", status=capability)
+                self._checked("nvmlDeviceGetUUID", handle, identifier, len(identifier))
                 cards.append((index, identifier.value.decode("ascii").lower()))
             return tuple(cards)
         except (UnicodeError, ValueError):
-            raise _gpu_unknown() from None
+            raise NVMLObservationError("gpu_inventory") from None
         finally:
             self.call("nvmlShutdown")
 
@@ -225,19 +252,19 @@ class NVIDIA:
             return {}
         for _ in range(3):
             if code != 7 or not 0 < count.value <= 65536:  # NVML_ERROR_INSUFFICIENT_SIZE
-                raise _gpu_unknown()
+                raise NVMLObservationError("process_observation", api=name, status=code)
             data = (_Process * count.value)()
             code = self.call(name, handle, C.byref(count), data)
             if code == 0:
                 if count.value > len(data):
-                    raise _gpu_unknown()
+                    raise NVMLObservationError("process_observation", api=name, status=code)
                 rows = {}
                 for row in data[:count.value]:
                     if row.used == (1 << 64) - 1 or row.pid in rows:
-                        raise _gpu_unknown()
+                        raise NVMLObservationError("process_observation", api=name, status=code)
                     rows[row.pid] = row.used
                 return rows
-        raise _gpu_unknown()
+        raise NVMLObservationError("process_observation", api=name, status=code)
 
     def _read_rows(self, handle):
         compute = self._rows(handle, "Compute")
@@ -245,43 +272,40 @@ class NVIDIA:
         rows = []
         for pid in sorted(compute.keys() | graphics.keys()):
             if pid in compute and pid in graphics and compute[pid] != graphics[pid]:
-                raise _gpu_unknown()
-            _, _, started = _process_stat(Path(f"/proc/{pid}"))
+                raise NVMLObservationError("process_observation")
+            try:
+                _, _, started = _process_stat(Path(f"/proc/{pid}"))
+            except (OSError, ValueError, IndexError):
+                raise NVMLObservationError("process_observation") from None
             rows.append(GPURow(pid, started, compute.get(pid, graphics.get(pid)), pid in compute, pid in graphics))
         return tuple(rows)
 
     def snapshot(self, uuid):
-        if self.call("nvmlInit_v2") != 0:
-            raise _gpu_unknown()
+        self._checked("nvmlInit_v2")
         try:
             handle = C.c_void_p()
             identifier = ("GPU-" + uuid.removeprefix("gpu-")).encode("ascii")
-            if self.call("nvmlDeviceGetHandleByUUID", C.c_char_p(identifier), C.byref(handle)) != 0:
-                raise _gpu_unknown()
+            self._checked("nvmlDeviceGetHandleByUUID", C.c_char_p(identifier), C.byref(handle))
             current, pending = C.c_uint(), C.c_uint()
-            mig_mode = self.call("nvmlDeviceGetMigMode", handle, C.byref(current), C.byref(pending))
-            if mig_mode not in (0, 3) or current.value or pending.value:
-                raise _gpu_unknown()
+            api = "nvmlDeviceGetMigMode"
+            mig_mode = self.call(api, handle, C.byref(current), C.byref(pending))
+            if mig_mode not in (0, 3):
+                raise NVMLObservationError("api_failure", api=api, status=mig_mode)
+            if current.value or pending.value:
+                raise NVMLObservationError("mig_enabled", api=api)
             memory = _Memory()
             memory.version = C.sizeof(_Memory) | (2 << 24)
             actual = C.create_string_buffer(96)
             for _ in range(3):
                 rows = self._read_rows(handle)
-                if (self.call("nvmlDeviceGetMemoryInfo_v2", handle, C.byref(memory)) != 0
-                        or self.call("nvmlDeviceGetUUID", handle, actual, len(actual)) != 0
-                        or actual.value.lower() != identifier.lower()
-                        or not 0 <= memory.free <= memory.total
-                        or memory.total - memory.free != memory.used):
-                    raise _gpu_unknown()
+                self._checked("nvmlDeviceGetMemoryInfo_v2", handle, C.byref(memory))
+                self._checked("nvmlDeviceGetUUID", handle, actual, len(actual))
+                if actual.value.lower() != identifier.lower():
+                    raise NVMLObservationError("uuid_mismatch", api="nvmlDeviceGetUUID")
+                used = _process_chargeable(memory)
                 if rows == self._read_rows(handle):
-                    break
-            else:
-                raise _gpu_unknown()
-            # NVML v2 includes reserved in used. Normalize to process-chargeable usage.
-            used = memory.total - memory.free - memory.reserved
-            if used < 0:
-                raise _gpu_unknown()
-            return GPUUsage(memory.total, memory.free, used, rows)
+                    return GPUUsage(memory.total, memory.free, used, rows)
+            raise NVMLObservationError("process_observation")
         except (OSError, ValueError, IndexError):
             raise _gpu_unknown() from None
         finally:
