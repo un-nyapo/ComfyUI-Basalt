@@ -317,23 +317,31 @@ class NVIDIA:
 _CUDA_UUID_PROBE = """\
 import ctypes as C
 from uuid import UUID
+import sys
 lib = C.CDLL('libcuda.so.1')
 count, device = C.c_int(), C.c_int()
 raw = (C.c_ubyte * 16)()
 if (lib.cuInit(0) or lib.cuDeviceGetCount(C.byref(count)) or count.value != 1
         or lib.cuDeviceGet(C.byref(device), 0) or lib.cuDeviceGetUuid_v2(C.byref(raw), device)):
     raise SystemExit(1)
+if len(sys.argv) > 1:
+    integrated = C.c_int()
+    # CU_DEVICE_ATTRIBUTE_INTEGRATED, queried without creating a context.
+    if lib.cuDeviceGetAttribute(C.byref(integrated), 18, device) or integrated.value != 0:
+        raise SystemExit(1)
 print('gpu-' + str(UUID(bytes=bytes(raw))))
 """
 
 
-def cuda_bound_uuid(environment, deadline):
+def cuda_bound_uuid(environment, deadline, *, discrete=False):
     timeout = min(2, deadline - time.monotonic())
     if timeout <= 0:
         raise BasaltError(ErrorCode.DEADLINE, "Managed CUDA device observation exceeded its deadline.")
+    command = [sys.executable, "-I", "-S", "-c", _CUDA_UUID_PROBE]
+    if discrete:
+        command.append("discrete")
     try:
-        result = subprocess.run([sys.executable, "-I", "-S", "-c", _CUDA_UUID_PROBE],
-                                timeout=timeout, env=environment, check=True, text=True,
+        result = subprocess.run(command, timeout=timeout, env=environment, check=True, text=True,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         return result.stdout.strip()
     except (OSError, UnicodeError, subprocess.SubprocessError):

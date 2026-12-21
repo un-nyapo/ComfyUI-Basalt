@@ -58,6 +58,8 @@ Loaderは不変の `ModelSpec` を生成する。ローカルモデルはComfyUI
 
 B-4B では RAM と VRAM を独立に判定する。Integration は Linux・NVML の観測、対象デバイスの照合、古い標準キャッシュと候補単位の退避を担う。Runtime は論理 Generate／Batch と内部 Memory Control を排他し、所有回収と公開可否を判断する。Auto では所有 GPU の返却と RAM floor の両方を確認する。明示 Unload／Shutdown は所有資源の解放を確認する。Memory Policy は実効 LaunchPlan の再利用キーから独立する。[B-4B 実装と検証](b-4b-implementation.md)
 
+共有GPUの条件付きCold Loadは、実効構成の照合と期限付きの読取り、Load前の入場と初回Chat前の余白判定を分ける。観測を待っている間も中断でき、遅れて完了した観測は破棄する。所有子の停止はNVML計量を前提にせず、その後の返却確認には有効な計量を必要とする。登録途上で中断しても、許可送信前に記録した所有世代が回復対象になる。共有試行の予算履歴は出力公開条件と同じ排他境界で確定する。[B-4D-R01の実装記録](b-4d-r01-conditional-cold-load.md#5-実装記録と残存範囲)
+
 ## B-2 の実行とキャッシュ
 
 Loader は標準ルートから解決し、モデルのファイル識別情報と許可されたロード値を返す。Generate は同一 Runtime 上で準備から返却までを直列化し、構成の一致を LaunchPlan で判定する。所有プロセス、受理された TCP ソケット、認証付き観測、起動世代を照合する。起動直後の厳密な未ロード判定と、運用中のモデル・全体 Sleep・活動状態を区別する。

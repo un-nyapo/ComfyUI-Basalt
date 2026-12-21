@@ -136,6 +136,9 @@ class Memory:
     def __init__(self, root):
         self.root = Path(root)
 
+    def track_owner(self, pid):
+        pass
+
     def used(self, pid):
         return 1024
 

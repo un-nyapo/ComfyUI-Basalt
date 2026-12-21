@@ -148,6 +148,9 @@ class GPUStub:
         if leader is not None:
             self.events.append(("prepare", waking))
 
+    def track_owner(self, pid):
+        pass
+
     def used(self, pid):
         return 0
 

@@ -66,6 +66,8 @@ snap D01-after --pid "$HOST_PID" --previous "$RUN/evidence/D01-during.json" \
 
 前段階で基本契約に違反した場合は、そのケースの証跡を保存してレビューする。初回入場が拒否された場合は、その時点の API 終端、`basalt_error`／`basalt_reason`、Load／Wake／Chat の回数、対象 UUID、NVMLのcompute／graphics行、ComfyUI の PID／起動時刻と拡張構成、Checkpoint の有無を保存する。起動／登録前の拒否、起動後の再判定、HTTP拒否、所有回収未確認を分ける。構成を絞った対照を取る場合は独立した試験ホストと証跡名を使い、各結果を残す。
 
+A案承認後のG01では新規ComfyUI・通常の拡張とデスクトップアプリ・監督付きManaged・Vision off・Autoを使う。空きだけで安全と判断せず、同居使用、RAM／cgroup、管理モデルの常駐とallocatorが条件を満たすことを先に確認する。`known_vram_requirement`、`shared_vram_headroom`、`shared_vram_operating_floor`、`upstream_gpu_allocation`、観測不能、所有回復未確認を区別して保存する。BridgeのLoad／Chatの送信回数と、基点から観測できた所有エンジン子の起動・終了を別記する。G01実行後も、Wake・D3・Vision／Batch・各Policyの実機統合はそれぞれのケースで判定する。
+
 | 段階 | 実行と判定 |
 | --- | --- |
 | 1. 日常のAuto | 通常の拡張構成とXFCEで試験ホストを起動し、まず既存の `G01` を `case_run G01 1 --seeds 11 --image-counts 0` で実行。旧Loader＋GenerateでPolicy省略時に結果が出ること、所有GPU返却とRAM floor、Load・Chat・返却の順を照合。前／中／後／安定後を採取する。 |

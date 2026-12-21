@@ -114,6 +114,15 @@ def capture(args):
                         ("Cannot verify the Managed GPU observation", "gpu_observation"),
                         ("Cannot verify the Basalt GPU number against the actual CUDA device UUID", "gpu_binding"),
                         ("Insufficient confirmed free VRAM or no safe ComfyUI eviction candidate", "vram_or_eviction"),
+                        ("Insufficient VRAM for a known Managed requirement", "known_vram_requirement"),
+                        ("Shared Managed trial has insufficient measured VRAM headroom", "shared_vram_headroom"),
+                        ("VRAM headroom fell below the operating floor", "shared_vram_operating_floor"),
+                        ("Basalt reported a GPU allocation failure", "upstream_gpu_allocation"),
+                        ("Managed memory observation did not finish", "gpu_observation"),
+                        ("A previous Managed memory observation is still pending", "gpu_observation"),
+                        ("Inconsistent Managed GPU memory accounting", "gpu_memory_accounting"),
+                        ("External Compute is active", "external_compute"),
+                        ("Generate failed and Managed GPU release is unverified", "gpu_recovery_unverified"),
                     ):
                         if code and message[code.end():].startswith(prefix):
                             report["basalt_reason"] = reason

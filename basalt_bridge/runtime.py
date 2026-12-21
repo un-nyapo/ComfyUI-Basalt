@@ -15,6 +15,7 @@ from .integration.images import MAX_IMAGES, image_storage
 from .integration.memory import Admission, ManagedMemory
 from .integration.models import external_model_rows, input_modalities
 from .integration.planning import ProbeRecoveryError
+from .integration.observation_gate import observation_scope
 from .integration.observation import Observation, external_activity, observe
 from .integration.process import LOOPBACK, LaunchPlan, OwnedProcess, ProcessManager
 from .messages import history_images, validate_history
@@ -49,6 +50,7 @@ class _Read:
     thread: int = field(default_factory=threading.get_ident)
     deadline: float | None = None
     before_spawn: object = None
+    startup_memory: object = None
     cancelled: threading.Event = field(default_factory=threading.Event)
     result: Future = field(default_factory=Future)
 
@@ -128,14 +130,15 @@ class Runtime:
         if request.check is not None:
             request.check()
 
-    def _begin(self, plan, may_start, check=None, deadline=None, before_spawn=None):
+    def _begin(self, plan, may_start, check=None, deadline=None, before_spawn=None, startup_memory=None):
         request = self._read
         if request is not None:
             self._check_current(request)
             if request.plan != plan:
                 raise BasaltError(ErrorCode.CONFLICT, "A different configuration is being checked.")
             return request, False
-        request = self._read = _Read(plan, may_start, check, deadline=deadline, before_spawn=before_spawn)
+        request = self._read = _Read(plan, may_start, check, deadline=deadline, before_spawn=before_spawn,
+                                     startup_memory=startup_memory)
         if self.config.mode is Mode.EXTERNAL:
             self._state = self._new_state(Phase.CONNECTING)
         elif self._child is None:
@@ -155,7 +158,7 @@ class Runtime:
             raise BasaltError(ErrorCode.PERMISSION, "External mode does not accept a local model specification.")
         return self._ensure_plan(plan)
 
-    def _ensure_plan(self, plan, operation=None, deadline=None, before_spawn=None):
+    def _ensure_plan(self, plan, operation=None, deadline=None, before_spawn=None, startup_memory=None):
         with self._lock:
             if self._exiting or self._stopping is not None:
                 raise self._cancelled()
@@ -168,7 +171,7 @@ class Runtime:
             if self._plan is not None and self._plan != plan:
                 raise BasaltError(ErrorCode.CONFLICT, "The owned server has a different model or launch configuration. Stop it first.")
             request, leader = self._begin(plan, may_start=True, check=operation.check if operation else None,
-                                          deadline=deadline, before_spawn=before_spawn)
+                                          deadline=deadline, before_spawn=before_spawn, startup_memory=startup_memory)
         return self._read_result(request, leader)
 
     def status(self) -> RuntimeState:
@@ -319,6 +322,7 @@ class Runtime:
                 request.before_spawn(deadline)
                 with self._lock:
                     self._check_current(request)
+            shared = request.startup_memory() if request.startup_memory is not None else None
             child = self._processes.spawn(request.plan, port)
             with self._lock:
                 # Keep the handle for stop(), even if it cancelled this read during spawn.
@@ -333,16 +337,24 @@ class Runtime:
                 activate = getattr(child, "activate", None)
                 if activate is not None:
                     def permit(arm):
-                        # Serialize only the nonblocking permission send with stop().
+                        if shared is not None:
+                            with observation_scope(deadline, request.check, self._timing.http.read_timeout):
+                                shared[0].track_owner(child.pid)
+                        # Serialize only ownership publication and the permission send with stop().
                         with self._lock:
                             self._check_current(request)
+                            if shared is not None:
+                                self._gpu_owner = (child, shared[0])
                             arm()
 
                     activate(deadline, request.cancelled, self._timing, self._supervisor_lost, permit)
+                elif shared is not None:
+                    raise BasaltError(ErrorCode.UNSUPPORTED, "Shared Cold Load requires supervised startup.")
                 snapshot = self._wait_ready(request, child, deadline)
                 return child, generation, snapshot
             except BasaltError as failure:
-                if failure.code is not ErrorCode.PORT or attempt + 1 == attempts or child.has_seen_listener():
+                if (shared is not None or failure.code is not ErrorCode.PORT
+                        or attempt + 1 == attempts or child.has_seen_listener()):
                     raise
                 self._end_child(child)
         raise AssertionError("Expected at least one managed port attempt")
@@ -357,6 +369,16 @@ class Runtime:
     def _probe_child(self, request, child, deadline, *, lazy=True):
         with self._lock:
             self._check_current(request)
+        shared = request.startup_memory() if lazy and request.startup_memory is not None else None
+        check = request.check
+        if shared is not None:
+            memory, trial = shared
+
+            def check():
+                with observation_scope(deadline, request.check, self._timing.http.read_timeout):
+                    memory.monitor_shared(trial, child.pid)
+
+            check()
         if not child.verify_listener():
             if getattr(child, "supervision_lost", False):
                 raise BasaltError(ErrorCode.OWNERSHIP, "Managed supervisor connection was lost.")
@@ -367,7 +389,7 @@ class Runtime:
             return None
         client = self._managed_client(child)
         snapshot = observe(client, deadline, managed_model=request.plan.model_id,
-                           managed_vision=request.plan.vision, lazy=lazy, check=request.check)
+                           managed_vision=request.plan.vision, lazy=lazy, check=check)
         if not child.verify_listener():
             raise BasaltError(ErrorCode.OWNERSHIP, "Basalt's managed listener disappeared during the read.")
         return snapshot
@@ -506,7 +528,7 @@ class Runtime:
                 requests = (request,)
             if self.config.mode is Mode.MANAGED:
                 return self._managed_generate(model, requests, operation, refresh, vision=vision, greedy=greedy,
-                                              policy=policy, epoch=epoch, publish=publish)
+                                              policy=policy, epoch=epoch, publish=publish, batch=batch)
             answers = self._external_generate(model, requests, operation, greedy=greedy)
             output = publish(answers) if publish is not None else answers
             with self._lock:
@@ -574,13 +596,22 @@ class Runtime:
         self._post_sequence += 1
         _LOG.info("Basalt POST seq=%d mode=%s route=%s", self._post_sequence, self.config.mode.value, route.value)
 
-    def _chat(self, client, payload, check, *, attempt=None):
+    def _chat(self, client, payload, check, *, attempt=None, before_send=None, on_send=None, deadline=None):
         start = time.monotonic()
-        self._log_post(PostRoute.CHAT)
-        _LOG.info("Basalt chat input seq=%d seed=%s images=%d bytes=%d", self._post_sequence,
-                  payload.seed, payload.image_count, len(payload.body))
-        code, result = client.post(PostRoute.CHAT, payload, start + self._timing.generate,
-                                   check=check, attempt=attempt)
+
+        def dispatch():
+            if on_send is not None:
+                on_send()
+            self._log_post(PostRoute.CHAT)
+            _LOG.info("Basalt chat input seq=%d seed=%s images=%d bytes=%d", self._post_sequence,
+                      payload.seed, payload.image_count, len(payload.body))
+
+        if before_send is None:
+            dispatch()
+        code, result = client.post(PostRoute.CHAT, payload,
+                                   start + self._timing.generate if deadline is None else deadline,
+                                   check=check, attempt=attempt, before_send=before_send,
+                                   on_send=dispatch if before_send is not None else None)
         _LOG.info("Basalt chat finish mode=%s http=%d elapsed_s=%.3f",
                   self.config.mode.value, code, time.monotonic() - start)
         return code, result
@@ -590,6 +621,45 @@ class Runtime:
         code, result = self._chat(client, request, check, attempt=attempt)
         return chat_result(code, result, model_id, vision=request.vision)
 
+    @staticmethod
+    def _check_reported_gpu_failure(code, body):
+        if code < 400 or not isinstance(body, dict) or not isinstance(body.get("error"), dict):
+            return
+        error = body["error"]
+        kind = error.get("code") or error.get("type")
+        message = error.get("message")
+        if kind in ("cuda_out_of_memory", "insufficient_vram") or (
+                isinstance(message, str) and any(marker in message.lower() for marker in
+                                                 ("cuda out of memory", "cuda error: out of memory", "cudaerrormemoryallocation", "out of vram"))):
+            raise BasaltError(ErrorCode.CAPACITY, "Basalt reported a GPU allocation failure.")
+
+    def _shared_first_chat(self, client, request, model_id, child, memory, shared, check_live):
+        deadline = time.monotonic() + self._timing.generate
+        dispatched = False
+
+        def mark_sent():
+            nonlocal dispatched
+            dispatched = True
+
+        def monitor():
+            check_live()
+            if dispatched:
+                with observation_scope(deadline, check_live, self._timing.http.read_timeout):
+                    memory.monitor_shared(shared, child.pid)
+
+        def admit():
+            check_live()
+            with observation_scope(deadline, check_live, self._timing.http.read_timeout):
+                memory.confirm_shared_chat(shared, child.pid, request)
+
+        code, result = self._chat(client, request, monitor, before_send=admit, on_send=mark_sent,
+                                  deadline=deadline)
+        self._check_reported_gpu_failure(code, result)
+        answer = chat_result(code, result, model_id, vision=False)
+        with observation_scope(deadline, check_live, self._timing.http.read_timeout):
+            memory.finish_shared_chat(shared, child.pid)
+        return answer
+
     def _check_greedy(self, client, check):
         code, schema = client.get(ReadRoute.OPENAPI, time.monotonic() + self._timing.observation, check=check)
         fields = schema if code == 200 else None
@@ -598,7 +668,7 @@ class Runtime:
         if not isinstance(fields, dict) or fields.get("type") != "number":
             raise BasaltError(ErrorCode.UNSUPPORTED, "Greedy requires Basalt chat support for both sampling temperatures.")
 
-    def _managed_generate(self, model, requests, operation, refresh, *, vision, greedy, policy, epoch, publish):
+    def _managed_generate(self, model, requests, operation, refresh, *, vision, greedy, policy, epoch, publish, batch):
         def check_live():
             operation.check()
             if not child.alive():
@@ -608,16 +678,23 @@ class Runtime:
             if model != refresh() or plan != self._processes.prepare(model, images=vision):
                 raise BasaltError(ErrorCode.CONFLICT, "Model or launch configuration changed. Re-queue the workflow.")
 
-        admission = Admission()
+        admission = Admission(allow_shared_cold=self.config.stop_on_exit and not batch and not vision
+                                                and policy is MemoryPolicy.AUTO)
+
+        def startup_memory():
+            if admission.shared is not None:
+                return memory, admission.shared
+            return None
 
         def preflight(startup_deadline):
             nonlocal memory, cold_prepared
             check_model()
-            if not cold_prepared:
-                memory = self._new_memory(model, plan, startup_deadline)
-                cold_prepared = True
-            memory.prepare(waking=False, leader=None, deadline=startup_deadline,
-                           check=operation.check, admission=admission)
+            with observation_scope(startup_deadline, operation.check, self._timing.http.read_timeout):
+                if not cold_prepared:
+                    memory = self._new_memory(model, plan, startup_deadline)
+                    cold_prepared = True
+                memory.prepare(waking=False, leader=None, deadline=startup_deadline,
+                               check=operation.check, admission=admission)
 
         deadline = time.monotonic() + self._timing.load
         plan = self._processes.prepare(model, images=vision)
@@ -625,16 +702,19 @@ class Runtime:
         with self._lock:
             old = self._child
             old_plan = self._plan
+        admission.allow_shared_cold &= plan.vision == "off"
         if old is not None and (old_plan != plan or not old.alive()):
             self._stop_gpu_owner(old)
             old = None
-        memory = (self._gpu_owner[1] if self._gpu_owner and self._gpu_owner[0] is old and old is not None
-                  else self._new_memory(model, plan, deadline))
+        with observation_scope(deadline, operation.check, self._timing.http.read_timeout):
+            memory = (self._gpu_owner[1] if self._gpu_owner and self._gpu_owner[0] is old and old is not None
+                      else self._new_memory(model, plan, deadline))
         child = None
         client = None
         generation = None
         cold_prepared = old is None
         attempted = False
+        load_measured = False
         failure = None
         answers = []
         try:
@@ -642,7 +722,7 @@ class Runtime:
             if cold_prepared:
                 check_model()
                 operation.check()
-            state = self._ensure_plan(plan, operation, deadline, preflight)
+            state = self._ensure_plan(plan, operation, deadline, preflight, startup_memory)
             with self._lock:
                 child = self._child
                 generation = self._generation
@@ -664,11 +744,12 @@ class Runtime:
                 self._stop_gpu_owner(child)
                 child = old = None
                 operation.check()
-                memory = self._new_memory(model, plan, deadline)
+                with observation_scope(deadline, operation.check, self._timing.http.read_timeout):
+                    memory = self._new_memory(model, plan, deadline)
                 cold_prepared = True
                 check_model()
                 operation.check()
-                state = self._ensure_plan(plan, operation, deadline, preflight)
+                state = self._ensure_plan(plan, operation, deadline, preflight, startup_memory)
                 with self._lock:
                     child, generation = self._child, self._generation
                 if child is None or generation != state.generation:
@@ -686,16 +767,33 @@ class Runtime:
                 if waking and not live.external_sleep:
                     raise BasaltError(ErrorCode.INCONSISTENT, "Managed Wake requires a verified external Sleep hold.")
                 check_model()
-                memory.prepare(waking=waking, leader=child.pid, deadline=deadline,
-                               check=check_live, admission=admission)
+                with observation_scope(deadline, check_live, self._timing.http.read_timeout):
+                    memory.prepare(waking=waking, leader=child.pid, deadline=deadline,
+                                   check=check_live, admission=admission)
+                shared = admission.shared
                 check_live()
                 self._remaining(deadline)
                 attempted = True
+                dispatched = False
+
+                def mark_load_sent():
+                    nonlocal dispatched
+                    dispatched = True
+
                 def check_loading():
                     check_live()
-                    memory.observe_load(child.pid)
+                    with observation_scope(deadline, check_live, self._timing.http.read_timeout):
+                        if shared is None:
+                            memory.observe_load(child.pid)
+                        elif dispatched:
+                            memory.monitor_shared(shared, child.pid)
+
                 def confirm_admission():
-                    memory.confirm_admission(child.pid)
+                    with observation_scope(deadline, check_live, self._timing.http.read_timeout):
+                        if shared is None:
+                            memory.confirm_admission(child.pid)
+                        else:
+                            memory.confirm_shared_load(shared, child.pid)
                     check_live()
                     self._remaining(deadline)
 
@@ -704,11 +802,17 @@ class Runtime:
                                   before_send=confirm_admission)
                 else:
                     self._control(client, PostRoute.LOAD, {"model": model.model_id}, "loaded",
-                                  self._remaining(deadline), check_loading, before_send=confirm_admission)
+                                  self._remaining(deadline), check_loading, before_send=confirm_admission,
+                                  on_send=mark_load_sent, shared=shared is not None)
                 live = self._idle(client, child, generation, model.model_id,
                                   min(deadline, time.monotonic() + self._timing.settle), check=check_loading)
                 if live.models[0].phase is ModelPhase.AWAKE and not live.external_sleep:
-                    memory.finish_load(child.pid, waking=waking)
+                    with observation_scope(deadline, check_live, self._timing.http.read_timeout):
+                        if shared is None:
+                            memory.finish_load(child.pid, waking=waking)
+                            load_measured = True
+                        else:
+                            memory.finish_shared_load(shared, child.pid)
             if live.models[0].phase is not ModelPhase.AWAKE or live.external_sleep:
                 raise BasaltError(ErrorCode.INCONSISTENT, "Managed Basalt did not reach the awake state.")
             attempted = True
@@ -716,7 +820,12 @@ class Runtime:
                 memory.used(child.pid)
             for request in requests:
                 check_model()
-                answers.append(self._reply(client, request, model.model_id, check_live))
+                if admission.shared is None:
+                    answers.append(self._reply(client, request, model.model_id, check_live))
+                else:
+                    self._remaining(deadline)
+                    answers.append(self._shared_first_chat(client, request, model.model_id, child, memory,
+                                                           admission.shared, check_live))
                 operation.check()
                 del request
             if plan.vision == "dynamic" or policy is MemoryPolicy.KEEP:
@@ -740,10 +849,12 @@ class Runtime:
 
         if child is not None:
             try:
-                if failure is not None or policy is MemoryPolicy.AUTO:
+                if failure is not None and admission.shared is not None:
+                    self._stop_gpu_owner(child)
+                elif failure is not None or policy is MemoryPolicy.AUTO:
                     if attempted or failure:
                         self._return_gpu(client, child, generation, model.model_id, memory,
-                                         require_ram=failure is None)
+                                         require_ram=failure is None, shared=admission.shared)
                 elif policy is not MemoryPolicy.KEEP:
                     self._explicit_release(MemoryControl(policy.value), child, generation, model.model_id,
                                            client, memory, operation)
@@ -752,14 +863,14 @@ class Runtime:
                     if policy is MemoryPolicy.KEEP and child is self._child:
                         self._return_gpu(client, child, generation, model.model_id, memory, require_ram=False)
                     raise
-                _LOG.warning("Managed cleanup after %s failed: %s.", type(failure).__name__, type(cleanup_error).__name__)
+                cause = failure.code.value if isinstance(failure, BasaltError) else type(failure).__name__
+                _LOG.warning("Managed cleanup after %s failed: %s.", cause, type(cleanup_error).__name__)
                 if not operation.interruption and self._gpu_fault:
                     raise BasaltError(ErrorCode.STOP, "Generate failed and Managed GPU release is unverified. Verify GPU and retry stop.") from failure
         if failure is not None:
             raise failure
         try:
             operation.check()
-            memory.remember_load()
             # The caller builds its result while this operation still owns the queue.
             output = publish(answers) if publish is not None else answers
             check_model()
@@ -771,6 +882,10 @@ class Runtime:
                 raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed before result publication.")
             with self._lock:
                 self._check_publication(operation, epoch)
+                if admission.shared is not None:
+                    memory.remember_shared(admission.shared)
+                elif load_measured:
+                    memory.remember_load()
                 return output
         except BaseException:
             if policy is MemoryPolicy.KEEP and child is self._child and generation == self._generation:
@@ -808,9 +923,9 @@ class Runtime:
             if self._gpu_owner and self._gpu_owner[0] is child:
                 memory = self._gpu_owner[1]
                 try:
-                    memory.used(child.pid)
+                    memory.track_owner(child.pid)
                 except BasaltError:
-                    # Ownership still permits stopping even if telemetry failed.
+                    # Owned process stop does not depend on an NVML observation.
                     pass
             else:
                 memory = None
@@ -869,14 +984,18 @@ class Runtime:
             time.sleep(min(self._timing.interval, max(0, deadline - time.monotonic())))
         raise BasaltError(ErrorCode.DEADLINE, "Managed model state or idle activity could not be verified.")
 
-    def _control(self, client, route, payload, expected, timeout, check=None, *, before_send=None):
+    def _control(self, client, route, payload, expected, timeout, check=None, *, before_send=None,
+                 on_send=None, shared=False):
         def dispatch():
-            if before_send is not None:
-                before_send()
+            if on_send is not None:
+                on_send()
             self._log_post(route)
 
-        code, response = client.post(route, payload, time.monotonic() + timeout, check=check, before_send=dispatch)
+        code, response = client.post(route, payload, time.monotonic() + timeout, check=check,
+                                     before_send=before_send, on_send=dispatch)
         _LOG.info("Managed Auto control route=%s http=%d", route.value, code)
+        if shared:
+            self._check_reported_gpu_failure(code, response)
         statuses = (expected, "not loaded") if route is PostRoute.UNLOAD else (expected,)
         status = response.get("status") if isinstance(response, dict) else None
         if code == 200 and status in statuses:
@@ -896,7 +1015,7 @@ class Runtime:
         return self._idle(client, child, generation, model_id, time.monotonic() + self._timing.settle,
                           check=check)
 
-    def _verify_release(self, state, child, generation, memory, target=None):
+    def _verify_release(self, state, child, generation, memory, target=None, *, shared=None):
         model = state.models[0].phase
         parked = model is ModelPhase.ASLEEP and state.external_sleep is True
         unloaded = model is ModelPhase.UNLOADED
@@ -908,7 +1027,10 @@ class Runtime:
             return False
         self._log_gpu_return(child.pid, generation, model.value, state.external_sleep)
         if parked:
-            memory.remember_sleep(child.pid)
+            if shared is None:
+                memory.remember_sleep(child.pid)
+            else:
+                memory.remember_sleep(child.pid, shared=shared)
         return True
 
     def _release_post(self, client, model_id, memory, child, target, check=None):
@@ -919,9 +1041,9 @@ class Runtime:
         else:
             self._control(client, PostRoute.UNLOAD, {"model": model_id}, "unloaded", self._timing.park, check)
 
-    def _return_gpu(self, client, child, generation, model_id, memory, *, require_ram=True, skip=None):
+    def _return_gpu(self, client, child, generation, model_id, memory, *, require_ram=True, skip=None, shared=None):
         def returned(state):
-            if not self._verify_release(state, child, generation, memory):
+            if not self._verify_release(state, child, generation, memory, shared=shared):
                 return False
             if require_ram:
                 try:
