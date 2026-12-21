@@ -33,6 +33,9 @@ from server import PromptServer
 
 
 class Memory:
+    def track_owner(self, pid):
+        pass
+
     def used(self, pid):
         return 0
 
