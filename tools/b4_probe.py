@@ -43,6 +43,7 @@ class Capture:
         self.recovery = "not_applicable"
         self.last_during = None
         self.output = False
+        self.expected_phases = {"before", "during", "after"}
 
     def record(self, event, **values):
         self.sequence += 1
@@ -92,8 +93,8 @@ class Capture:
         self.record("condition", outcome=outcome, code=code, reason=reason)
         raise TrialStop(outcome, code, reason)
 
-    def finish(self, outcome, *, code=None, reason=None, plan_status=None, expected=("before", "during", "after")):
-        missing = sorted(set(expected) - self.phases)
+    def finish(self, outcome, *, code=None, reason=None, plan_status=None):
+        missing = sorted(self.expected_phases - self.phases)
         if not self.output:
             missing.append("native_plan")
         if self.recovery != "confirmed":
@@ -316,6 +317,8 @@ def main():
     parser.add_argument("--bounds", type=Path)
     parser.add_argument("--bounds-evidence", type=Path)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--initial-through", choices=("load", "chat", "sleep", "wake", "unload", "cold_reload"),
+                        help="Collect only the approved first-run prefix, then shut down.")
     parser.add_argument("--root", type=Path)
     parser.add_argument("--python", type=Path)
     parser.add_argument("--model", type=Path)
@@ -342,7 +345,9 @@ def main():
     if args.stage == "stage2":
         if args.stage1_log is None or (args.execute and (args.bounds is None or args.bounds_evidence is None)):
             parser.error("Stage 2 needs a Stage 1 JSONL; execution also needs reviewed bounds and their evidence.")
-    elif any((args.stage1_log, args.bounds, args.bounds_evidence, args.execute)):
+        if args.initial_through is not None and not args.execute:
+            parser.error("--initial-through requires --execute and a source-reviewed admission budget.")
+    elif any((args.stage1_log, args.bounds, args.bounds_evidence, args.execute, args.initial_through)):
         parser.error("Stage 2 inputs can only be used with the stage2 command.")
     args.output = args.output.resolve()
     if any(args.output.is_relative_to(root) for root in (Path("/tmp"), Path("/var/tmp"), Path("/run"))):

@@ -17,9 +17,16 @@ _GIB = 1 << 30
 
 _SAMPLE_INTERVAL = 0.05
 _STEPS = ("load", "chat", "sleep", "wake", "unload", "cold_reload")
-_EXPECTED = {"startup_after", "shutdown_after"} | {f"{step}_{edge}" for step in _STEPS for edge in ("before", "after")}
-_EXPECTED |= {f"{step}_during" for step in ("load", "chat", "wake", "cold_reload")}
-_STAGE1_HEADS = {"7cba32cd892a7977f07d3365d0ef91d597ca3849"}
+_STAGE1_HEADS = {"7cba32cd892a7977f07d3365d0ef91d597ca3849", "3c2de356e5803b82fe77f2f0958b904dced874f8"}
+
+
+def _expected(steps):
+    phases = {"startup_after", "shutdown_before", "shutdown_after"}
+    phases.update(f"{step}_{edge}" for step in steps for edge in ("before", "after"))
+    phases.update(f"{step}_during" for step in steps if step in ("load", "chat", "wake", "cold_reload"))
+    return phases
+
+
 _CHAT = {"messages": [{"role": "user", "content": "List the first ten prime numbers and one fact about each."}],
          "seed": 11, "max_tokens": 64, "stream": False}
 
@@ -73,15 +80,45 @@ def _same_configuration(previous, current):
             and all(previous[name]["sha256"] == current[name]["sha256"] for name in ("binary", "model")))
 
 
-def _read_bounds(path, reference, plan_sha):
+def _read_review(path, reference, plan_sha, basis):
     bounds = read_settings(path, "reviewed Stage 2 bounds")
     if (bounds["stage1_sha256"] != plan_sha
-            or bounds["source_sha256"] != evidence.fingerprint(reference)):
-        raise BasaltError(ErrorCode.CONFLICT, "The reviewed evidence does not match the selected Stage 1 plan.")
+            or bounds["source_sha256"] != evidence.fingerprint(reference)
+            or bounds.get("basis") != basis):
+        raise BasaltError(ErrorCode.CONFLICT, "The reviewed evidence does not match this Stage 2 route or plan.")
+    return bounds
+
+
+def _read_bounds(path, reference, plan_sha):
+    bounds = _read_review(path, reference, plan_sha, "measured")
     values = tuple(_size(bounds[key]) for key in ("cold_ram_bytes", "cold_vram_bytes", "sleep_ram_bytes"))
     if min(values) <= 0:
         raise ValueError("Measured bounds must be positive")
     return values
+
+
+def _read_initial_budget(path, reference, plan_sha, steps):
+    review = _read_review(path, reference, plan_sha, "source_reviewed")
+    budgets = review["operations"]
+    if not isinstance(budgets, dict) or set(budgets) != {"startup", "shutdown", *steps}:
+        raise BasaltError(ErrorCode.CONFIG, "The reviewed budget must cover exactly this prefix, startup, and shutdown.")
+    result = {}
+    for name, need in budgets.items():
+        if not isinstance(need, dict) or set(need) != {"ram_bytes", "vram_bytes"}:
+            raise BasaltError(ErrorCode.CONFIG, "Each operation needs reviewed RAM and VRAM byte counts.")
+        result[name] = (_size(need["ram_bytes"]), _size(need["vram_bytes"]))
+    if min(result["load"]) <= 0:
+        raise BasaltError(ErrorCode.CONFIG, "Initial Load needs positive reviewed RAM and VRAM bounds.")
+    return result
+
+
+def _initial_guard(trace, budget, name, ram, gpu, owned):
+    ram_need, vram_need = budget[name]
+    cleanup_ram, cleanup_vram = budget["shutdown"]
+    if name == "sleep":
+        ram_need = max(ram_need, owned)
+    if ram.available < 16 * _GIB + ram_need + cleanup_ram or gpu.free < 2 * _GIB + vram_need + cleanup_vram:
+        trace.capture.stop("safety_stop", ErrorCode.CAPACITY, "initial_operation_or_recovery_budget")
 
 
 class Trace:
@@ -92,6 +129,7 @@ class Trace:
         self.gpu_index = gpu_index
         self.seen = set()
         self.child_ram = None
+        self.recovery_budget = (0, 0)
         self.lock = threading.Lock()
 
     def minimum(self, ram, gpu):
@@ -99,6 +137,9 @@ class Trace:
             self.capture.stop("safety_stop", ErrorCode.RAM, "ram_floor_or_pressure")
         if gpu.free < 2 * _GIB:
             self.capture.stop("safety_stop", ErrorCode.VRAM, "vram_floor")
+        cleanup_ram, cleanup_vram = self.recovery_budget
+        if ram.available < 16 * _GIB + cleanup_ram or gpu.free < 2 * _GIB + cleanup_vram:
+            self.capture.stop("safety_stop", ErrorCode.CAPACITY, "shutdown_budget_reached")
 
     def sample(self, phase, *, enforce=True):
         with self.lock:
@@ -238,13 +279,21 @@ def _kv_snapshot(body, gpu_index):
     return result
 
 
-def _sequence(runtime, plan, spec, trace, ram_need, vram_need, sleep_ram):
+def _sequence(runtime, plan, spec, trace, ram_need, vram_need, sleep_ram, *, steps=_STEPS, initial_budget=None):
     # This is the same supervised Lazy server and authenticated connection as Runtime.
     def check_budget(ram, gpu, owned):
         if owned:
             raise BasaltError(ErrorCode.VRAM, "Load or Wake requires confirmed owner GPU release.")
         if ram.available < 16 * _GIB + ram_need or gpu.free < 2 * _GIB + vram_need:
             trace.capture.stop("safety_stop", ErrorCode.CAPACITY, "cold_budget_no_longer_available")
+
+    def gate(name, required=None):
+        def check(ram, gpu, owned):
+            if initial_budget is not None:
+                _initial_guard(trace, initial_budget, name, ram, gpu, owned)
+            if required is not None:
+                required(ram, gpu, owned)
+        return check
 
     def startup_check():
         # The readiness request has its own shared deadline and ownership validation.
@@ -254,7 +303,7 @@ def _sequence(runtime, plan, spec, trace, ram_need, vram_need, sleep_ram):
     with runtime._transaction(startup_check, runtime._stop_epoch) as operation:
         trace.capture.recovery = "unverified"
         initial = runtime._ensure_plan(plan, operation, time.monotonic() + trace.seconds,
-                                       lambda _: check_budget(*trace.sample("startup_before")))
+                                       lambda _: gate("startup", check_budget)(*trace.sample("startup_before")))
     trace.child = runtime._child
     if trace.child is None:
         raise BasaltError(ErrorCode.OWNERSHIP, "Missing Stage 2 child.")
@@ -276,7 +325,7 @@ def _sequence(runtime, plan, spec, trace, ram_need, vram_need, sleep_ram):
         def send(deadline, check, before_send):
             runtime._control(client, route, payload, response, runtime._remaining(deadline), check,
                              before_send=before_send)
-        return trace.step(name, send, verify(phase, held), required)
+        return trace.step(name, send, verify(phase, held), gate(name, required))
 
     def chat(deadline, check, before_send):
         code, result = client.post(PostRoute.CHAT, {"model": spec.model_id, **_CHAT}, deadline,
@@ -296,10 +345,16 @@ def _sequence(runtime, plan, spec, trace, ram_need, vram_need, sleep_ram):
     verify(ModelPhase.UNLOADED, False)(time.monotonic() + trace.seconds, None)
     control("load", PostRoute.LOAD, "loaded", ModelPhase.AWAKE, required=check_budget)
     trace.kv_metrics(client, "load")
-    saved_vram = trace.step("chat", chat, verify(ModelPhase.AWAKE, False))
+    if steps[-1] == "load":
+        return
+    saved_vram = trace.step("chat", chat, verify(ModelPhase.AWAKE, False), gate("chat"))
     trace.kv_metrics(client, "chat")
+    if steps[-1] == "chat":
+        return
     if control("sleep", PostRoute.SLEEP, "asleep", ModelPhase.ASLEEP, True, sleep_budget):
         raise BasaltError(ErrorCode.VRAM, "Sleep owner GPU release is unverified.")
+    if steps[-1] == "sleep":
+        return
 
     def wake_budget(ram, gpu, owned):
         check_budget(ram, gpu, owned)
@@ -308,13 +363,21 @@ def _sequence(runtime, plan, spec, trace, ram_need, vram_need, sleep_ram):
 
     control("wake", PostRoute.WAKE, "awake", ModelPhase.AWAKE, required=wake_budget)
     trace.kv_metrics(client, "wake")
+    if steps[-1] == "wake":
+        return
     if control("unload", PostRoute.UNLOAD, "unloaded", ModelPhase.UNLOADED):
         raise BasaltError(ErrorCode.VRAM, "Unload owner GPU release is unverified.")
+    if steps[-1] == "unload":
+        return
     control("cold_reload", PostRoute.LOAD, "loaded", ModelPhase.AWAKE, required=check_budget)
     trace.kv_metrics(client, "cold_reload")
 
 
 def stage2(args, capture, sensor, cards, card, source_sha, driver, bridge_sha, version, launch):
+    through = args.initial_through
+    steps = _STEPS if through is None else _STEPS[:_STEPS.index(through) + 1]
+    capture.expected_phases = _expected(steps)
+    capture.record("stage2_scope", route="initial" if through is not None else "repeat", operations=steps)
     document, plan_sha = _read_stage1(args.stage1_log)
     config, spec, plan, profiles, configuration = launch
     capture.record("configuration", **configuration)
@@ -322,11 +385,11 @@ def stage2(args, capture, sensor, cards, card, source_sha, driver, bridge_sha, v
     if (begin["bridge_sha"] not in _STAGE1_HEADS and begin["bridge_sha"] != bridge_sha
             or begin["basalt_source_sha"] != source_sha or environment["driver"] != driver
             or environment["uuid"] != card.uuid or not _same_configuration(document["configuration"], configuration)):
-        return capture.finish("failed", code=ErrorCode.CONFLICT, reason="stage1_provenance_mismatch", expected=_EXPECTED)
+        return capture.finish("failed", code=ErrorCode.CONFLICT, reason="stage1_provenance_mismatch")
     capture.output = True
     ram, gpu = capture.sample(sensor, card.uuid, "admission")
     if gpu.total != document["before"]["gpu_total_bytes"]:
-        return capture.finish("failed", code=ErrorCode.CONFLICT, reason="nvml_capacity_changed", expected=_EXPECTED)
+        return capture.finish("failed", code=ErrorCode.CONFLICT, reason="nvml_capacity_changed")
     reference = _plan_floor(document)
     ram_need = reference["host_total"]
     vram_need = reference["used"] + reference["reserve"] + max(0, reference["kv_full"] - reference["kv_bytes"])
@@ -335,25 +398,34 @@ def stage2(args, capture, sensor, cards, card, source_sha, driver, bridge_sha, v
     trace = Trace(capture, sensor, card.uuid, gpu, ram, args.seconds, card.index)
     trace.minimum(ram, gpu)
     if ram.available < 16 * _GIB + ram_need or min(gpu.free, reference["free"]) < 2 * _GIB + vram_need:
-        return capture.finish("incomplete", code=ErrorCode.CAPACITY, reason="plan_and_safety_floor_do_not_fit",
-                              expected=_EXPECTED)
+        return capture.finish("incomplete", code=ErrorCode.CAPACITY, reason="plan_and_safety_floor_do_not_fit")
     if not args.execute:
-        return capture.finish("incomplete", reason="preflight_only", expected=_EXPECTED)
-    measured_ram, measured_vram, sleep_ram = _read_bounds(args.bounds, args.bounds_evidence, plan_sha)
-    ram_need, vram_need = max(ram_need, measured_ram), max(vram_need, measured_vram)
-    capture.record("reviewed_bounds", cold_ram_bytes=measured_ram, cold_vram_bytes=measured_vram, sleep_ram_bytes=sleep_ram)
-    if ram.available < 16 * _GIB + max(ram_need, sleep_ram) or gpu.free < 2 * _GIB + vram_need:
-        return capture.finish("incomplete", code=ErrorCode.CAPACITY, reason="reviewed_budget_does_not_fit",
-                              expected=_EXPECTED)
+        return capture.finish("incomplete", reason="preflight_only")
+    initial_budget = None
+    if through is None:
+        measured_ram, measured_vram, sleep_ram = _read_bounds(args.bounds, args.bounds_evidence, plan_sha)
+        ram_need, vram_need = max(ram_need, measured_ram), max(vram_need, measured_vram)
+        capture.record("reviewed_bounds", basis="measured", cold_ram_bytes=measured_ram,
+                       cold_vram_bytes=measured_vram, sleep_ram_bytes=sleep_ram)
+        if ram.available < 16 * _GIB + max(ram_need, sleep_ram) or gpu.free < 2 * _GIB + vram_need:
+            return capture.finish("incomplete", code=ErrorCode.CAPACITY, reason="reviewed_budget_does_not_fit")
+    else:
+        initial_budget = _read_initial_budget(args.bounds, args.bounds_evidence, plan_sha, steps)
+        capture.record("reviewed_bounds", basis="source_reviewed", through=through, operations=initial_budget)
+        sleep_ram = 0  # First-run Sleep is subject to its separate operation budget.
+        trace.recovery_budget = initial_budget["shutdown"]
+        _initial_guard(trace, initial_budget, "startup", ram, gpu, 0)
+        _initial_guard(trace, initial_budget, "load", ram, gpu, 0)
     deadline = time.monotonic() + args.seconds
     if (ManagedMemory._native_query(plan, "--version", deadline) != version
             or _physical_gpu(cards, sensor.compute_ordinals(), 0, dict(plan.environment), deadline).uuid != card.uuid
             or profile_identity(plan) != profiles):
-        return capture.finish("failed", code=ErrorCode.CONFLICT, reason="execution_identity_mismatch", expected=_EXPECTED)
+        return capture.finish("failed", code=ErrorCode.CONFLICT, reason="execution_identity_mismatch")
 
     runtime = Runtime(config, timing=Timing(startup=args.seconds, generate=args.seconds))
     try:
-        _sequence(runtime, plan, spec, trace, ram_need, vram_need, sleep_ram)
+        _sequence(runtime, plan, spec, trace, ram_need, vram_need, sleep_ram,
+                  steps=steps, initial_budget=initial_budget)
     finally:
         trace.cleanup(runtime)
-    return capture.finish("complete", expected=_EXPECTED)
+    return capture.finish("complete")
