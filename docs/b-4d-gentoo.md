@@ -1,6 +1,6 @@
 # B-4D Gentoo 基礎受入手順
 
-コードと手順の再レビュー後、承認された PR #5 の SHA で開始する。対象は Ryzen 9 5950X、RTX 5070 Ti 16 GB、RAM 約64 GiB、swap なし、XFCE、ComfyUI 0.47.0／Frontend 1.61.13、Basalt 0.7.3。B-3 と同じ Qwen4-35B-A3B-Unbound NVFP4、Context 8192、KV int8、既存 Vision pack、既存の安全な SD1.5 構成を使う。各ケースで実効値を記録する。第1段階の単体プローブの受入記録はそのまま保持し、通常Runtimeのネイティブ計画は無効。[承認済み正式条件](b-4a-memory-design.md#a09gentoo-での基礎と-moss-双方向切替r04) · [B-3の手順と設定](b-3-gentoo.md)
+コードと手順の再レビュー後、承認された PR #5 の SHA で開始する。対象は Ryzen 9 5950X、RTX 5070 Ti 16 GB、RAM 約64 GiB、swap なし、XFCE、ComfyUI 0.47.0／Frontend 1.61.13、Basalt 0.7.3。B-3 と同じ Qwen4-35B-A3B-Unbound NVFP4、Context 8192、KV int8、既存 Vision pack、既存の安全な SD1.5 構成を使う。各ケースで実効値を記録する。第1段階の単体プローブの受入記録はそのまま保持し、通常Runtimeのネイティブ計画は無効。[承認済み正式条件](b-4a-memory-design.md#6-受入条件) · [B-3の手順と設定](b-3-gentoo.md)
 
 ## 1. B-3の環境を再利用する
 
@@ -19,7 +19,7 @@ mkdir -p "$RUN/comfy/custom_nodes" "$RUN/comfy/models/basalt" "$RUN/evidence"
 ln -s "$BRIDGE" "$RUN/comfy/custom_nodes/ComfyUI-Basalt"
 ```
 
-次にB-3の `start_trial` と `case_run` を読み込む。ログ先頭の `B3 acceptance Bridge SHA …` は既存採取ツールとの識別子として維持する。混在構成では通常使う有効な拡張へのリンクを試験用 `custom_nodes` に作り、試験ホストの起動行から `--disable-all-custom-nodes --whitelist-custom-nodes ComfyUI-Basalt` を外す。通常環境の稼働中ホストと GPU を共有せず、試験ホストは1つ、キューは標準直列にする。既存モデル保存先は試験用リンクまたは `--extra-model-paths-config` の私有コピーで参照する。
+次にB-3の `start_trial` と `case_run` を読み込む。ログ先頭の `B3 acceptance Bridge SHA …` は既存採取ツールとの識別子として維持する。混在構成では既存の有効な拡張を試験用 `custom_nodes` で再利用し（起動時に自ディレクトリへ書く拡張は試験用コピーを使う）、試験ホストの起動行から `--disable-all-custom-nodes --whitelist-custom-nodes ComfyUI-Basalt` を外す。通常環境の稼働中ホストと GPU を共有せず、試験ホストは1つ、キューは標準直列にする。既存モデル保存先は試験用リンクまたは `--extra-model-paths-config` の私有コピーで参照する。
 
 Bridge checkout は clean を要求する。ComfyUI は `git rev-parse HEAD` に加えて `git status --short --untracked-files=all` と `git diff --name-status HEAD` をローカルで確認する。追跡対象のモデル置き場だけの変更はコード差分と分けて記録する。コード・起動設定・拡張の差分があれば影響とリビジョンを明記し、承認構成を照合できなければ対象ケースを保留にする。既存のモデル配置や checkout の復元操作は不要。
 
@@ -68,12 +68,12 @@ snap D01-after --pid "$HOST_PID" --previous "$RUN/evidence/D01-during.json" \
 | --- | --- |
 | 1. 日常のAuto | 通常の拡張構成とXFCEで試験ホストを起動し、まず既存の `G01` を `case_run G01 1 --seeds 11 --image-counts 0` で実行。旧Loader＋GenerateでPolicy省略時に結果が出ること、所有GPU返却とRAM floor、Load・Chat・返却の順を照合。前／中／後／安定後を採取する。 |
 | 2. 新規ホストの初回 | Basalt未起動・未計測の新規ComfyUIで通常の拡張混在を試す。拡張無しを対照にできる場合は新規ホストで別記録にする。誤拒否候補では所有不明・割当ての帰属・RAM境界・観測異常を切り分ける。既知の計画非対応かつ推論可能なpackも、安全な受入条件で初回→推論→Auto返却を確認する。 |
-| 3. SD1.5と相互切替 | 先に既存の軽量な SD1.5 を単独で確認。続いてBasalt→画像→Basaltと画像→Basalt→画像。候補ごとにCheckpoint／CLIP／VAEの Loader 後RAM-onlyと、画像処理で対象GPUに実際に常駐させた状態を分ける。GD02-R05 は新規ホストで、初Baseline・Basalt実行より先にGPU常駐を作る。退避、同じモデル参照の再利用、Loaderの再実行、ファイルの再読込を別々に記録する。 |
+| 3. SD1.5と相互切替 | 先に既存の軽量な SD1.5 を単独で確認。続いてBasalt→画像→Basaltと画像→Basalt→画像。候補ごとにCheckpoint／CLIP／VAEの Loader 後RAM-onlyと、画像処理で対象GPUに実際に常駐させた状態を分ける。GD02-R05 は新規ホストで、Bridgeのアイドル基準取得とBasalt実行より先にGPU常駐を作る。退避、同じモデル参照の再利用、Loaderの再実行、ファイルの再読込を別々に記録する。 |
 | 4. 方針・制御・キャッシュ | 同一実効モデルでAuto／Keep／Sleep／Unload。Keep→Sleep／Unload／Shutdownの各要求の終端、同じ要求のno-op、次のGenerateのWake／Loadを確認。C03／C04としてAutoをキャッシュ→別のKeep→古いAutoをキュー→Chat 0で常駐継続→到達するControlに接続した後続だけ再開。下流変更・部分実行・非到達枝、共有出力、型とlistも照合する。意図的な計測失敗やGPU返却欠落はCPU証跡で照合する。 |
 | 5. 回帰・回復 | 既存G02〜G18とB-1/B-2ツールから該当項目を実施。Dynamic Visionの所有子孫、Batchの最後だけの返却、Messages、通常終了・安全中断・次回成功。Externalは専用セッションで省略／明示Autoの成功、Keep／Sleep／UnloadとControlの拒否、制御POST・OS操作・設定差分0を照合。専用障害fixtureとネイティブ中断は別判定とする。 |
 | 6. 正式反復 | GD01は冷間3、温間ウォームアップ1＋測定5。GD02は各方向・開始状態・方針ごとにウォームアップ1＋測定5往復。GD02-R05は毎回新規ホストの冷間3。GD03は終了経路ごと3。C03/C04交差とC01 Externalも各3。中止／欠測を合格回数に含めず、同じ終端の安定後変動帯と増加傾向を比較する。 |
 
-画像側だけを変えるキャッシュ対照ではグラフの画像生成条件だけを変更し、Basalt の seed・プロンプト・履歴・実効モデルを固定する。Loader再実行だけでディスク再読込と判断せず、既存の許可されたファイル観測または再利用の証拠を別記する。正しい出力の内容も目視確認する。正式な反復の安定待ち時間、無操作5サンプルの自然変動帯、異常増加の判定と停止条件は [A09](b-4a-memory-design.md#a09gentoo-での基礎と-moss-双方向切替r04) のとおり。
+画像側だけを変えるキャッシュ対照ではグラフの画像生成条件だけを変更し、Basalt の seed・プロンプト・履歴・実効モデルを固定する。Loader再実行だけでディスク再読込と判断せず、既存の許可されたファイル観測または再利用の証拠を別記する。正しい出力の内容も目視確認する。正式な反復の安定待ち時間、無操作5サンプルの自然変動帯、異常増加の判定と停止条件は [A09](b-4a-memory-design.md#6-受入条件) のとおり。
 
 ## 4. 保存と返却
 

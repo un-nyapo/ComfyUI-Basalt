@@ -189,10 +189,14 @@ def run_memory_control(call, installation):
     assert routes()[before:] == ["/sleep", "/v1/unload"] and not output
     assert submit(sleep)[0]["3"]["received"] == [2]  # Now an unloaded no-op.
     assert routes()[before:] == ["/sleep", "/v1/unload"]
-
-    submit(stand_alone)
     installation.behavior("b2_ready")
     keep["2"]["inputs"]["seed"] = 642
+    before = len(routes())
+    assert submit(keep)[0]
+    assert routes()[before:] == ["/v1/load", api.CHAT]
+
+    submit(stand_alone)
+    keep["2"]["inputs"]["seed"] = 643
     submit(keep)
     before = len(routes())
     assert "2" in submit(keep)[1] and routes()[before:] == []
@@ -211,6 +215,9 @@ def run_memory_control(call, installation):
     finally:
         hold.unlink()
         submit(stand_alone)
+    output, cached = submit(keep)
+    assert output and "2" in cached and routes()[before:] == []
+    keep["2"]["inputs"]["seed"] = 644
     assert submit(keep)[0]
     assert routes()[before:] == ["/v1/load", api.CHAT]
     submit(stand_alone)

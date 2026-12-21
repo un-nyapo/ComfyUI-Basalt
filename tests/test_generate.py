@@ -195,10 +195,11 @@ class ManagedGenerateTests(unittest.TestCase):
         path = self.install.root / "operations"
         return [json.loads(line)[0] for line in path.read_text().splitlines()] if path.exists() else []
 
-    def generate(self, model=None, interrupt=lambda: None, policy=MemoryPolicy.AUTO):
+    def generate(self, model=None, interrupt=lambda: None, policy=MemoryPolicy.AUTO, publish=None):
         model = model or self.install.model
         payload = chat_payload(model, "", "prompt", 128, {"sampling_mode": "model_default"}, 0)
-        return self.runtime.generate(model, payload, refresh=lambda: model, interrupt=interrupt, memory_policy=policy)
+        return self.runtime.generate(model, payload, refresh=lambda: model, interrupt=interrupt,
+                                     memory_policy=policy, publish=publish)
 
     def test_b06_sleep_before_output_same_config_wake(self):
         self.assertEqual(self.generate(), ("  <tag>本文 ", " thought ", False))
@@ -270,6 +271,38 @@ class ManagedGenerateTests(unittest.TestCase):
         self.assertIs(context.exception.code, ErrorCode.CANCELLED)
         self.assertEqual(self.routes().count("/v1/chat/completions"), 1)
         self.assertIsNone(self.runtime.status().pid)
+
+    def test_keep_publication_yields_owned_cleanup_to_concurrent_stop(self):
+        publishing = threading.Event()
+        continue_publication = threading.Event()
+
+        def publish(answer):
+            publishing.set()
+            if not continue_publication.wait(5):
+                raise AssertionError("publication was not released")
+            return answer
+
+        with (patch.object(self.runtime._processes, "stop", wraps=self.runtime._processes.stop) as process_stop,
+              ThreadPoolExecutor(max_workers=2) as pool):
+            pending = pool.submit(self.generate, policy=MemoryPolicy.KEEP, publish=publish)
+            self.assertTrue(publishing.wait(5))
+            try:
+                stopping = pool.submit(self.runtime.stop)
+                wait_until(lambda: self.runtime._stopping is not None)
+                self.assertFalse(stopping.done())
+                self.assertEqual(process_stop.call_count, 0)
+            finally:
+                continue_publication.set()
+            with self.assertRaises(BasaltError) as context:
+                pending.result(timeout=5)
+            self.assertIs(context.exception.code, ErrorCode.CANCELLED)
+            self.assertIsNone(stopping.result(timeout=5).pid)
+            self.assertEqual(process_stop.call_count, 1)
+            self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions"])
+
+        self.assertTrue(self.generate(policy=MemoryPolicy.KEEP)[0])
+        self.assertEqual(len(self.install.starts()), 2)
+        self.assertFalse(self.runtime.status().external_sleep)
 
     def test_b13_interrupt_preserves_exception_and_recovers(self):
         class Interrupted(Exception):

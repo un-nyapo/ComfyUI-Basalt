@@ -42,9 +42,9 @@ Basalt Model Loader から Basalt Generate に接続する。従来のワーク�
 
 ## B-4C-R01／R02
 
-レビュー開始HEADは `267ed891dfae9ff0676c6fa891e8f0265fae6cb0`。GenerateとBatch GenerateはRuntimeに結果組み立てを渡す。Runtimeは同じ操作の排他を保持し、履歴と `NodeOutput` が揃った後に最終中断とstop epochを確認する。その間に失敗したKeepは、同じ子・世代を対象に既存の所有回復を実行する。通常Keepと、公開済み結果を利用する後続ノードの中断は従来どおり。終了時方針は論理Batchで一度。
+レビュー開始HEADは `267ed891dfae9ff0676c6fa891e8f0265fae6cb0`。GenerateとBatch GenerateはRuntimeに結果組み立てを渡す。Runtimeは同じ操作の排他を保持し、履歴と `NodeOutput` が揃った後に最終中断とstop epochを確認する。その間に失敗したKeepは、同じ子・世代を対象に既存の所有回復を実行する。通常Keepと、公開済み結果を利用する後続ノードの中断は従来どおり。終了時方針は論理Batchで一度。明示的な外部stopとの競合ではstop側が所有を一度回収し、次の操作は新しい世代を利用できる。
 
-GPU不要の再現は固定ComfyUIの実executorに注入する。最終履歴構築中の中断と整形例外をGenerate／Batchで発生させ、出力0、既存Sleepによる所有GPU返却、Chat再送0、Wake後の再実行、独立した後続の中断でKeepが維持されることを照合する。Memory ControlはKeep→Sleep拒否→Unload回復と、Sleep終端／所有GPU返却未確認の経路を分け、失敗時のpassthroughと後続出力0を確認する。後者では既存の有効な生成キャッシュが故障中は利用不可、追加Chat 0、所有回復後は再実行可能。Batch AutoのGPU返却未確認は既存の `run_batch` で確認する。[実executorのR01／R02試験](../tests/upstream_memory_control.py) · [Batchの既存証跡](../tests/upstream_cpu.py)
+GPU不要の再現は固定ComfyUIの実executorに注入する。最終履歴構築中の中断と整形例外をGenerate／Batchで発生させ、出力0、既存Sleepによる所有GPU返却、Chat再送0、Wake後の再実行、独立した後続の中断でKeepが維持されることを照合する。Memory ControlはKeep→Sleep拒否→Unload回復と、Sleep終端／所有GPU返却未確認の経路を分け、失敗時のpassthroughと後続出力0を確認する。後者では既存の有効な生成キャッシュが故障中は利用不可、追加Chat 0。所有回復後は過去の正常キャッシュを利用でき、新規の入力も再実行できる。Batch AutoのGPU返却未確認は既存の `run_batch` で確認する。[実executorのR01／R02試験](../tests/upstream_memory_control.py) · [Batchの既存証跡](../tests/upstream_cpu.py)
 
 ## 再現と次工程
 

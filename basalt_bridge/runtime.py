@@ -747,14 +747,6 @@ class Runtime:
                 elif policy is not MemoryPolicy.KEEP:
                     self._explicit_release(MemoryControl(policy.value), child, generation, model.model_id,
                                            client, memory, operation)
-                if answers and failure is None:
-                    check_model()
-                    operation.check()
-                    with self._lock:
-                        current = child is self._child
-                    if current and not child.verify_listener():
-                        self._stop_gpu_owner(child)
-                        raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed before result publication.")
             except BaseException as cleanup_error:
                 if failure is None:
                     if policy is MemoryPolicy.KEEP and child is self._child:
@@ -766,9 +758,17 @@ class Runtime:
         if failure is not None:
             raise failure
         try:
+            operation.check()
+            memory.remember_load()
             # The caller builds its result while this operation still owns the queue.
             output = publish(answers) if publish is not None else answers
-            memory.remember_load()
+            check_model()
+            operation.check()
+            with self._lock:
+                current = child is self._child
+            if current and not child.verify_listener():
+                self._stop_gpu_owner(child)
+                raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed before result publication.")
             with self._lock:
                 self._check_publication(operation, epoch)
                 return output
