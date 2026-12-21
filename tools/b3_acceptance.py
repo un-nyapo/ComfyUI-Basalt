@@ -8,6 +8,9 @@ import re
 import time
 from pathlib import Path
 
+from basalt_bridge.integration.memory_observation import NVIDIA, NVMLObservationError, read_ram
+from basalt_bridge.types import BasaltError
+
 from .b1_acceptance import evidence, linux
 from .b2_acceptance import api
 from .b2_acceptance.operations import OperationLog
@@ -101,6 +104,20 @@ def capture(args):
                     message = event.get("exception_message", "")
                     if code := re.match(r"^([a-z_]{1,32}): ", message):
                         report["basalt_error"] = code[1]
+                    for prefix, reason in (
+                        ("Cannot attribute the ComfyUI process charge", "comfy_cuda_attribution"),
+                        ("Cannot attribute live ComfyUI CUDA allocator blocks", "allocator_attribution"),
+                        ("The target has a live GPU allocation outside eligible ComfyUI models", "ineligible_allocation"),
+                        ("The target GPU has an unmanaged or unknown process allocation", "unknown_gpu_process"),
+                        ("The target GPU has an unattributed driver allocation", "unattributed_driver_allocation"),
+                        ("Cannot verify Managed RAM or cgroup limits", "ram_observation"),
+                        ("Cannot verify the Managed GPU observation", "gpu_observation"),
+                        ("Cannot verify the Basalt GPU number against the actual CUDA device UUID", "gpu_binding"),
+                        ("Insufficient confirmed free VRAM or no safe ComfyUI eviction candidate", "vram_or_eviction"),
+                    ):
+                        if code and message[code.end():].startswith(prefix):
+                            report["basalt_reason"] = reason
+                            break
                     if message.startswith("invalid_response: Basalt returned invalid UTF-8 in assistant text or reasoning."):
                         report["invalid_utf8"] = True
                     if request_id := re.search(r"\bRequest ID (chatcmpl-[0-9a-f]{24})\.", message):
@@ -111,6 +128,55 @@ def capture(args):
     finally:
         finish()
     return int(not all(report["automated"].values()))
+
+
+def memory_boundary(uuid, roots, family):
+    result = {"uuid": uuid, "monotonic_ns": time.monotonic_ns(), "ram": [], "process_memory_kib": {}}
+    verified = True
+    for pid in roots:
+        observed = time.monotonic_ns()
+        try:
+            row = family[pid]
+            if not linux.same(row):
+                raise KeyError(pid)
+            ram = read_ram(pid)
+            if not linux.same(row):
+                raise KeyError(pid)
+        except (BasaltError, KeyError):
+            verified = False
+            result["ram"].append({"pid": pid, "monotonic_ns": observed, "available_bytes": None})
+            continue
+        charges = dict(ram.charges)
+        result["ram"].append({
+            "pid": pid, "start_ticks": row.start_ticks, "monotonic_ns": observed,
+            "available_bytes": ram.available, "pressured": ram.pressured,
+            "groups": [{"version": 2 if v2 else 1, "device": device, "inode": inode,
+                        "hard_limit": hard, "high": high, "charge_bytes": charges.get(path),
+                        "events": {key: value for (group, key), value in ram.events if path == group}}
+                       for (v2, device, path, inode), hard, high in ram.limits],
+        })
+
+    fields = {"Rss", "Pss", "Pss_Anon", "Pss_File", "Pss_Shmem", "Locked"}
+    for row in family.values():
+        data = None
+        try:
+            lines = (linux.PROC / str(row.pid) / "smaps_rollup").read_text().splitlines()
+            if linux.same(row):
+                data = {key: int(value.split()[0]) for line in lines
+                        for key, _, value in [line.partition(":")] if key in fields}
+        except (OSError, ValueError):
+            pass
+        result["process_memory_kib"][str(row.pid)] = data
+
+    result["gpu_observed_ns"] = time.monotonic_ns()
+    try:
+        result["gpu"] = asdict(NVIDIA().snapshot(uuid))
+    except NVMLObservationError as error:
+        verified = False
+        result["gpu"] = None
+        result["gpu_error"] = {"reason": error.reason, "api": error.api,
+                               "status": error.status, "counts": error.counts}
+    return result, verified
 
 
 def snapshot(args):
@@ -137,9 +203,12 @@ def snapshot(args):
               "compute_by_session": None if gpu is None else [
                   row for row in gpu if row["pid"].isdigit()
                   and (int(row["pid"]) in family or any(pid == int(row["pid"]) for pid, _ in tracked))]}
+    verified = True
+    if uuid := getattr(args, "memory_uuid", None):
+        result["memory_boundary"], verified = memory_boundary(uuid, args.pid, family)
     with args.output.open("x", encoding="utf-8") as file:
         json.dump(result, file, ensure_ascii=False, indent=2)
-    return 0
+    return 0 if verified else 2
 
 
 def main():
@@ -152,9 +221,12 @@ def main():
         parser.add_argument("--pid", type=int, action="append", default=[])
         parser.add_argument("--previous", type=Path, action="append", default=[])
         parser.add_argument("--listen-port", type=int, action="append", default=[])
+        parser.add_argument("--memory-uuid", type=str.lower, help="Record Bridge RAM/cgroup and NVML evidence for this GPU.")
         args = parser.parse_args(sys.argv[2:])
         if not (args.pid or args.previous) or any(pid < 1 for pid in args.pid):
             parser.error("supply a positive trial PID or a previous snapshot")
+        if args.memory_uuid and not re.fullmatch(r"gpu-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", args.memory_uuid):
+            parser.error("supply the full physical GPU UUID")
         return snapshot(args)
 
     parser = argparse.ArgumentParser(description=__doc__)

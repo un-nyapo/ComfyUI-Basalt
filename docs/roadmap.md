@@ -123,7 +123,7 @@ B-4A の D01〜D05・R01〜R05は設計承認済み。PR #5でB-4Cへ進み、�
 | B-4A | 上流固定点の調査、CPU 技術検証、RAM／VRAM 仲介と明示制御の設計。ChatGPT レビューとユーザーの承認をゲートとする。 |
 | B-4B | Runtime 内部のメモリ方針・制御、RAM／VRAM 仲介と初回入場、所有回復の GPU 不要試験を実装。 |
 | B-4C | Memory Policy、Memory Control、標準型・list・キャッシュの結合。 |
-| B-4D | Gentoo の基礎試験と安全な切替の測定。 |
+| B-4D | Gentoo の基礎試験と安全な切替の測定。[段階別の手順と採取](b-4d-gentoo.md)。 |
 | B-4E | MOSS Image との双方向切替と正式受入。 |
 
 [設計案、工程別受入条件、実装開始条件](b-4a-memory-design.md)

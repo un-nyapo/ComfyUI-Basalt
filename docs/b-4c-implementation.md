@@ -40,6 +40,12 @@ Basalt Model Loader から Basalt Generate に接続する。従来のワーク�
 
 通常Runtimeでは無効。調査・診断実装・CPU試験、第1段階の3/3 PASSおよびNVML計量互換性の実機確認を保持する。第2段階は未実施・保留。これらはB-4Cの開始条件から外した。必要性と効果が確認できる段階で別の課題として再開する。再開時の計測ツールの残課題は、初回・反復の操作別予算の共通化、Chat直前の追加費用確認、反復時のShutdown用余裕、レビュー済み上限超過時の測定無効化。現工程では第2段階だけを目的とするモデル取得や再計測を求めない。[第1段階の受入記録](b-4b-r01b-stage1-record.md) · [第2段階の根拠レビュー](b-4b-r01b-stage2-review.md)
 
+## B-4C-R01／R02
+
+レビュー開始HEADは `267ed891dfae9ff0676c6fa891e8f0265fae6cb0`。GenerateとBatch GenerateはRuntimeに結果組み立てを渡す。Runtimeは同じ操作の排他を保持し、履歴と `NodeOutput` が揃った後に最終中断とstop epochを確認する。その間に失敗したKeepは、同じ子・世代を対象に既存の所有回復を実行する。通常Keepと、公開済み結果を利用する後続ノードの中断は従来どおり。終了時方針は論理Batchで一度。
+
+GPU不要の再現は固定ComfyUIの実executorに注入する。最終履歴構築中の中断と整形例外をGenerate／Batchで発生させ、出力0、既存Sleepによる所有GPU返却、Chat再送0、Wake後の再実行、独立した後続の中断でKeepが維持されることを照合する。Memory ControlはKeep→Sleep拒否→Unload回復と、Sleep終端／所有GPU返却未確認の経路を分け、失敗時のpassthroughと後続出力0を確認する。後者では既存の有効な生成キャッシュが故障中は利用不可、追加Chat 0、所有回復後は再実行可能。Batch AutoのGPU返却未確認は既存の `run_batch` で確認する。[実executorのR01／R02試験](../tests/upstream_memory_control.py) · [Batchの既存証跡](../tests/upstream_cpu.py)
+
 ## 再現と次工程
 
 ```bash
@@ -49,3 +55,5 @@ python -B -m tests.upstream_cpu /path/to/ComfyUI-0.49.0
 ```
 
 交差グラフのキャッシュヒットは標準のRAMキャッシュでしきい値を0にしたCPU fixtureで再現する。既定キャッシュでRAM圧力による追い出しがあればAutoは再実行される。固定Frontendを使ったGUI確認は `--chromium /path/to/chromium --frontend-root /path/to/pinned/static` を付ける。旧ワークフロー、MatchTypeの3型、保存・再読込とAPI出力を確認する。CPU試験は監督付き模擬Basaltであり、GentooでのCheckpoint先行、RAM/VRAM受け渡し、Dynamic Vision、異常・中断後の回復、External、MOSS Imageを含む双方向切替はB-4D/Eで実機証跡を永続保存して判定する。
+
+[B-4Dの段階別Gentoo手順と永続採取](b-4d-gentoo.md)。実機合否は承認SHAでの実行後に判定する。

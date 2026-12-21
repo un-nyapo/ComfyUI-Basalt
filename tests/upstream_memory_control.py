@@ -140,6 +140,7 @@ def run_memory_control(call, installation):
     assert routes()[before:] == ["/v1/load", api.CHAT, api.CHAT, "/v1/unload"]
     print("Memory policies, typed Control lists, partial execution and Batch memory release passed")
 
+    stand_alone["3"]["inputs"]["label"] = "recovery"
     submit(stand_alone)
     # Interrupt after all Chat replies, during history construction for each real node.
     # The next Runtime interrupt check must suppress the whole result under the same operation.
