@@ -115,6 +115,7 @@ def capture(args):
                         ("Cannot verify the Basalt GPU number against the actual CUDA device UUID", "gpu_binding"),
                         ("Insufficient confirmed free VRAM or no safe ComfyUI eviction candidate", "vram_or_eviction"),
                         ("Insufficient VRAM for a known Managed requirement", "known_vram_requirement"),
+                        ("Managed VRAM budget exceeds the physical GPU capacity", "known_vram_requirement"),
                         ("Shared Managed trial has insufficient measured VRAM headroom", "shared_vram_headroom"),
                         ("VRAM headroom fell below the operating floor", "shared_vram_operating_floor"),
                         ("Basalt reported a GPU allocation failure", "upstream_gpu_allocation"),

@@ -871,17 +871,23 @@ class Runtime:
             raise failure
         try:
             operation.check()
+            with self._lock:
+                publication_child = self._child
             # The caller builds its result while this operation still owns the queue.
             output = publish(answers) if publish is not None else answers
             check_model()
             operation.check()
-            with self._lock:
-                current = child is self._child
-            if current and not child.verify_listener():
-                self._stop_gpu_owner(child)
-                raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed before result publication.")
+            if publication_child is child:
+                try:
+                    if not child.verify_listener():
+                        raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed before result publication.")
+                except BasaltError:
+                    self._stop_gpu_owner(child)
+                    raise
             with self._lock:
                 self._check_publication(operation, epoch)
+                if generation != self._generation or publication_child is not self._child:
+                    raise self._cancelled()
                 if admission.shared is not None:
                     memory.remember_shared(admission.shared)
                 elif load_measured:

@@ -72,7 +72,7 @@ class SharedColdLoad:
         if free < minimum or free < extra:
             raise BasaltError(ErrorCode.VRAM, "Insufficient VRAM for a known Managed requirement.")
         if not available_for(free, self.floor, minimum, extra) or (
-                not chat and free - self.floor <= self.highest_other):
+                not chat and free - self.floor <= max(first.used, second.used)):
             raise BasaltError(ErrorCode.VRAM, "Shared Managed trial has insufficient measured VRAM headroom.")
 
 

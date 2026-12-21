@@ -146,6 +146,19 @@ class SharedColdLoadTests(unittest.TestCase):
                 self.assertEqual(self.routes(), [])
         self.management.free_memory.assert_not_called()
 
+    def test_shared_trial_never_evicts_a_live_tensor(self):
+        self.cuda.memory_stats.return_value = {"active_bytes.all.current": MIB,
+                                               "reserved_bytes.all.current": MIB}
+        self.cuda.memory_snapshot.return_value = [{"device": 0, "blocks": [
+            {"state": "active_allocated", "address": 10, "requested_size": MIB, "size": MIB}
+        ]}]
+        with self.assertRaisesRegex(BasaltError, "live GPU allocation"):
+            self.generate()
+        self.management.free_memory.assert_not_called()
+        self.management.soft_empty_cache.assert_not_called()
+        self.assertEqual(self.install.starts(), [])
+        self.assertEqual(self.routes(), [])
+
     def test_registration_refusal_cleans_owned_child(self):
         sample = self.gpu_sample
 
@@ -299,15 +312,17 @@ class SharedColdLoadTests(unittest.TestCase):
         self.runtime.stop()
 
     def test_final_epoch_change_and_final_listener_failure_do_not_commit(self):
-        for fail_epoch in (True, False):
-            with self.subTest(fail_epoch=fail_epoch):
+        for failure in ("epoch", "generation", "listener"):
+            with self.subTest(failure=failure):
                 self.runtime.stop()
                 patcher = None
 
                 def publish(answer):
                     nonlocal patcher
-                    if fail_epoch:
+                    if failure == "epoch":
                         self.runtime._stop_epoch += 1
+                    elif failure == "generation":
+                        self.runtime._generation += 1
                     else:
                         patcher = patch.object(self.runtime._child, "verify_listener", return_value=False)
                         patcher.start()
