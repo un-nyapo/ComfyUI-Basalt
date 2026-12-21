@@ -28,6 +28,7 @@ class ReadRoute(str, Enum):
     MODELS = "/v1/models"
     OPENAPI = "/openapi.json"
     PROPS = "/props"
+    METRICS = "/metrics"
 
 
 class PostRoute(str, Enum):
@@ -257,6 +258,9 @@ class BasaltClient:
 
     def _request(self, method, route, deadline, *, authenticated=True, challenge=None, status_only=False,
                  body=None, check=None, idle=None, attempt=None, chat_model=None, before_send=None):
+        owned_metrics = route is ReadRoute.METRICS
+        if owned_metrics and (self._verify_connection is None or not authenticated or challenge is not None or not self._key):
+            raise BasaltError(ErrorCode.PERMISSION, "Basalt metrics require an authenticated owned connection.")
         if check is not None:
             check()
         connection = http.client.HTTPConnection(self._url.hostname, self._url.port)
@@ -303,7 +307,7 @@ class BasaltClient:
         try:
             if self._verify_peer is not None and not self._verify_peer():
                 raise BasaltError(ErrorCode.OWNERSHIP, "The managed listener disappeared before the request.")
-            if method == "POST" and self._verify_connection is not None:
+            if (method == "POST" or owned_metrics) and self._verify_connection is not None:
                 self._verify_connection(sock, min(deadline, time.monotonic() + self._policy.connect_timeout))
             if check is not None:
                 check()

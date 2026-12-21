@@ -116,7 +116,7 @@ JSON 設定のエラー表示は受入ツールの今後の改善事項として
 
 ComfyUI-Basalt は汎用の ComfyUI／Basalt 連携。MOSS Image は GPU／RAM を大きく消費する実機試験対象の一つであり、製品の方針には MOSS 固有のモデル名・ノード名・構成や固定閾値を導入しない。MOSS 単独の問題、一般の連携契約の不良、判定保留を受入で区別する。
 
-B-4A の D01〜D05・R01〜R05 は設計レビューと工程承認を完了した。B-4B はドラフト PR #5 上で Gentoo 先行検証の第1段階で判明した NVML 計量差（R03）の修正をレビューし、再計測の証跡を待つ。ネイティブ計画の通常経路は無効で、別途 Gentoo で計量・回収を検証する。[承認済み設計](b-4a-memory-design.md) · [B-4B 実装と検証](b-4b-implementation.md) · [B-4B-R01B 実装と実機先行検証](b-4b-r01b.md) · [Gentoo 第1段階](b-4b-r01b-gentoo.md)
+B-4A の D01〜D05・R01〜R05 は設計レビューと工程承認を完了した。B-4B はドラフト PR #5 上で Gentoo 先行検証の第1段階は Basalt 0.7.3／Gemma 4 12B が3/3 PASS。第2段階の手順・安全余裕をレビューする。ネイティブ計画の通常経路は無効で、別途 Gentoo で計量・回収を検証する。[承認済み設計](b-4a-memory-design.md) · [B-4B 実装と検証](b-4b-implementation.md) · [B-4B-R01B 実装と実機先行検証](b-4b-r01b.md) · [Gentoo 第1段階の受入記録](b-4b-r01b-stage1-record.md) · [第2段階](b-4b-r01b-stage2.md)
 
 | 工程 | 対象 |
 | --- | --- |

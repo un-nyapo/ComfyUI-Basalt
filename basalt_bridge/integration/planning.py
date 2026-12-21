@@ -18,7 +18,17 @@ from .supervisor import check_pidfd, process_parent, ready
 
 _OUTPUT_LIMIT = 65536
 _UNSUPPORTED = ": this model's start sizes its memory as it allocates, with no dry run"
-_DENSE_ONLY = "qwen4exp: the dry run covers the models with routed experts"
+_PLAN_LIMITS = (
+    "the dry run covers the models with routed experts",
+    "the dry run covers one card",
+    "the dry run covers one card and gpu-mode peer",
+    "the dry run covers one card and gpu-mode split",
+    "the KV pool needs virtual memory management, which this card does not offer",
+)
+_MODEL_UNAVAILABLE = re.compile(
+    rb"--model: architecture is '[A-Za-z0-9_.-]+', (?:no model adapter is registered for it"
+    rb"|a Basalt model this build left out) [(]"
+)
 _UNOBSERVED = ": its free memory cannot be read"
 # The PID/session remains ours across exec. A closed gate cannot start the CLI.
 _GATE = """
@@ -102,7 +112,15 @@ def decode_result(raw):
     return strict_json(raw.strip().splitlines()[-1])
 
 
-def parse_result(raw, returncode, command):
+def plan_unsupported(arch, reason):
+    if not isinstance(arch, str) or not re.fullmatch(r"[a-z0-9_]{1,24}", arch) or not isinstance(reason, str):
+        return False
+    return reason == arch + _UNSUPPORTED or reason in tuple(f"{arch}: {limit}" for limit in _PLAN_LIMITS)
+
+
+def parse_result(raw, returncode, command, stderr=b""):
+    if returncode and _MODEL_UNAVAILABLE.search(stderr):
+        raise BasaltError(ErrorCode.MODEL_UNSUPPORTED, "This Basalt binary cannot load the model architecture.")
     try:
         result = decode_result(raw)
         error = result["error"]
@@ -118,7 +136,7 @@ def parse_result(raw, returncode, command):
         if memory is None:
             reason = result["memory_reason"]
             arch = result["arch"]
-            if isinstance(arch, str) and arch and reason in (arch + _UNSUPPORTED, _DENSE_ONLY):
+            if plan_unsupported(arch, reason):
                 return None
             if isinstance(reason, str) and reason.endswith(_UNOBSERVED):
                 raise BasaltError(ErrorCode.OBSERVATION, "Native CUDA free memory could not be measured.")
@@ -165,12 +183,12 @@ def run_probe(plan, command, deadline, check, observe, released, *,
         child = subprocess.Popen(
             [sys.executable, "-I", "-S", "-c", _GATE, str(os.getpid()), *command.argv],
             env=command.environment, cwd=plan.root, start_new_session=True,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError:
         raise BasaltError(ErrorCode.LAUNCH, "Cannot start the native memory probe.") from None
     fd = None
     started = None
-    output = bytearray()
+    output, errors = bytearray(), bytearray()
     try:
         try:
             fd = os.pidfd_open(child.pid)
@@ -185,19 +203,20 @@ def run_probe(plan, command, deadline, check, observe, released, *,
         child.stdin.write(b"G")
         child.stdin.close()
         with selectors.DefaultSelector() as selector:
-            selector.register(child.stdout, selectors.EVENT_READ)
-            while True:
+            selector.register(child.stdout, selectors.EVENT_READ, output)
+            selector.register(child.stderr, selectors.EVENT_READ, errors)
+            while selector.get_map():
                 boundary()
                 if not ready(fd):
                     observe(child.pid)
-                if not selector.select(min(poll_interval, max(0, deadline - time.monotonic()))):
-                    continue
-                block = os.read(child.stdout.fileno(), 4096)
-                if not block:
-                    break
-                output.extend(block)
-                if len(output) > _OUTPUT_LIMIT:
-                    raise _invalid()
+                for event, _ in selector.select(min(poll_interval, max(0, deadline - time.monotonic()))):
+                    block = os.read(event.fd, 4096)
+                    if not block:
+                        selector.unregister(event.fileobj)
+                        continue
+                    event.data.extend(block)
+                    if len(event.data) > _OUTPUT_LIMIT:
+                        raise _invalid()
             while not ready(fd):
                 boundary()
                 time.sleep(min(0.01, max(0, deadline - time.monotonic())))
@@ -221,10 +240,11 @@ def run_probe(plan, command, deadline, check, observe, released, *,
             raise ProbeRecoveryError() from error
         finally:
             child.stdout.close()
+            child.stderr.close()
             if fd is not None:
                 os.close(fd)
     boundary()
-    return parse_result(output, child.returncode, command)
+    return parse_result(output, child.returncode, command, errors)
 
 
 @dataclass(frozen=True)

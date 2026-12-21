@@ -92,9 +92,8 @@ class Capture:
         self.record("condition", outcome=outcome, code=code, reason=reason)
         raise TrialStop(outcome, code, reason)
 
-    def finish(self, outcome, *, code=None, reason=None, plan_status=None):
-        expected = {"before", "during", "after"}
-        missing = sorted(expected - self.phases)
+    def finish(self, outcome, *, code=None, reason=None, plan_status=None, expected=("before", "during", "after")):
+        missing = sorted(set(expected) - self.phases)
         if not self.output:
             missing.append("native_plan")
         if self.recovery != "confirmed":
@@ -133,19 +132,25 @@ def _elapsed(capture, deadline):
         capture.stop("incomplete", ErrorCode.DEADLINE, "collection_timeout")
 
 
-def _probe(args, capture, sensor, cards, card, source_sha):
+def _configuration(args, card):
     config = ServerConfig(basalt_root=str(args.root), basalt_python=str(args.python))
     spec = ModelSpec("r01b-evidence", str(args.model), gpu=0, max_context=args.context, kv=args.kv, vision="off")
     plan = ProcessManager(config).prepare(spec)
     profiles = profile_identity(plan)
     entry, = strict_json(plan.config_json.encode())["models"]
-    capture.record("configuration", context=args.context, kv=args.kv, gpu=0, vision="off", serve=True,
-                   ram_reserve_mib=entry["ram-reserve-mib"], cuda_device_order="PCI_BUS_ID",
-                   native_uuid=card.uuid, logical_device=0, plan_reclaim_mib=None,
-                   binary=_artifact(plan.executable, plan.files[0]), model=_artifact(Path(entry["model"]), plan.files[2]),
-                   shipped_profiles=[evidence.fingerprint(path) for path, _ in profiles])
+    configuration = dict(context=args.context, kv=args.kv, gpu=0, vision="off", serve=True,
+                         ram_reserve_mib=entry["ram-reserve-mib"], cuda_device_order="PCI_BUS_ID",
+                         native_uuid=card.uuid, logical_device=0, plan_reclaim_mib=None,
+                         binary=_artifact(plan.executable, plan.files[0]), model=_artifact(Path(entry["model"]), plan.files[2]),
+                         shipped_profiles=[evidence.fingerprint(path) for path, _ in profiles])
     if profile_identity(plan) != profiles:
         raise TrialStop("failed", ErrorCode.CONFLICT, "artifacts_changed")
+    return config, spec, plan, profiles, configuration
+
+
+def _probe(args, capture, sensor, cards, card, source_sha):
+    _, _, plan, profiles, configuration = _configuration(args, card)
+    capture.record("configuration", **configuration)
 
     # Hashing is completed before the timed window and recorded as a warm file read.
     ram, gpu = capture.sample(sensor, card.uuid, "preflight")
@@ -269,12 +274,16 @@ def run(args, log):
         card, = cards
         if not _UUID.fullmatch(card.uuid) or not 15 * 1024 <= card.total <= 16 * 1024:
             raise TrialStop("safety_stop", ErrorCode.VRAM, "unexpected_gpu")
+        driver = evidence.version(Path("/sys/module/nvidia/version").read_text().strip())
         capture.record("environment", mem_total_bytes=ram, swap_total_bytes=swap, uuid=card.uuid,
-                       gpu_index=card.index, gpu_total_mib=card.total,
-                       driver=evidence.version(Path("/sys/module/nvidia/version").read_text().strip()))
+                       gpu_index=card.index, gpu_total_mib=card.total, driver=driver)
         if args.stage == "probe":
             _minimum(*capture.sample(sensor, card.uuid, "before_hashing"), 40, 8)
             return _probe(args, capture, sensor, cards, card, source_sha)
+        if args.stage == "stage2":
+            from tools.b4_stage2 import stage2
+            return stage2(args, capture, sensor, cards, card, source_sha, driver,
+                          bridge_sha, _UPSTREAM[source_sha], _configuration(args, card))
         return _passive(args, capture, sensor, card)
     except ProbeRecoveryError:
         return capture.finish("recovery_unverified", code=ErrorCode.STOP, reason="owned_gpu_release")
@@ -293,7 +302,7 @@ def run(args, log):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("probe", "baseline", "load", "generate", "checkpoint", "wake", "vision"))
+    parser.add_argument("stage", choices=("probe", "stage2", "baseline", "load", "generate", "checkpoint", "wake", "vision"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--basalt-source", type=Path, required=True)
     parser.add_argument("--uuid", type=str.lower)
@@ -303,6 +312,10 @@ def main():
     parser.add_argument("--settings", type=Path, help="Reuse paths from an existing private B-2 or B-3 settings file.")
     parser.add_argument("--comfy-root", type=Path, help="Optional ComfyUI provenance. Omit for the standalone probe.")
     parser.add_argument("--expected-sha")
+    parser.add_argument("--stage1-log", type=Path)
+    parser.add_argument("--bounds", type=Path)
+    parser.add_argument("--bounds-evidence", type=Path)
+    parser.add_argument("--execute", action="store_true")
     parser.add_argument("--root", type=Path)
     parser.add_argument("--python", type=Path)
     parser.add_argument("--model", type=Path)
@@ -319,13 +332,18 @@ def main():
             for arg, key in (("root", "basalt_root"), ("python", "basalt_python")):
                 if getattr(args, arg) is None and key in data:
                     setattr(args, arg, Path(data[key]))
-            if args.stage != "probe" and args.comfy_root is None and "comfy_root" in data:
+            if args.stage not in ("probe", "stage2") and args.comfy_root is None and "comfy_root" in data:
                 args.comfy_root = Path(data["comfy_root"])
         except (BasaltError, TypeError):
             parser.error("Use a private acceptance settings file with valid installation paths.")
-    if args.stage == "probe" and (args.watch_pid is not None or not all((
+    if args.stage in ("probe", "stage2") and (args.watch_pid is not None or not all((
             args.root, args.python, args.model, args.context and args.context > 0, args.kv))):
         parser.error("Probe needs root, Python, model, positive context and KV. It watches its own process.")
+    if args.stage == "stage2":
+        if args.stage1_log is None or (args.execute and (args.bounds is None or args.bounds_evidence is None)):
+            parser.error("Stage 2 needs a Stage 1 JSONL; execution also needs reviewed bounds and their evidence.")
+    elif any((args.stage1_log, args.bounds, args.bounds_evidence, args.execute)):
+        parser.error("Stage 2 inputs can only be used with the stage2 command.")
     args.output = args.output.resolve()
     if any(args.output.is_relative_to(root) for root in (Path("/tmp"), Path("/var/tmp"), Path("/run"))):
         parser.error("Use a persistent evidence directory.")

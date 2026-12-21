@@ -153,6 +153,13 @@ class ProcessTests(unittest.TestCase):
             else:
                 self.assertIsInstance(raised.exception, ProbeRecoveryError)
 
+    def test_unregistered_architecture_is_distinguished_from_an_invalid_plan(self):
+        warning = "--model: architecture is 'fixture', no model adapter is registered for it (known: another)"
+        script = f"import sys; print({warning!r}, file=sys.stderr); sys.exit(2)"
+        with self.assertRaises(BasaltError) as failure:
+            self.run_native(script, lambda: None, lambda *args: True)
+        self.assertEqual(failure.exception.code, ErrorCode.MODEL_UNSUPPORTED)
+
     def test_diagnostic_output_remains_available_if_recovery_is_unverified(self):
         doc = response()
         doc["memory"].update(verdict="no", why="insufficient capacity")

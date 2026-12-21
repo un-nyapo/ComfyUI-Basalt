@@ -60,6 +60,7 @@ class ErrorCode(str, Enum):
     UNREACHABLE = "unreachable"
     DEADLINE = "deadline"
     UNSUPPORTED = "unsupported"
+    MODEL_UNSUPPORTED = "model_unsupported"
     RESPONSE = "invalid_response"
     INCONSISTENT = "inconsistent"
     REGISTRATION = "registration"

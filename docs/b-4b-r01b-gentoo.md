@@ -2,6 +2,8 @@
 
 第1段階は通常ユーザーで固定版の native `--gpu-plan` を実行し、計画とプローブ自身の負荷・終了を採取する。ロードや推論、Auto、Sleep／Wake、Checkpoint 常駐、Vision は後続段階。通常の Runtime の計画経路は無効のまま。証跡から適用容量範囲や変動幅を決めるのはレビュー後とする。[実装と全段階](b-4b-r01b.md)
 
+[第1段階の合格記録](b-4b-r01b-stage1-record.md) · [第2段階の手順](b-4b-r01b-stage2.md)
+
 ## 1. 既存の試験環境を使う
 
 - B-3 と同じ Gentoo、RTX 5070 Ti 16 GiB、約64 GiB RAM、swap なし、通常ユーザー。既存の Basalt インストールと専用 Python をそのまま使う。第1段階では ComfyUI のソースチェックアウトも ComfyUI・Basalt サーバーの起動も不要。キューを止め、新しい画像処理・推論を始めない状態で実施する。XFCE を切り替える必要はない。

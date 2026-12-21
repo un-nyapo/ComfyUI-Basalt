@@ -3,7 +3,7 @@
 import re
 
 from basalt_bridge.integration.models import KV_FORMATS
-from basalt_bridge.integration.planning import decode_result
+from basalt_bridge.integration.planning import decode_result, plan_unsupported
 
 _CAPACITY_MESSAGES = (
     r"(?:qwen35|deepseek41|ernie55|hy4flash|inkling2): out of device memory for \d+ MiB of weights(?:, \d+ MiB (?:are )?free)?",
@@ -13,12 +13,6 @@ _CAPACITY_MESSAGES = (
     r"the experts need \d+ GiB of RAM, \d+ GiB is available",
     r"--max-context \d+ is outside 1,024 \.\. \d+",
 )
-_NULL_MESSAGES = (
-    r"[a-z0-9_]{1,24}: this model's start sizes its memory as it allocates, with no dry run",
-    r"qwen4exp: the dry run covers the models with routed experts",
-)
-
-
 def _reason(value, patterns):
     if value is None or value == "":
         return value
@@ -69,7 +63,7 @@ def details(raw, returncode, uuid):
     reason = native.get("memory_reason")
     safe_reason = ("CUDA free memory could not be read"
                    if isinstance(reason, str) and reason.endswith(": its free memory cannot be read")
-                   else _reason(reason, _NULL_MESSAGES))
+                   else reason if plan_unsupported(native.get("arch"), reason) else _reason(reason, ()))
     evidence.update(decoded=True, device_matches=native.get("devices") == uuid,
                     devices=_gpu_rows(native.get("cards"), lambda row: _numbers(row, "visible smi") | {
                         "uuid": uuid if row.get("token") == uuid else None}),
