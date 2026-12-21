@@ -301,3 +301,15 @@ B-2 の正式対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。
 ## B-3C の会話履歴
 
 2026-12-18 に同じ固定 SHA の 0.7.3／0.8.0 で、OpenAI 変換が `content` と `reasoning_content` を別に扱うことを確認した。Bridge は応答の `content` をそのまま履歴に入れ、構造化された reasoning は別出力に残す。両版は assistant 本文の冒頭にある完全な `<think>…</think>` ブロックをテンプレート向けに保持する。このため本文に含まれるタグを上流が思考として扱う場合がある。固定版試験でも OpenAI 変換とタグ処理を確認する。[0.7.3 のタグ処理](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/frontend.py#L498-L539) · [0.8.0 のタグ処理](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/frontend.py#L499-L540)
+
+## B-4A の固定版確認
+
+2026-12-19 UTC。ComfyUI `7f20a415bf002e077efb04698fe8e49bf610a01c`／`48fda4d98b8af6057f294cc2e41f2d1750149455`、Frontend 1.61.13／1.61.21、Basalt `7bfd9828d1e3884098b591988b09e1d44c4429a0`／`bb70ebecd4fa0a0413aceaa42922f36b3fe810b7` を照合した。RAM と GPU の退避経路、`pins_required` と `ram_required`、全体 Sleep の hold、V3 MatchType の GUI／API の差と標準キャッシュを確認した。対応下限は B-2 の受入値を継続する。ネイティブ GPU 動作と正式受入は B-4D／E で判定する。[固定 SHA のソースと設計案](b-4a-memory-design.md) · [CPU 技術検証の手順と結果](b-4a-evidence/README.md)
+
+### B-4A-R01〜R04 の追加確認
+
+固定 SHA と対応下限は上の B-4A と同じ。Basalt 固定2版のネイティブ RAM reserve の既定2 GiBと serve 起動時の watchdog、ComfyUI 固定2版の `free_memory()` の候補選択と部分退避失敗時の全 detach、RAM-pressure callback の古い世代の扱いを再照合した。CPU fixture で対象デバイスと保護モデル、allocator 解放の呼出を確認した。実 ComfyUI の Auto／Keep 交差試験は模擬常駐状態を使う。[設計とソース参照](b-4a-memory-design.md#review-memory) · [追加 CPU の再現手順](b-4a-evidence/README.md#review-evidence)
+
+### B-4B-R01A の Basalt メモリ計画調査
+
+2026-12-19 UTC。Basalt の固定 SHA は上の B-4A と同じ。両版の `--gpu-plan` のメモリ欄、登録時の利用範囲、実効引数の差を確認した。上流 C++ の計画テストと Python 登録・入場の CPU fixture が両版で成功した。ネイティブ CLI の CUDA コストと実ロードのピークは実機で確認する。[計画の契約・設計案・再現手順](b-4b-r01a-gpu-plan.md)

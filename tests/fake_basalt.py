@@ -96,6 +96,13 @@ for _ in range(300):
         print("x" * (1024 * 1024), file=sys.stderr, flush=True)
     probes = 0
     phase = "unloaded"
+
+    def report_gpu_phase():
+        if behavior.startswith("b2_shared_"):
+            Path("gpu_phase_next").write_text(f"{os.getpid()} {phase}")
+            Path("gpu_phase_next").replace("gpu_phase")
+
+    report_gpu_phase()
     hold_gpu = False
     lost_chat = False
     chat_count = 0
@@ -116,6 +123,8 @@ for _ in range(300):
                 ):
                     return self.reply(401, {"error": token})
             start = "ready"
+            if behavior == "b2_shared_registration":
+                start = "starting"
             if behavior in ("starting", "hold") and (behavior == "hold" or probes <= 2):
                 start = "starting"
             code, body = sample_response(route, model, startup=start, failed=behavior == "failed", phase=phase)
@@ -179,10 +188,30 @@ for _ in range(300):
             with (Path.cwd() / "operations").open("a") as stream:
                 print(json.dumps([self.path, recorded]), file=stream)
             if self.path == "/v1/load" and not hold_gpu:
+                if behavior == "b2_shared_allocation_error":
+                    # Simulate retries underneath the same POST using actual session children.
+                    for program in ("pass", "import time; time.sleep(20)"):
+                        engine = subprocess.Popen([sys.executable, "-c", program])
+                        if program == "pass":
+                            engine.wait(timeout=3)
+                        with Path("engine_attempts").open("a") as stream:
+                            print(engine.pid, file=stream)
+
+                    def stop_engine(*_):
+                        engine.terminate()
+                        engine.wait(timeout=1)
+                        raise SystemExit(0)
+
+                    signal.signal(signal.SIGTERM, stop_engine)
+                    return self.reply(503, {"error": {"type": "server_error", "message": "CUDA out of memory"}})
+                if behavior == "b2_shared_slow_load":
+                    time.sleep(1.4)
                 phase = "loaded"
+                report_gpu_phase()
                 return self.reply(200, {"status": "loaded"})
             if self.path == "/wake" and payload == {}:
                 phase, hold_gpu = "loaded", False
+                report_gpu_phase()
                 return self.reply(200, {"status": "awake"})
             if self.path == "/sleep" and payload == {}:
                 if behavior == "b2_no_ram":
@@ -190,6 +219,7 @@ for _ in range(300):
                 if behavior == "b2_stays_awake":
                     return self.reply(200, {"status": "asleep"})
                 phase, hold_gpu = "asleep", True
+                report_gpu_phase()
                 if behavior == "b2_sleep_lost":
                     return
                 return self.reply(200, {"status": "asleep"})
@@ -197,11 +227,14 @@ for _ in range(300):
                 if behavior == "b2_stays_awake":
                     return self.reply(200, {"status": "unloaded"})
                 phase = "unloaded"
+                report_gpu_phase()
                 if behavior == "b2_no_ram":
                     hold_gpu = True
                 return self.reply(200, {"status": "unloaded"})
             if self.path == "/v1/chat/completions" and phase == "loaded":
                 chat_count += 1
+                if behavior == "b2_shared_chat_error":
+                    return self.reply(503, {"error": {"type": "server_error", "message": "CUDA out of memory"}})
                 if behavior == "b2_batch_fail_second" and chat_count == 2:
                     return self.reply(400, {"error": {"message": "synthetic refusal"}})
                 once = Path("chat_disconnected")

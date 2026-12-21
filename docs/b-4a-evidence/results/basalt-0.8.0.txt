@@ -1,0 +1,17 @@
+[server] model asleep in 0.0 s: its VRAM is free, the next request wakes it
+/sleep: 200 asleep; loaded=True asleep=True held=False
+[server] model awake in 0.0 s (driver restore 0.0 s)
+/v1/load: 200 loaded; loaded=True asleep=False held=False
+[server] model asleep in 0.0 s: its VRAM is free, POST /wake reclaims it
+/sleep: 200 asleep; loaded=True asleep=True held=True
+[server] model unloaded, the next request loads it
+/v1/unload: 200 unloaded; loaded=False asleep=False held=True
+/v1/unload: 200 not loaded; loaded=False asleep=False held=True
+/v1/load: 503 refused; loaded=False asleep=False held=True
+/wake: 200 awake; loaded=True asleep=False held=False
+model-specific Sleep, whole Sleep, held Unload and Wake after Unload PASS (bb70ebecd4fa0a0413aceaa42922f36b3fe810b7)
+
+----------------------------------------------------------------------
+Ran 75 tests in 42.466s
+
+OK

@@ -28,6 +28,7 @@ class ReadRoute(str, Enum):
     MODELS = "/v1/models"
     OPENAPI = "/openapi.json"
     PROPS = "/props"
+    METRICS = "/metrics"
 
 
 class PostRoute(str, Enum):
@@ -236,7 +237,7 @@ class BasaltClient:
         return self._request("GET", route, deadline, authenticated=authenticated, challenge=challenge,
                              status_only=status_only, check=check, idle=self._policy.read_timeout)
 
-    def post(self, route: PostRoute, payload: dict | ChatBody, deadline: float, *, check=None, attempt=None):
+    def post(self, route: PostRoute, payload: dict | ChatBody, deadline: float, *, check=None, attempt=None, before_send=None, on_send=None):
         if not isinstance(route, PostRoute) or (attempt is not None and route is not PostRoute.CHAT):
             raise ValueError("Expected a fixed Basalt POST route")
         if route is not PostRoute.CHAT and self._verify_connection is None:
@@ -253,10 +254,13 @@ class BasaltClient:
         if len(body) > limit:
             raise BasaltError(ErrorCode.CONFIG, "Basalt request exceeds the size limit.")
         return self._request("POST", route, deadline, body=body, check=check, attempt=attempt,
-                             chat_model=model)
+                             chat_model=model, before_send=before_send, on_send=on_send)
 
     def _request(self, method, route, deadline, *, authenticated=True, challenge=None, status_only=False,
-                 body=None, check=None, idle=None, attempt=None, chat_model=None):
+                 body=None, check=None, idle=None, attempt=None, chat_model=None, before_send=None, on_send=None):
+        owned_metrics = route is ReadRoute.METRICS
+        if owned_metrics and (self._verify_connection is None or not authenticated or challenge is not None or not self._key):
+            raise BasaltError(ErrorCode.PERMISSION, "Basalt metrics require an authenticated owned connection.")
         if check is not None:
             check()
         connection = http.client.HTTPConnection(self._url.hostname, self._url.port)
@@ -303,8 +307,12 @@ class BasaltClient:
         try:
             if self._verify_peer is not None and not self._verify_peer():
                 raise BasaltError(ErrorCode.OWNERSHIP, "The managed listener disappeared before the request.")
-            if method == "POST" and self._verify_connection is not None:
+            if (method == "POST" or owned_metrics) and self._verify_connection is not None:
                 self._verify_connection(sock, min(deadline, time.monotonic() + self._policy.connect_timeout))
+            if check is not None:
+                check()
+            if before_send is not None:
+                before_send()
             if check is not None:
                 check()
             remaining = _remaining(deadline)
@@ -315,11 +323,11 @@ class BasaltClient:
                         else threading.Thread(target=watch, name="basalt-http-cancellation"))
             watchdog.daemon = True
             watchdog.start()
-            if check is not None:
-                check()
             if attempt is not None:
                 # A failed write may have transmitted some or all of the request.
                 attempt.may_have_sent = True
+            if on_send is not None:
+                on_send()
             connection.request(method, self._url.path.rstrip("/") + route.value, body=body, headers=headers)
             with connection.getresponse() as response:
                 if attempt is not None:

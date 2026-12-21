@@ -8,7 +8,7 @@ BasaltをComfyUIの外部推論エンジンとして利用するカスタムノ�
 
 **B-3B の段階レビューは合格しました。** 画像ごとに独立したキャプションや分類結果が必要な場合は、Basalt Batch Generate の `images` に IMAGE バッチを接続します。フレーム順に生成し、出力を標準 list で返します。[B-3B の使い方と検証](docs/b-3b-batch.md)
 
-**B-3 は Gentoo 正式受入済みです。** G01〜G18 は全18件 PASS で、PR #4 は最終レビュー待ちです。会話を続けるには Generate の `messages` を次の Generate へ接続します。Basalt Messages で System や few-shot の各ターンを組み立てられます。[会話ワークフロー](examples/b-3-conversation-workflow.json) · [API サンプル](examples/b-3-conversation-api.json) · [Gentoo 正式受入記録](docs/b-3-gentoo-record.md)
+**B-3 は Gentoo 正式受入済みです。** G01〜G18 は全18件 PASS で、[PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4) が main に反映されました。会話を続けるには Generate の `messages` を次の Generate へ接続します。Basalt Messages で System や few-shot の各ターンを組み立てられます。[会話ワークフロー](examples/b-3-conversation-workflow.json) · [API サンプル](examples/b-3-conversation-api.json) · [Gentoo 正式受入記録](docs/b-3-gentoo-record.md)
 
 B-1 のサーバー管理・終了回収は正式受入済みです。2026-12-16 の Gentoo で G01〜G10 がすべて PASS し、PR #2 で `main` に反映されました。[正式受入記録](docs/b-1-server-management.md#b-1-正式受入記録)
 
@@ -23,6 +23,8 @@ B-1 のサーバー管理・終了回収は正式受入済みです。2026-12-16
 ## 基本テキスト生成
 
 ComfyUI の `custom_nodes` にこのリポジトリを配置し、B-1 と同じ保護された [サーバー設定](docs/b-1-server-management.md#実装と設定) を用意します。Managed では `models/basalt` または `extra_model_paths.yaml` の `basalt` ルートに既存の `.basalt` を置きます。Loader でモデルを選び、Generate の `model` に接続し、`prompt` と必要に応じて `system_prompt` を設定します。本文は `text`、構造化された思考は `reasoning` から取得します。[サンプルワークフロー](examples/b-2-text-workflow.json)
+
+Managedの既定メモリ方針は `Auto`。そのまま Loader と Generate で利用できます。モデルを維持したいときは Loader の `memory_policy` で `Keep` を選び、共有GPUを使う後続処理前に `Basalt Memory Control` で解放するよう配線できます。B-4CはドラフトPR #5で実装・検証中です。[メモリ方針と明示制御](docs/b-4c-implementation.md)
 
 ## 開発資料
 

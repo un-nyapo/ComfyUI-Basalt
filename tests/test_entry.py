@@ -1,5 +1,6 @@
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -90,6 +91,13 @@ assert "torch" not in sys.modules
                         load_test_model()
                     self.assertIs(raised.exception.code, ErrorCode.CONFIG)
 
+    def _wait_for_test_host_import(self, host):
+        # The Unix socket is visible at bind(), before chmod() and listen().
+        # The existing import marker is emitted after the listener is ready.
+        ready, _, _ = select.select([host.stdout], [], [], 4)
+        self.assertTrue(ready, "The test host did not finish importing.")
+        self.assertEqual(host.stdout.readline().strip(), "imported")
+
     def test_c17_enabled_comfy_style_host_only_accepts_fixed_owner_local_operations(self):
         with tempfile.TemporaryDirectory() as directory:
             install = Installation(Path(directory))
@@ -102,7 +110,7 @@ assert "torch" not in sys.modules
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             start = None
             try:
-                wait_until(sock.is_socket)
+                self._wait_for_test_host_import(host)
                 self.assertEqual(sock.stat().st_mode & 0o777, 0o600)
                 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
                     peer.settimeout(3)
@@ -116,9 +124,8 @@ assert "torch" not in sys.modules
                 self.assertEqual(start["phase"], "Ready")
                 self.assertEqual(self._command("status", env)["pid"], start["pid"])
             finally:
-                stdout, stderr = host.communicate(timeout=10)
+                _, stderr = host.communicate(timeout=10)
             self.assertEqual(host.returncode, 0, stderr)
-            self.assertIn("imported", stdout)
             self.assertFalse(sock.exists())
             self.assertFalse(Path(f"/proc/{start['pid']}").exists())
 
@@ -134,7 +141,7 @@ assert "torch" not in sys.modules
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             start = None
             try:
-                wait_until((control / "control.sock").is_socket)
+                self._wait_for_test_host_import(host)
                 start = subprocess.Popen([sys.executable, "-B", "-m", "basalt_bridge.testing", "send", "start"],
                                          cwd=ROOT, env=env, text=True,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)

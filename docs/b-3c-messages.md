@@ -1,6 +1,6 @@
 # B-3C 会話履歴と Gentoo 受入
 
-B-3B-R01 の承認 HEAD は `3c717cd7958dc1d88d62b9060cd98788892c099b`。B-3C-R01 は再レビューで PASS、B-3C は工程承認済み。Gentoo 統合受入の試験対象は `56f3d0433384285da8c44d6de4d5d8a27847c104`。[ドラフト PR](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
+B-3B-R01 の承認 HEAD は `3c717cd7958dc1d88d62b9060cd98788892c099b`。B-3C-R01 は再レビューで PASS、B-3C は工程承認済み。Gentoo 統合受入の試験対象は `56f3d0433384285da8c44d6de4d5d8a27847c104`。[PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4)
 
 ## 会話を組み立てる
 

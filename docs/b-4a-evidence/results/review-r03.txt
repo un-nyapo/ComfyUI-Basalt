@@ -1,0 +1,14 @@
+test_b11_unverified_release_suppresses_output_and_latches (tests.test_generate.ManagedGenerateTests.test_b11_unverified_release_suppresses_output_and_latches) ... managed Unknown generation=1 pid=None port=None stop: Managed GPU release is unverified. Verify GPU and retry stop.
+ok
+test_b12_public_stop_cancels_in_flight_without_resend (tests.test_generate.ManagedGenerateTests.test_b12_public_stop_cancels_in_flight_without_resend) ... Managed Auto could not verify HTTP recovery (cancelled).
+ok
+test_c12_stop_timeout_preserves_handle_if_kill_cannot_reap (tests.test_runtime.ManagedTests.test_c12_stop_timeout_preserves_handle_if_kill_cannot_reap) ... ok
+test_c13_start_cancelled_and_duplicate_stop_share_result (tests.test_runtime.ManagedTests.test_c13_start_cancelled_and_duplicate_stop_share_result) ... ok
+test_lost_supervisor_recovers_only_after_exit_and_late_callback_cannot_change_next_attempt (tests.test_supervisor.SupervisorTests.test_lost_supervisor_recovers_only_after_exit_and_late_callback_cannot_change_next_attempt) ... managed Unknown generation=1 pid=11788 port=36605 ownership: Managed supervisor connection was lost.
+ok
+test_single_child_does_not_resend_same_stop_signal (tests.test_supervisor.SupervisorTests.test_single_child_does_not_resend_same_stop_signal) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 6.412s
+
+OK

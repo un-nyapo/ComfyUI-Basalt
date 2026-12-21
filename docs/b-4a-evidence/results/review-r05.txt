@@ -1,0 +1,40 @@
+## R05 numeric admission fixture
+test_budget_must_cover_whole_candidate_and_protection_is_kept (__main__.IdleAdmission.test_budget_must_cover_whole_candidate_and_protection_is_kept) ... ok
+test_context_evidence_and_explained_variation (__main__.IdleAdmission.test_context_evidence_and_explained_variation) ... ok
+test_first_wake_keeps_cold_fallback_and_saved_state_requirements (__main__.IdleAdmission.test_first_wake_keeps_cold_fallback_and_saved_state_requirements) ... ok
+test_no_baseline_no_models (__main__.IdleAdmission.test_no_baseline_no_models) ... ok
+test_no_baseline_with_managed_model_uses_candidate_goal (__main__.IdleAdmission.test_no_baseline_with_managed_model_uses_candidate_goal) ... ok
+test_offload_then_first_idle_and_final_admission (__main__.IdleAdmission.test_offload_then_first_idle_and_final_admission) ... ok
+test_unknown_live_allocation_or_missing_observation_blocks_before_offload (__main__.IdleAdmission.test_unknown_live_allocation_or_missing_observation_blocks_before_offload) ... ok
+test_unused_allocator_can_clear_without_model_offload (__main__.IdleAdmission.test_unused_allocator_can_clear_without_model_offload) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.001s
+
+OK
+
+## R01 numeric regression
+test_auto_diagnostics_are_independent (__main__.ReviewScenarios.test_auto_diagnostics_are_independent) ... ok
+test_four_states (__main__.ReviewScenarios.test_four_states) ... ok
+test_full_eviction_budget_and_recheck (__main__.ReviewScenarios.test_full_eviction_budget_and_recheck) ... ok
+test_unknown_start_requires_native_guard_idle_and_telemetry (__main__.ReviewScenarios.test_unknown_start_requires_native_guard_idle_and_telemetry) ... ok
+test_wake_budgets_for_cold_fallback (__main__.ReviewScenarios.test_wake_budgets_for_cold_fallback) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.000s
+
+OK
+
+## ComfyUI 0.47.0 CPU source-path fixture
+device=None and ram_required do not evict models or pins PASS
+target-only managed model eviction; pin request not a RAM guarantee PASS
+only inactive cache entry removed; live tensor reference preserved PASS (7f20a415bf002e077efb04698fe8e49bf610a01c)
+Protected and unrelated live models preserved; optional allocator side effect modeled separately PASS
+R05: capacity plus candidate bound forces only the selected whole detach PASS (7f20a415bf002e077efb04698fe8e49bf610a01c)
+
+## ComfyUI 0.49.0 CPU source-path fixture
+device=None and ram_required do not evict models or pins PASS
+target-only managed model eviction; pin request not a RAM guarantee PASS
+only inactive cache entry removed; live tensor reference preserved PASS (48fda4d98b8af6057f294cc2e41f2d1750149455)
+Protected and unrelated live models preserved; optional allocator side effect modeled separately PASS
+R05: capacity plus candidate bound forces only the selected whole detach PASS (48fda4d98b8af6057f294cc2e41f2d1750149455)

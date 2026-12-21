@@ -15,14 +15,34 @@ from basalt_bridge.generation import chat_payload
 from basalt_bridge.integration.http import BasaltClient, ReadRoute, prepare_chat
 from basalt_bridge.integration.images import EncodedImage
 from basalt_bridge.integration.models import external_ids
+from basalt_bridge.integration.process import MANAGED_NATIVE_RAM_MIB, ProcessManager
 from basalt_bridge.runtime import Runtime
 from basalt_bridge.types import BasaltError, ErrorCode, Mode, ModelSpec, Phase
 from tools.b1_acceptance import linux
+
+from .support import Installation
 
 
 def run(root):
     with tempfile.TemporaryDirectory(prefix="basalt-upstream-") as directory:
         path = Path(directory)
+        install_path = path / "managed-plan"
+        install_path.mkdir()
+        installation = Installation(install_path)
+        plan = ProcessManager(installation.config()).prepare(installation.model)
+        settings = path / "settings.json"
+        settings.write_text(plan.config_json)
+        settings.chmod(0o600)
+        subprocess.run([
+            sys.executable, "-B", "-c",
+            "import sys; from serve.config import build_parser, model_settings; "
+            "from serve.engine.flags import flag_value; "
+            "parsed, = model_settings(build_parser(), ['--config', sys.argv[1], '--lazy']); "
+            "options, _, file_flags, cli_flags = parsed; "
+            "assert options.lazy and (options.min_free_vram_mib or 0) == 0; "
+            "assert flag_value(file_flags + cli_flags, '--ram-reserve-mib') == sys.argv[2]",
+            str(settings), str(MANAGED_NATIVE_RAM_MIB),
+        ], cwd=root, check=True, timeout=10)
         log = path / "mock.log"
         port = linux.loopback_candidate()
         model = ModelSpec("acceptance-mock", None, mode=Mode.EXTERNAL)

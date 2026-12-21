@@ -110,7 +110,7 @@ class ManagedVisionTests(unittest.TestCase):
         self.events = []
         self.memory = GPUStub(self.events)
         self.runtime = Runtime(self.install.config(), timing=replace(FAST, load=2, generate=3, park=1, settle=0.5),
-                               memory=lambda *args: self.memory)
+                               memory=lambda *args, **kwargs: self.memory)
         self.addCleanup(self.runtime.stop)
 
     def generate(self, model=None, images=_IMAGES):
@@ -132,7 +132,7 @@ class ManagedVisionTests(unittest.TestCase):
             "/v1/load", PostRoute.CHAT.value, "/sleep",
             "/wake", PostRoute.CHAT.value, "/sleep",
         ])
-        self.assertEqual(self.events[-1][0], "release")
+        self.assertEqual([event[0] for event in self.events[-2:]], ["release", "ram"])
 
     def test_off_and_wire_oversize_refuse_before_start_or_gpu(self):
         with self.assertRaisesRegex(BasaltError, "require Managed dynamic"):

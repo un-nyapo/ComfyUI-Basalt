@@ -7,8 +7,8 @@
 | B-0E | 正式資料、現行上流の確認、開発規約、B-1開始条件 | PRのChatGPT設計レビューとユーザー確認。 |
 | B-1 | 接続、能力・状態、サーバー自動起動と終了、所有権 | **正式受入済み。** Gentoo の G01〜G10 と GPU 不要の自動テスト・CI が成功。[正式受入記録](b-1-server-management.md#b-1-正式受入記録) |
 | B-2 | モデル探索・Loader・基本テキストGenerate・基本キャッシュ | **正式受入・統合済み。** Gentoo の累積 G01〜G14 が全件 PASS。共有 GPU は標準の直列実行で確認。[正式受入記録](b-2-acceptance-record.md) |
-| B-3 | Vision、一括画像入力、専用 Batch Generate、Messages | **正式受入済み。** Gentoo の G01〜G18 は18/18 PASS。PR #4 はドラフトで最終レビュー待ち。[B-3 の工程と設計ゲート](#b-3-の工程) |
-| B-4 | Autoメモリ管理の拡張、明示制御、ComfyUI実機連携 | MOSS Imageとの双方向切替を含むVRAM／RAMの受け渡しを実測。 |
+| B-3 | Vision、一括画像入力、専用 Batch Generate、Messages | **正式受入・統合済み。** Gentoo の G01〜G18 は18/18 PASS。PR #4 は main に反映済み。[B-3 の工程と設計ゲート](#b-3-の工程) |
+| B-4 | Autoメモリ管理の拡張、明示制御、ComfyUI実機連携 | B-4A で設計レビューへ。後続工程で MOSS Image との双方向切替を含む VRAM／RAM の受け渡しを実測。[B-4 の工程](#b-4-の工程) |
 | B-5 | 詳細Sampling／モデル設定、Thinking、統計、キャッシュ拡張 | 上流対応と明示設定の扱い、分離・計測、キャッシュを検証。 |
 | B-6 | 環境設定UI、Profile／モデル管理、エラー表示 | 設定手順と利用者が操作できる回復案を確認。 |
 | B-7 | 最終受入、README、サンプル、リリース準備 | 確認した対応環境と再現可能な手順を公開。 |
@@ -108,6 +108,22 @@ JSON 設定のエラー表示は受入ツールの今後の改善事項として
 | B-3B | 専用 Batch Generate、標準 list、バッチ単位のトランザクション。R01 再レビューを含め段階承認済み。[実装と確認](b-3b-batch.md) |
 | B-3C | Messages と両 Generate の統合、会話・画像履歴。R01 再レビュー PASS、工程承認済み。Gentoo 試験対象は `56f3d0433384285da8c44d6de4d5d8a27847c104`。[実装と受入手順](b-3c-messages.md) |
 | B-3 正式受入 | G15 の最終補足証跡を照合し、ユーザーが保留解除と Gentoo の18/18 PASS を承認。FAIL・保留0件。[正式受入記録](b-3-gentoo-record.md) |
-| B-3 統合と B-4 着手 | PR #4 はドラフトで最終レビュー待ち。B-3 の統合後に B-4 に進む。B-4 は明示的なメモリ制御と MOSS Image の双方向切替を扱う。 |
+| B-3 統合 | PR #4 は main の `464685e5e32bdc69645c8a42a82594a4858a3145` に統合済み。マージ後 main CI は7/7成功。[PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4) · [main CI](https://github.com/un-nyapo/ComfyUI-Basalt/actions/runs/50361016689) |
 
 旧案の Generate 内 Individual／Together 切替は、一括認識の Generate と独立認識の Batch Generate に改めた。同一入力の複数回答は、用途と専用ノードの責務が具体化するまで延期する。
+
+## B-4 の工程
+
+ComfyUI-Basalt は汎用の ComfyUI／Basalt 連携。MOSS Image は GPU／RAM を大きく消費する実機試験対象の一つであり、製品の方針には MOSS 固有のモデル名・ノード名・構成や固定閾値を導入しない。MOSS 単独の問題、一般の連携契約の不良、判定保留を受入で区別する。
+
+B-4A の D01〜D05・R01〜R05は設計承認済み。PR #5でB-4Cへ進み、初回入場の残課題はB-4正式受入に残す。ネイティブ計画は独立課題として保留し、通常Runtimeでは無効。Gentoo第1段階のBasalt 0.7.3／Gemma 4 12Bの3/3 PASSとNVML修正の実機確認は承認済み。第2段階は未実施・保留。[B-4C実装と受入](b-4c-implementation.md) · [B-4B実装](b-4b-implementation.md) · [第1段階の記録](b-4b-r01b-stage1-record.md) · [独立課題の検証記録](b-4b-r01b.md)
+
+| 工程 | 対象 |
+| --- | --- |
+| B-4A | 上流固定点の調査、CPU 技術検証、RAM／VRAM 仲介と明示制御の設計。ChatGPT レビューとユーザーの承認をゲートとする。 |
+| B-4B | Runtime 内部のメモリ方針・制御、RAM／VRAM 仲介と初回入場、所有回復の GPU 不要試験を実装。 |
+| B-4C | Memory Policy、Memory Control、標準型・list・キャッシュの結合。 |
+| B-4D | Gentoo の基礎試験と安全な切替の測定。[段階別の手順と採取](b-4d-gentoo.md)。 |
+| B-4E | MOSS Image との双方向切替と正式受入。 |
+
+[設計案、工程別受入条件、実装開始条件](b-4a-memory-design.md)

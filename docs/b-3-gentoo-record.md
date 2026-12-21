@@ -1,6 +1,6 @@
 # B-3 Gentoo 正式受入記録
 
-**B-3 は Gentoo 正式受入済み。G01〜G18 は18/18 PASS、FAIL・保留0件。** ユーザーは G15 の最終補足試験を確認し、保留解除と正式受入を承認した。受入対象は `56f3d0433384285da8c44d6de4d5d8a27847c104`。PR #4 の文書追コミット後もこの SHA が試験対象。PR はドラフトで最終レビューを待つ。[ドラフト PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4) · [項目別結果](b-3-gentoo-results.tsv) · [承認済み受入手順](https://github.com/un-nyapo/ComfyUI-Basalt/blob/56f3d0433384285da8c44d6de4d5d8a27847c104/docs/b-3-gentoo.md)
+**B-3 は Gentoo 正式受入済み。G01〜G18 は18/18 PASS、FAIL・保留0件。** ユーザーは G15 の最終補足試験を確認し、保留解除と正式受入を承認した。受入対象は `56f3d0433384285da8c44d6de4d5d8a27847c104`。PR #4 の文書追コミット後もこの SHA が試験対象。PR #4 は main の `464685e5e32bdc69645c8a42a82594a4858a3145` に統合済み。[PR #4](https://github.com/un-nyapo/ComfyUI-Basalt/pull/4) · [項目別結果](b-3-gentoo-results.tsv) · [承認済み受入手順](https://github.com/un-nyapo/ComfyUI-Basalt/blob/56f3d0433384285da8c44d6de4d5d8a27847c104/docs/b-3-gentoo.md)
 
 ## 受領証跡と確認範囲
 

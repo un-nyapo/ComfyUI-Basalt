@@ -33,10 +33,31 @@ from server import PromptServer
 
 
 class Memory:
+    def track_owner(self, pid):
+        pass
+
     def used(self, pid):
         return 0
 
-    def prepare(self, *, waking):
+    def prepare(self, *, waking, leader, deadline, check, admission=None):
+        pass
+
+    def confirm_admission(self, pid):
+        pass
+
+    def observe_load(self, pid):
+        pass
+
+    def finish_load(self, pid, *, waking):
+        pass
+
+    def remember_load(self):
+        pass
+
+    def remember_sleep(self, pid):
+        pass
+
+    def require_ram(self, leader=None):
         pass
 
     def can_sleep(self, pid):
@@ -49,7 +70,7 @@ class Memory:
 def install(data):
     node = nodes.NODE_CLASS_MAPPINGS["BasaltGenerate"]
     runtime = importlib.import_module(node.__module__.rsplit(".", 1)[0] + ".runtime").get_runtime()
-    runtime._memory_factory = lambda *args: Memory()
+    runtime._memory_factory = lambda *args, **kwargs: Memory()
     return data
 
 
@@ -181,7 +202,7 @@ def managed_unverified(directory, rows):
     memory.released = release
     row = rows["managed_release_unverified"] = {}
     runtime = engine.Runtime(install.config(), timing=replace(FAST, load=2, generate=3, settle=0.5),
-                             memory=lambda *_: memory)
+                             memory=lambda *_, **kwargs: memory)
     model = install.model
     try:
         with audit(directory / "managed_unverified.log", row):
