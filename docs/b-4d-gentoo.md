@@ -2,7 +2,7 @@
 
 コードと手順の再レビュー後、承認された PR #5 の SHA で開始する。対象は Ryzen 9 5950X、RTX 5070 Ti 16 GB、RAM 約64 GiB、swap なし、XFCE、ComfyUI 0.47.0／Frontend 1.61.13、Basalt 0.7.3。B-3 と同じ Qwen4-35B-A3B-Unbound NVFP4、Context 8192、KV int8、既存 Vision pack、既存の安全な SD1.5 構成を使う。各ケースで実効値を記録する。第1段階の単体プローブの受入記録はそのまま保持し、通常Runtimeのネイティブ計画は無効。[承認済み正式条件](b-4a-memory-design.md#6-受入条件) · [B-3の手順と設定](b-3-gentoo.md)
 
-**D1 G01の初回試行はFAIL。** 対象SHA `684a42e4b1923fc4fe44d2c7d05990456409fbeb` ではBasalt起動・Load前に `unknown_gpu_process` で拒否された。再試験は原因分析・修正案の承認と修正後のコードレビューを経て行う。[B-4D-R01の分析と再受入案](b-4d-r01-initial-admission.md)
+**D1 G01の初回試行はFAIL。** 対象SHA `684a42e4b1923fc4fe44d2c7d05990456409fbeb` ではBasalt起動・Load前に `unknown_gpu_process` で拒否された。再試験は原因分析・修正案の承認と修正後のコードレビューを経て行う。[B-4D-R01の分析と再受入案](b-4d-r01-initial-admission.md) · [A案の具体設計とCPU／Gentoo検証計画](b-4d-r01-conditional-cold-load.md)
 
 ## 1. B-3の環境を再利用する
 
