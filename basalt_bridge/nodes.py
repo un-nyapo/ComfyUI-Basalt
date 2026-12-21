@@ -196,12 +196,15 @@ class BasaltGenerate(io.ComfyNode):
         history = validate_history(messages)
         encoded = encode_images(images, interrupt, retained=history_images(history))
         history = payload["messages"] = compose(history, system_prompt, prompt, encoded)
-        text, reasoning, limited = runtime.generate(model, payload, refresh=refresh, interrupt=interrupt,
-                                                  memory_policy=model.memory_policy)
-        if limited:
-            _LOG.warning("Basalt reached the output or context token limit.")
-        interrupt()
-        return io.NodeOutput(text, reasoning, validate_history((*history, Message("assistant", text))))
+
+        def publish(answer):
+            text, reasoning, limited = answer
+            if limited:
+                _LOG.warning("Basalt reached the output or context token limit.")
+            return io.NodeOutput(text, reasoning, validate_history((*history, Message("assistant", text))))
+
+        return runtime.generate(model, payload, refresh=refresh, interrupt=interrupt,
+                                memory_policy=model.memory_policy, publish=publish)
 
 
 class BasaltBatchGenerate(io.ComfyNode):
@@ -226,18 +229,20 @@ class BasaltBatchGenerate(io.ComfyNode):
         history = compose(messages, system_prompt, prompt, new_user=True)
         encoded = encode_batch(images, interrupt, retained=history_images(history))
         payload["messages"] = history
-        answers = runtime.generate_batch(model, payload, refresh=refresh, interrupt=interrupt, images=encoded,
-                                         memory_policy=model.memory_policy)
-        text, reasoning, messages = [], [], []
-        for image, (reply, thought, limited) in zip(encoded, answers, strict=True):
-            if limited:
-                _LOG.warning("Basalt reached the output or context token limit.")
-            text.append(reply)
-            reasoning.append(thought)
-            sent = with_images(history, (image,))
-            messages.append(validate_history((*sent, Message("assistant", reply))))
-        interrupt()
-        return io.NodeOutput(text, reasoning, messages)
+
+        def publish(answers):
+            text, reasoning, histories = [], [], []
+            for image, (reply, thought, limited) in zip(encoded, answers, strict=True):
+                if limited:
+                    _LOG.warning("Basalt reached the output or context token limit.")
+                text.append(reply)
+                reasoning.append(thought)
+                sent = with_images(history, (image,))
+                histories.append(validate_history((*sent, Message("assistant", reply))))
+            return io.NodeOutput(text, reasoning, histories)
+
+        return runtime.generate_batch(model, payload, refresh=refresh, interrupt=interrupt, images=encoded,
+                                      memory_policy=model.memory_policy, publish=publish)
 
 
 class BasaltMemoryControl(io.ComfyNode):

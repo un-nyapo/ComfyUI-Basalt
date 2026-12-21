@@ -114,6 +114,11 @@ class ControlSink:
         if self.kind == "IMAGE":
             assert [tuple(t.shape) for t in value] == [(2, 2, 3, 3), (1, 4, 1, 3)]
             assert [t[:, 0, 0, :].tolist() for t in value] == [[[1., 0., 0.], [0., 1., 0.]], [[0., 0., 1.]]]
+        elif label == ["interrupt"]:
+            from comfy.model_management import interrupt_current_processing, throw_exception_if_processing_interrupted
+
+            interrupt_current_processing(True)
+            throw_exception_if_processing_interrupted()
         elif label == ["fixture"]:
             expected = CONTROL_VALUES["text" if self.kind == "STRING" else "messages"]
             assert len(value) == len(expected) and all(current is original for current, original in zip(value, expected))
@@ -174,6 +179,23 @@ def install_adapter(data):
                 log.write(target.value + "\n")
             return runtime._cpu_original_control(target, **kwargs)
         runtime.memory_control = record_control
+        node_module = importlib.import_module(generator.__module__)
+        original_validate = node_module.validate_history
+        trigger = Path(runtime.config.basalt_root) / "publication_fault"
+
+        def validate_at_publication(history):
+            result = original_validate(history)
+            if result and result[-1].role == "assistant" and trigger.exists():
+                fault = trigger.read_text()
+                trigger.unlink()
+                if fault == "exception":
+                    raise ValueError("synthetic result formatting failure")
+                from comfy.model_management import interrupt_current_processing
+
+                interrupt_current_processing(True)
+            return result
+
+        node_module.validate_history = validate_at_publication
     return data
 
 PromptServer.instance.add_on_prompt_handler(install_adapter)

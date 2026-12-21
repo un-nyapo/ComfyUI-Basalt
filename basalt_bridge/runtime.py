@@ -409,17 +409,24 @@ class Runtime:
         return BasaltClient(f"http://{LOOPBACK}:{child.port}", child.key, self._timing.http,
                             verify_peer=child.verify_listener, verify_connection=getattr(child, "verify_connection", None))
 
-    def generate(self, model, payload, *, refresh, interrupt, images=(), memory_policy=MemoryPolicy.AUTO):
-        return self._generate_transaction(model, payload, images, refresh, interrupt, memory_policy)[0]
+    def generate(self, model, payload, *, refresh, interrupt, images=(), memory_policy=MemoryPolicy.AUTO,
+                 publish=None):
+        def finish(answers):
+            answer = answers[0]
+            return answer if publish is None else publish(answer)
 
-    def generate_batch(self, model, payload, *, refresh, interrupt, images, memory_policy=MemoryPolicy.AUTO):
+        return self._generate_transaction(model, payload, images, refresh, interrupt, memory_policy, finish)
+
+    def generate_batch(self, model, payload, *, refresh, interrupt, images, memory_policy=MemoryPolicy.AUTO,
+                       publish=None):
         """Run one independent Chat per image and return all replies together."""
         if not 1 <= len(images) <= MAX_IMAGES:
             raise BasaltError(ErrorCode.CONFIG, "Batch Generate requires between 1 and 16 images.")
         seed = payload.get("seed")
         if type(seed) is not int or not 0 <= seed <= MAX_SEED:
             raise BasaltError(ErrorCode.CONFIG, "seed must be an integer from 0 to 4294967295.")
-        return self._generate_transaction(model, payload, images, refresh, interrupt, memory_policy, batch=True)
+        return self._generate_transaction(model, payload, images, refresh, interrupt, memory_policy, publish,
+                                          batch=True)
 
     @contextmanager
     def _transaction(self, interrupt, epoch, *, recover=False):
@@ -464,7 +471,7 @@ class Runtime:
         if self._operation is not operation or self._stopping is not None or epoch != self._stop_epoch:
             raise self._cancelled()
 
-    def _generate_transaction(self, model, payload, images, refresh, interrupt, policy, *, batch=False):
+    def _generate_transaction(self, model, payload, images, refresh, interrupt, policy, publish, *, batch=False):
         """Serialize each transaction through the final cancellation and GPU checks."""
         try:
             policy = MemoryPolicy(policy)
@@ -497,21 +504,14 @@ class Runtime:
                             for frame_payload, frame_images in frames)
             else:
                 requests = (request,)
-            if self.config.mode is Mode.EXTERNAL:
-                return self._external_generate(model, requests, operation, greedy=greedy)
-            answers = self._managed_generate(model, requests, operation, refresh, vision=vision, greedy=greedy,
-                                             policy=policy)
-            try:
-                with self._lock:
-                    self._check_publication(operation, epoch)
-                    return answers
-            except BaseException:
-                if policy is MemoryPolicy.KEEP:
-                    try:
-                        self._recover_owned()
-                    except BasaltError as recovery:
-                        _LOG.warning("Managed Keep publication was cancelled; recovery failed (%s).", recovery.code.value)
-                raise
+            if self.config.mode is Mode.MANAGED:
+                return self._managed_generate(model, requests, operation, refresh, vision=vision, greedy=greedy,
+                                              policy=policy, epoch=epoch, publish=publish)
+            answers = self._external_generate(model, requests, operation, greedy=greedy)
+            output = publish(answers) if publish is not None else answers
+            with self._lock:
+                self._check_publication(operation, epoch)
+                return output
 
     def _external_generate(self, model, requests, operation, *, greedy):
         client = BasaltClient(self.config.external_url, self.config.external_key, self._timing.http)
@@ -598,7 +598,7 @@ class Runtime:
         if not isinstance(fields, dict) or fields.get("type") != "number":
             raise BasaltError(ErrorCode.UNSUPPORTED, "Greedy requires Basalt chat support for both sampling temperatures.")
 
-    def _managed_generate(self, model, requests, operation, refresh, *, vision, greedy, policy):
+    def _managed_generate(self, model, requests, operation, refresh, *, vision, greedy, policy, epoch, publish):
         def check_live():
             operation.check()
             if not child.alive():
@@ -757,7 +757,6 @@ class Runtime:
                         raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed before result publication.")
             except BaseException as cleanup_error:
                 if failure is None:
-                    # Keep must never retain an unpublishable generation.
                     if policy is MemoryPolicy.KEEP and child is self._child:
                         self._return_gpu(client, child, generation, model.model_id, memory, require_ram=False)
                     raise
@@ -766,8 +765,20 @@ class Runtime:
                     raise BasaltError(ErrorCode.STOP, "Generate failed and Managed GPU release is unverified. Verify GPU and retry stop.") from failure
         if failure is not None:
             raise failure
-        memory.remember_load()
-        return answers
+        try:
+            # The caller builds its result while this operation still owns the queue.
+            output = publish(answers) if publish is not None else answers
+            memory.remember_load()
+            with self._lock:
+                self._check_publication(operation, epoch)
+                return output
+        except BaseException:
+            if policy is MemoryPolicy.KEEP and child is self._child and generation == self._generation:
+                try:
+                    self._return_gpu(client, child, generation, model.model_id, memory, require_ram=False)
+                except BasaltError as recovery:
+                    _LOG.warning("Managed Keep result publication failed; recovery failed (%s).", recovery.code.value)
+            raise
 
     def _new_memory(self, model, plan, deadline):
         return self._memory_factory(model.gpu, plan.environment, plan=plan, deadline=deadline,

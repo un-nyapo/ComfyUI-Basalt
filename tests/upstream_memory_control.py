@@ -21,12 +21,17 @@ def run_memory_control(call, installation):
     def routes():
         return [json.loads(row)[0] for row in (installation.root / "operations").read_text().splitlines()]
 
-    def submit(graph, *, targets=None, success=True):
+    def submit(graph, *, targets=None, success=True, failure=None):
         status, job = api.enqueue(call, graph, targets=targets)
         assert status == 200 and job, (status, graph)
         entry = api.history(call, job, time.monotonic() + 20)
         result = api.result(entry, targets=targets)
         assert result["success"] == success, result
+        if failure is not None:
+            event_name, node_id, message = failure
+            assert any(name == event_name and event.get("node_id") == node_id
+                       and message in event.get("exception_message", "")
+                       for name, event in entry["status"]["messages"]), entry["status"]
         return entry["outputs"], result["cached_nodes"]
 
     schema = call("/object_info/BasaltMemoryControl")[1]["BasaltMemoryControl"]
@@ -134,3 +139,78 @@ def run_memory_control(call, installation):
     assert len(submit(batch)[0]["3"]["rows"]) == 2
     assert routes()[before:] == ["/v1/load", api.CHAT, api.CHAT, "/v1/unload"]
     print("Memory policies, typed Control lists, partial execution and Batch memory release passed")
+
+    submit(stand_alone)
+    # Interrupt after all Chat replies, during history construction for each real node.
+    # The next Runtime interrupt check must suppress the whole result under the same operation.
+    one = deepcopy(keep)
+    one["2"]["inputs"]["seed"] = 621
+    batch["1"]["inputs"]["memory_policy"] = "Keep"
+    fault_trigger = installation.root / "publication_fault"
+    for graph, chats in ((one, 1), (batch, 2)):
+        for fault, event, message in (
+            ("interrupt", "execution_interrupted", ""), ("exception", "execution_error", "synthetic result formatting failure")
+        ):
+            graph["2"]["inputs"]["seed"] += 1
+            fault_trigger.write_text(fault)
+            starts = len(installation.starts())
+            before = len(routes())
+            try:
+                output, cached = submit(graph, success=False, failure=(event, "2", message))
+                assert not fault_trigger.exists() and not output and "2" not in cached
+                # The same child sleeps after the failure. No automatic Chat replay or process replacement.
+                assert routes()[before:] == ["/v1/load", *([api.CHAT] * chats), "/sleep"]
+                before = len(routes())
+                assert submit(graph)[0]
+                assert routes()[before:] == ["/wake", *([api.CHAT] * chats)]
+                assert len(installation.starts()) == starts + 1
+                # A separate downstream interruption sees a cached result and leaves Keep intact.
+                later = deepcopy(graph)
+                later["7"] = node("B4CpuStringSink", value=["2", 0], label="interrupt")
+                before = len(routes())
+                output, cached = submit(later, targets=["7"], success=False,
+                                        failure=("execution_interrupted", "7", ""))
+                assert "2" in cached and not output and routes()[before:] == []
+            finally:
+                fault_trigger.unlink(missing_ok=True)
+                submit(stand_alone)
+    print("Keep publication interrupt and exception recovery passed for Generate and Batch Generate")
+
+    sleep = deepcopy(stand_alone)
+    sleep["2"]["inputs"]["operation"] = "Sleep"
+    installation.behavior("b2_no_ram")
+    keep["2"]["inputs"]["seed"] = 641
+    submit(keep)
+    before = len(routes())
+    output, _ = submit(sleep, success=False, failure=(
+        "execution_error", "2", "Basalt refused Managed Sleep due to insufficient RAM. Separate GPU recovery succeeded."
+    ))
+    assert routes()[before:] == ["/sleep", "/v1/unload"] and not output
+    assert submit(sleep)[0]["3"]["received"] == [2]  # Now an unloaded no-op.
+    assert routes()[before:] == ["/sleep", "/v1/unload"]
+
+    submit(stand_alone)
+    installation.behavior("b2_ready")
+    keep["2"]["inputs"]["seed"] = 642
+    submit(keep)
+    before = len(routes())
+    assert "2" in submit(keep)[1] and routes()[before:] == []
+    hold = installation.root / "hold_gpu_return"
+    hold.touch()
+    try:
+        output, _ = submit(sleep, success=False, failure=(
+            "execution_error", "2", "Managed sleep failed; GPU recovery is unverified."
+        ))
+        assert not output and routes()[before:] == ["/sleep", "/v1/unload"]
+        before = len(routes())
+        output, cached = submit(keep, success=False, failure=(
+            "execution_error", "2", "Previous Managed GPU release is unverified."
+        ))
+        assert not output and "2" not in cached and routes()[before:] == []
+    finally:
+        hold.unlink()
+        submit(stand_alone)
+    assert submit(keep)[0]
+    assert routes()[before:] == ["/v1/load", api.CHAT]
+    submit(stand_alone)
+    print("Memory Control failed Sleep, separate recovery, downstream suppression and GPU fault cache restriction passed")
