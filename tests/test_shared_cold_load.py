@@ -17,7 +17,7 @@ from basalt_bridge.integration import memory
 from basalt_bridge.integration.cold_admission import SharedColdLoad, VRAM_FLOOR, available_for
 from basalt_bridge.integration.http import HTTPPolicy, PostRoute
 from basalt_bridge.integration.memory_observation import GPURow, GPUUsage, RAM
-from basalt_bridge.integration.observation_gate import observation_scope, observe_read
+from basalt_bridge.integration.observation_gate import observation_scope, observation_window, observe_read
 from basalt_bridge.runtime import Runtime
 from basalt_bridge.types import BasaltError, ErrorCode
 
@@ -455,3 +455,15 @@ class SharedAccountingTests(unittest.TestCase):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.005)
+
+    def test_operation_deadline_is_distinct_from_observation_timeout(self):
+        called = Mock()
+        with observation_scope(time.monotonic() + 1, timeout=0):
+            with observation_window(), self.assertRaises(BasaltError) as error:
+                observe_read(called)
+        self.assertIs(error.exception.code, ErrorCode.OBSERVATION)
+        with observation_scope(time.monotonic() - 1, timeout=2):
+            with observation_window(), self.assertRaises(BasaltError) as error:
+                observe_read(called)
+        self.assertIs(error.exception.code, ErrorCode.DEADLINE)
+        called.assert_not_called()
