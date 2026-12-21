@@ -24,6 +24,8 @@ B-1 のサーバー管理・終了回収は正式受入済みです。2026-12-16
 
 ComfyUI の `custom_nodes` にこのリポジトリを配置し、B-1 と同じ保護された [サーバー設定](docs/b-1-server-management.md#実装と設定) を用意します。Managed では `models/basalt` または `extra_model_paths.yaml` の `basalt` ルートに既存の `.basalt` を置きます。Loader でモデルを選び、Generate の `model` に接続し、`prompt` と必要に応じて `system_prompt` を設定します。本文は `text`、構造化された思考は `reasoning` から取得します。[サンプルワークフロー](examples/b-2-text-workflow.json)
 
+Managedの既定メモリ方針は `Auto`。そのまま Loader と Generate で利用できます。モデルを維持したいときは Loader の `memory_policy` で `Keep` を選び、共有GPUを使う後続処理前に `Basalt Memory Control` で解放するよう配線できます。B-4CはドラフトPR #5で実装・検証中です。[メモリ方針と明示制御](docs/b-4c-implementation.md)
+
 ## 開発資料
 
 - [基本設計・機能仕様](docs/design.md)

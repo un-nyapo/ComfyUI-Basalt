@@ -95,6 +95,7 @@ class ModelSpec:
     profile_digest: str | None = field(default=None, repr=False)
     profile_identity: tuple[str, tuple[int, int, int, int, int]] | None = field(default=None, repr=False)
     vision: str = "auto"
+    memory_policy: MemoryPolicy = MemoryPolicy.AUTO
 
 
 @dataclass(frozen=True)

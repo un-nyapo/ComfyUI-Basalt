@@ -65,6 +65,18 @@ def _exercise(upstream, directory, url, requests):
             rows = submit(graph, True)
             assert [row[0] for row in rows] == expected, rows
         assert sum(method == "POST" for method, _, _ in requests) == 5
+        loader = call("/object_info/BasaltModelLoader")[1]["BasaltModelLoader"]
+        assert all("memory_policy" not in group for group in loader["input"].values())
+        graph["1"]["inputs"]["memory_policy"] = "Auto"
+        assert [row[0] for row in submit(graph, True)] == ["reply 6", "reply 7"]
+        for policy in ("Keep", "Sleep", "Unload"):
+            graph["1"]["inputs"]["memory_policy"] = policy
+            assert submit(graph, False) is None
+        control = {"1": {"class_type": "B4CpuControlSource", "inputs": {"variant": "text"}},
+                   "2": {"class_type": "BasaltMemoryControl", "inputs": {"value": ["1", 0], "operation": "Shutdown"}},
+                   "3": {"class_type": "B4CpuStringSink", "inputs": {"value": ["2", 0], "label": "fixture"}}}
+        assert submit(control, False) is None
+        assert [path for method, path, _ in requests if method == "POST"] == [api.CHAT] * 7
         print(f"External preflight refusal, no partial output, and repeat evaluation passed on {upstream}")
     except BaseException:
         print(log.read_text()[-12000:], file=sys.stderr)
