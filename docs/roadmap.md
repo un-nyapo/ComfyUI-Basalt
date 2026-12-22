@@ -109,8 +109,8 @@ JSON 設定のエラー表示は受入ツールの今後の改善事項として
 | B-3C | Messages と両 Generate の統合、会話・画像履歴。R01 再レビュー PASS、工程承認済み。Gentoo 試験対象は `56f3d0433384285da8c44d6de4d5d8a27847c104`。[実装と受入手順](b-3c-messages.md) |
 | B-3 正式受入 | G15 の最終補足証跡を照合し、ユーザーが保留解除と Gentoo の18/18 PASS を承認。FAIL・保留0件。[正式受入記録](b-3-gentoo-record.md) |
 | B-3 統合 | PR #4 を統合済み。B-4R は 464685e から開始。旧 B-4 は比較用に保存。 |
-| B-4R-1 | 既存 Auto の内部実装と GPU 不要試験。 |
-| B-4R-2 | Memory Policy と Memory Control、各方針・キャッシュ・実行順と旧ワークフローの検証。 |
+| B-4R-1 | Auto の再設計と退避候補の同一性保護。R01 を含む `d0ed26a` で承認済み。 |
+| B-4R-2 | [Memory Policy と Memory Control](b-4r.md) を実装。GPU 不要試験で各方針・キャッシュ・実行順と旧ワークフローを検証。レビュー待ち。 |
 | B-4R-3 | Gentoo で Firefox と通常の拡張を有効にし、Qwen4、Vision、Batch、Keep と明示解放、SD1.5 等との切替を検証。 |
 | B-4R-4 | 実測結果と制約をレビューし、受入後に統合。 |
 
