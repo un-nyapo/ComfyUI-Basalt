@@ -23,14 +23,14 @@ INTERVAL = 0.5
 SEEDS = {"G01": 11, "G02": 12}
 
 
-def graph(case, model, profile, prefix):
+def graph(case, model, profile, prefix, *, seed=None):
     # B-3 G02 is a Vision case. Only read its legacy G01, without creating images.
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
         b3_fixtures.make_graphs(path, model, profile, model, profile, "sample")
         nodes = json.loads((path / "G01.json").read_text())
     nodes["1"]["inputs"].update(context_length=8192, kv_cache="int8")
-    nodes["2"]["inputs"]["seed"] = SEEDS[case]
+    nodes["2"]["inputs"]["seed"] = SEEDS[case] if seed is None else seed
     for key in ("3", "4"):
         save = nodes[key]["inputs"]
         save["filename_prefix"] = save["filename_prefix"].replace("basalt-b3/G01", f"{prefix}/{case}")
@@ -97,7 +97,7 @@ def sample(host, log, tracked):
                 compute=None if gpu is None else [r for r in gpu if r["pid"].isdigit() and int(r["pid"]) in pids])
 
 
-def observe(args, host, log, output, report):
+def observe(args, host, log, output, report, *, validate_sample=None):
     tracked = {}
     report.update(sample_count=0, min_available_kib=None, min_free_mib={})
     done = threading.Event()
@@ -118,14 +118,22 @@ def observe(args, host, log, output, report):
         for gpu, value in row.get("free_mib", {}).items():
             minima[gpu] = min(minima.get(gpu, value), value)
         print(json.dumps(row), file=stream, flush=True)
+        if validate_sample and not validate_sample(row):
+            report["measurement_gap"] = True
 
     def monitor():
-        while not done.wait(INTERVAL):
-            collect()
+        try:
+            while not done.wait(INTERVAL):
+                collect()
+        except Exception:
+            report["measurement_gap"] = True
+            raise
 
     origin = time.monotonic()
     with (output / "samples.jsonl").open("x") as stream:
         collect()
+        if report.get("measurement_gap"):
+            raise SystemExit("HOLD: initial measurement unavailable")
         worker = threading.Thread(target=monitor)
         worker.start()
         try:
@@ -188,7 +196,7 @@ def review(before, after, data, snapshot, result):
             and any(r["port"] == after["port"] and int(pid) in r["owners"] for r in snapshot["listeners"]))
 
 
-def run(args):
+def begin(args, report):
     run = args.run.resolve(strict=True)
     bridge = b3.approved_checkout(args.expected_sha)
     plugin = run / "base/custom_nodes/ComfyUI-Basalt"
@@ -208,10 +216,19 @@ def run(args):
                     model=args.model, profile=args.profile, log_identity=list(log.identity))
     if not before or before["mode"] != "managed" or before["error"]:
         raise SystemExit("unverified log or Managed state")
-    previous = []
     environment = json.loads((run / "evidence/environment.json").read_text())
     if (environment["host"], environment["start_ticks"], environment["default_policy"]) != (*host.generation, "Auto"):
         raise SystemExit("host or policy changed since startup")
+    report.update(identity=identity, before=before, start=start, interval_after_sample_s=INTERVAL, reviewable=False)
+    return host, log, plugin, environment
+
+
+def run(args):
+    run = args.run.resolve(strict=True)
+    report = {}
+    host, log, plugin, environment = begin(args, report)
+    before, start, identity = report["before"], report["start"], report["identity"]
+    previous = []
     if args.case == "G01":
         if before["phase"] != "Stopped" or before["generation"] or log.records:
             raise SystemExit("G01 requires a fresh Managed host")
@@ -230,7 +247,6 @@ def run(args):
     args.api_graph = trial.private_json(run / f"{args.case}.json", graph(args.case, args.model, args.profile, run.name))
     args.output = output / "api.json"
     args.chats, args.seeds, args.image_counts, args.expect = 1, [str(SEEDS[args.case])], ["0"], "success"
-    report = dict(identity=identity, before=before, start=start, interval_after_sample_s=INTERVAL, reviewable=False)
     try:
         snapshot(args, output / "before.json", previous)
         try:
@@ -263,9 +279,9 @@ def run(args):
     return int(not report["reviewable"])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=SEEDS)
+def case_parser(description, cases):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("case", choices=cases)
     parser.add_argument("run", type=Path)
     parser.add_argument("--expected-sha", required=True)
     parser.add_argument("--host-pid", required=True, type=int)
@@ -273,8 +289,13 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--profile", required=True)
-    parser.add_argument("--confirm-g01", action="store_true", help="Operator verified G01 output, ownership and GPU release")
     parser.set_defaults(timeout=1800)
+    return parser
+
+
+def main():
+    parser = case_parser(__doc__, SEEDS)
+    parser.add_argument("--confirm-g01", action="store_true", help="Operator verified G01 output, ownership and GPU release")
     return run(parser.parse_args())
 
 

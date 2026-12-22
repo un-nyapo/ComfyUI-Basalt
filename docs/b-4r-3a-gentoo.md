@@ -1,6 +1,8 @@
 # B-4R-3A　Gentoo での Managed Auto 初回生成と再生成
 
-**[G01・G02 段階受入 PASS](b-4r-3a-gentoo-record.md)。** 以下は 3A 実施時の手順。 [R-2](b-4r.md) の承認 SHA は `99b9b2fe27a4cd6a50b871cf2a2133f431a78ef4`。試験対象には、この手順を含む [ドラフト PR #6](https://github.com/un-nyapo/ComfyUI-Basalt/pull/6) の準備完了報告にある公開 SHA を固定する。旧 PR #5 は使用しない。実行・目視はユーザーが行う。
+**[G01・G02 段階受入 PASS](b-4r-3a-gentoo-record.md)。** 3A 実施時の原本は受入記録から参照できる。この版は [3B](b-4r-3b-gentoo.md) と起動・確認・終了手順を共用する。3B の対象固定と投入は 3B 手順に従う。
+
+[R-2](b-4r.md) の承認 SHA は `99b9b2fe27a4cd6a50b871cf2a2133f431a78ef4`。試験対象には、この手順を含む [ドラフト PR #6](https://github.com/un-nyapo/ComfyUI-Basalt/pull/6) の準備完了報告にある公開 SHA を固定する。旧 PR #5 は使用しない。実行・目視はユーザーが行う。
 
 [前回の記録](b-3-gentoo-record.md) の ComfyUI 0.47.0、Basalt 0.7.3 は参考値。想定は Gentoo／XFCE、5950X、RTX 5070 Ti 16 GB、RAM 64 GiB、Swap なし、Qwen4-35B-A3B-Unbound NVFP4、Context 8192、KV int8、Vision off。実測値を別途残す。Firefox、Steam、外部 Graphics はそのまま。他の高負荷 GPU 処理や別ジョブは並行しない。
 
@@ -12,6 +14,7 @@
 
 ```bash
 umask 077
+STAGE=b4r3a
 R2=99b9b2fe27a4cd6a50b871cf2a2133f431a78ef4
 b4r_check_source() {
   read -erp '既存 ComfyUI-Basalt の絶対パス > ' SOURCE || return 1
@@ -57,6 +60,8 @@ nvidia-smi
 
 `$COMFY/extra_model_paths.yaml` は自動読込。追加指定だけを `EXTRA` に入れる。全設定の `custom_nodes` 追加ルートにも別名・旧版 Bridge がないか、同名モデル・Profile の探索優先順と Profile 内のモデル参照先も確認する。重複時は試験用の追加パス設定で旧 Bridge のみ除外し、通常のモデルパスと拡張を維持できるまで起動しない。空きポート、通常のメモリ余裕、対象モデルの配布版を確認する。個人パスを含む端末表示は手元だけに保つ。
 
+<a id="trial-setup"></a>
+
 ## STEP 1　試験環境準備
 
 既存の [Managed 設定](b-1-server-management.md) を読み取る。`basalt_root` と専用 `basalt_python`、`stop_on_exit=true` を確認する。設定がなければ [B-3 の managed.json 作成例](b-3-gentoo.md#2-起動と実行) だけを新しい専用パスに適用し `CONFIG` を合わせる。起動は以下の STEP 2 を使う。
@@ -64,7 +69,9 @@ nvidia-smi
 ```bash
 b4r_prepare() {
   [[ -x $PY && -f $PACK && -d $BASE/custom_nodes && -d $MODELS && -d $OUTPUT ]] || return 1
-  RUN=$(mktemp -d /tmp/b4r3a-XXXXXXXX) || return 1
+  local stage=${1:-b4r3a}
+  [[ $stage = b4r3a || $stage = b4r3b ]] || return 1
+  RUN=$(mktemp -d "/tmp/$stage-XXXXXXXX") || return 1
   echo "$RUN"
   if [[ $(git -C "$BRIDGE" rev-parse HEAD) != "$TARGET" ]] ||
      [[ -n $(git -C "$BRIDGE" status --porcelain --untracked-files=all) ]]; then
@@ -103,7 +110,7 @@ PY
   readlink -f "$NODES/ComfyUI-Basalt"
   git status --short --branch
 }
-b4r_prepare
+b4r_prepare "${STAGE:-b4r3a}"
 ```
 
 `$RUN` は短いソケット名を確保する試行専用領域。通常のカスタムノードはリンクし、Bridge だけを対象の実体に限定した。元のモデル、Profile、出力先を利用する。試験用 base の user／temp は分離する。Manager での更新や自動導入が保留中なら事前に確認し、試験中は変更しない。再起動前に必要な証跡を退避する。
@@ -133,7 +140,7 @@ b4r_start
 
 ```bash
 grep -E 'ComfyUI version|frontend version|ComfyUI-Basalt|IMPORT FAILED|test control|To see the GUI' "$LOG"
-"$PY" -B - "$HOST" "$PORT" "$PACK" "$E" <<'PY'
+"$PY" -B - "$HOST" "$PORT" "$PACK" "$E" "$MODEL" "$PROFILE" <<'PY'
 import re, sys
 from pathlib import Path
 from tools.b1_acceptance import evidence, linux, trial
@@ -148,7 +155,17 @@ state = status(host)
 if not state or state["mode"] != "managed" or state["phase"] != "Stopped" or state["generation"] != 0:
     raise SystemExit("expected fresh Managed Runtime")
 loader = api.call(port, "/object_info/BasaltModelLoader")[1]["BasaltModelLoader"]
-policy = loader["input"]["optional"]["memory_policy"][1]["default"]
+required = loader["input"]["required"]
+optional = loader["input"]["optional"]
+for key, choice in zip(("model", "profile"), sys.argv[5:7], strict=True):
+    spec = required[key]
+    choices = spec[0] if isinstance(spec[0], list) else spec[1]["options"]
+    print(key, choices)
+    if choice not in choices:
+        raise SystemExit("check the basalt root and Loader choices")
+if not {"context_length", "kv_cache"} <= required.keys() or not {"vision", "memory_policy"} <= optional.keys():
+    raise SystemExit("wrong Managed Loader schema")
+policy = optional["memory_policy"][1]["default"]
 if policy != "Auto":
     raise SystemExit("wrong default")
 root = Path(load_server_config().basalt_root)
@@ -182,6 +199,8 @@ b4r_case G01
 ```
 
 1回だけ投入する。失敗・タイムアウトでも重ねて実行しない。`manual review required` は次の照合が必要という意味。`HOLD` や非ゼロ終了なら G02 を実行しない。
+
+<a id="trial-review"></a>
 
 ## STEP 4　G01 結果・GPU 返却確認
 
@@ -243,6 +262,8 @@ b4r_inspect G02
 ```
 
 STEP 4 の各項目を繰り返す。G01 の `after` と G02 の `before`、同一ホスト・起動時刻、POST 連番の連続性、上表に応じた世代・PID・待受を照合する。再起動時は旧所有者の `returned Stopped` と新世代末尾の返却を区別する。再利用時は G01 の `config` と `vision` を参照する。Bridge からの Wake または Load は必要な1回だけ。Basalt 内部の復元・再ロードを Bridge POST に加算しない。Generate 再実行、Chat 新規1回（Seed 12、画像0）、正常な本文と再返却を確認する。文章の違いは問わない。
+
+<a id="trial-stop"></a>
 
 ## STEP 7　証跡回収・安全な終了
 

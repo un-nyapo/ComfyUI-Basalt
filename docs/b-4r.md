@@ -47,6 +47,6 @@ Generate、Batch Generate、Control は結果整形、最終中断確認、所�
 
 ## 実機での確認状況
 
-[3A の Managed Auto 初回・再生成と終了回収](b-4r-3a-gentoo-record.md) はユーザー承認済みの段階受入 PASS。B-4R 全体の正式受入は未了。
+[3A の Managed Auto 初回・再生成と終了回収](b-4r-3a-gentoo-record.md) はユーザー承認済みの段階受入 PASS。[3B の明示 Policy と Auto](b-4r-3b-gentoo.md) は準備のみで実機未実施。B-4R 全体の正式受入は未了。
 
 最小空き RAM、空き VRAM、切替時間と概算誤差の記録は R-3。MOSS Image は任意とし、Swap なしで意図的な OOM を起こさない。履歴、全使用量の帰属、ネイティブ計画、後続グラフ解析を前提にしない。
