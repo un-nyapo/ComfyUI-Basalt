@@ -272,13 +272,21 @@ class ManagedMemory:
             _LOG.warning("Managed Auto could not reclaim inactive RAM cache. Rechecking available RAM.")
         check()
 
-    def _evict(self, entry, entries):
+    def _evict(self, entry, patcher_id):
+        # Size queries and the last interrupt check can run extension code.
+        # Never use a stale keep list or move a replacement patcher.
+        entries = self._inventory()
+        if not any(item is entry for item in entries) or not self._eligible(entry, entries):
+            return False
+        if id(entry.model) != patcher_id:
+            return False
         keep = [other for other in entries if other is not entry]
         try:
             # Upstream subtracts allocator-visible free memory from the goal.
             # Use its unload_all_models sentinel to avoid a partial detach.
             with self._management.torch.cuda.device(self._device):
                 self._management.free_memory(1e30, self._device, keep_loaded=keep)
+            return True
         except Exception:
             raise BasaltError(ErrorCode.INCONSISTENT, "ComfyUI model eviction failed. Check loaded models before retrying.") from None
 
@@ -291,6 +299,7 @@ class ManagedMemory:
         # reference to a patcher here would prevent cache reclamation.
         recovery_goal = 0
         for entry in candidates:
+            patcher_id = id(entry.model)
             for attempt in range(2):
                 check()
                 entries = self._inventory()
@@ -310,7 +319,8 @@ class ManagedMemory:
                     continue
 
                 check()
-                self._evict(entry, entries)
+                if not self._evict(entry, patcher_id):
+                    break
                 ram = _ram()
                 card = self._card()
                 _LOG.info("Managed Auto eviction estimated_bytes=%d ram_available_bytes=%d vram_free_mib=%d",

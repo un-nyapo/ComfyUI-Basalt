@@ -565,7 +565,7 @@ def run_vision_fixtures(comfy, cases, directory, port, log, host_pid):
     print("Gentoo fixture graphs, image ordering, seeds and sanitized evidence passed on CPU")
 
 
-def real_interrupt_exception(comfy):
+def real_comfy_contracts(comfy):
     snippet = """
 import sys
 import unittest
@@ -574,12 +574,13 @@ sys.argv = ["ComfyUI", "--cpu"]
 from comfy import options
 options.enable_args_parsing()
 from comfy.model_management import InterruptProcessingException
-from tests import test_external_recheck as checks
+from tests import test_external_recheck as checks, upstream_memory
 
 checks.InterruptProcessingException = InterruptProcessingException
 suite = unittest.TestSuite([checks.ExternalRecheckTests(
     "test_r01_interrupt_keeps_exception_identity_and_aggregate_idle_is_unknown"
 )])
+suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(upstream_memory))
 raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
 """
     subprocess.run([sys.executable, "-B", "-c", snippet, str(ROOT)], cwd=comfy, check=True, timeout=60)
@@ -640,7 +641,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="basalt-upstream-cpu-") as temporary:
         comfy = args.comfy.resolve()
         run(comfy, Path(temporary), args.chromium)
-        real_interrupt_exception(comfy)
+        real_comfy_contracts(comfy)
         supplements = Path(temporary) / "supplements"
         supplements.mkdir()
         run_supplements(comfy, supplements)

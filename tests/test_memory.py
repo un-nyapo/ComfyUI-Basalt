@@ -165,6 +165,31 @@ class PrepareTests(unittest.TestCase):
         self.release.assert_called_once()
         self.mm.free_memory.assert_not_called()
 
+    def test_last_check_cannot_leave_new_models_unprotected(self):
+        entry, newcomer = Entry(), Entry()
+        self.entries.append(entry)
+
+        def check():
+            if entry.model_loaded_memory.called and newcomer not in self.entries:
+                self.entries.append(newcomer)
+
+        self.prepare(check=check)
+        self.mm.free_memory.assert_called_once()
+        self.assertEqual(self.mm.free_memory.call_args.kwargs["keep_loaded"], [newcomer])
+
+    def test_recovery_replacing_patcher_in_same_wrapper_skips_it(self):
+        entry, replacement = Entry(), Entry()
+        self.entries.append(entry)
+        self.ram = replace(self.ram, available=MARGIN)
+
+        def recover(*args, **kwargs):
+            self.ram = replace(self.ram, available=32 * GIB)
+            entry.model = replacement.model
+
+        self.release.side_effect = recover
+        self.prepare()
+        self.mm.free_memory.assert_not_called()
+
     def test_insufficient_measured_ram_skips_to_smaller_no_progress_once(self):
         self.ram = replace(self.ram, available=MARGIN + 2 * GIB)
         large = [Entry(12 * GIB, 40 * GIB) for _ in range(2)]
@@ -214,8 +239,10 @@ class PrepareTests(unittest.TestCase):
 
     def test_r02_post_eviction_ram_shortfall_refuses_wake(self):
         self.entries.append(Entry())
+
         def consume(*args, **kwargs):
             self.ram = replace(self.ram, available=MARGIN - 1)
+
         self.mm.free_memory.side_effect = consume
         with self.assertRaisesRegex(BasaltError, "insufficient RAM after GPU preparation"):
             self.prepare(waking=True)
