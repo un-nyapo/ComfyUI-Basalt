@@ -6,14 +6,14 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 from basalt_bridge.config import ServerConfig
 from basalt_bridge.generation import chat_payload, chat_result
 from basalt_bridge.integration.http import BasaltClient, PostRoute
 from basalt_bridge.integration.memory import GPU, _physical_gpu
-from basalt_bridge.runtime import Runtime
-from basalt_bridge.types import BasaltError, ErrorCode, Mode, ModelSpec
+from basalt_bridge.runtime import Runtime, cache_available
+from basalt_bridge.types import BasaltError, ErrorCode, MemoryControl, MemoryPolicy, Mode, ModelPhase, ModelSpec
 
 from .fake_basalt import sample_response
 from .support import FAST, Installation, http_server
@@ -83,6 +83,29 @@ class GenerateInputs(unittest.TestCase):
                 BasaltClient(url, "configured-secret").post(PostRoute.SLEEP, {}, time.monotonic() + 1)
             self.assertEqual([path for method, path, _ in requests if method == "POST"], [PostRoute.CHAT.value])
 
+    def test_external_explicit_policies_and_operations(self):
+        def reply(path, key):
+            if path == PostRoute.CHAT.value:
+                return 200, {"object": "chat.completion", "id": "explicit-auto", "model": "sample",
+                             "choices": [{"index": 0, "message": {"role": "assistant", "content": "text"},
+                                          "finish_reason": "stop"}]}, {}
+            return (*sample_response(path, "sample"), {})
+
+        with http_server(reply) as (port, requests):
+            runtime = Runtime(ServerConfig(mode=Mode.EXTERNAL, external_url=f"http://127.0.0.1:{port}"),
+                              timing=FAST, processes=object(), memory=None)
+            payload = self.payload()
+            for policy in (MemoryPolicy.KEEP, MemoryPolicy.SLEEP, MemoryPolicy.UNLOAD):
+                with self.assertRaisesRegex(BasaltError, "External"):
+                    runtime.generate(dataclasses.replace(self.model, memory_policy=policy), payload,
+                                     refresh=None, interrupt=lambda: None)
+            for action in MemoryControl:
+                with self.assertRaisesRegex(BasaltError, "External"):
+                    runtime.memory_control(action)
+            self.assertEqual(requests, [])
+            self.assertEqual(runtime.generate(self.model, payload, refresh=None, interrupt=lambda: None), ("text", "", False))
+            self.assertEqual([route for method, route, _ in requests if method == "POST"], [PostRoute.CHAT.value])
+
     def test_b05_gpu_mapping_uses_uuid_and_visibility(self):
         gpu0 = GPU(0, "gpu-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "0000:32:00.0", 16000, 10000)
         gpu1 = GPU(1, "gpu-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", "0000:4a:00.0", 16000, 10000)
@@ -131,10 +154,12 @@ class ManagedGenerateTests(unittest.TestCase):
         path = self.install.root / "operations"
         return [json.loads(line)[0] for line in path.read_text().splitlines()] if path.exists() else []
 
-    def generate(self, model=None, interrupt=lambda: None):
+    def generate(self, model=None, interrupt=lambda: None, policy=None, publish=None):
         model = model or self.install.model
+        if policy is not None:
+            model = dataclasses.replace(model, memory_policy=policy)
         payload = chat_payload(model, "", "prompt", 128, {"sampling_mode": "model_default"}, 0)
-        return self.runtime.generate(model, payload, refresh=lambda: model, interrupt=interrupt)
+        return self.runtime.generate(model, payload, refresh=lambda: model, interrupt=interrupt, publish=publish)
 
     def test_b06_sleep_before_output_same_config_wake(self):
         self.assertEqual(self.generate(), ("  <tag>本文 ", " thought ", False))
@@ -324,3 +349,232 @@ class ManagedGenerateTests(unittest.TestCase):
             self.assertEqual(len(self.install.starts()), 1)
         finally:
             self.memory.is_released = True
+
+    def test_keep_publication_yields_owned_cleanup_to_concurrent_stop(self):
+        publishing = threading.Event()
+        continue_publication = threading.Event()
+
+        def publish(answer):
+            publishing.set()
+            if not continue_publication.wait(5):
+                raise AssertionError("publication was not released")
+            return answer
+
+        with (patch.object(self.runtime._processes, "stop", wraps=self.runtime._processes.stop) as process_stop,
+              ThreadPoolExecutor(max_workers=2) as pool):
+            pending = pool.submit(self.generate, policy=MemoryPolicy.KEEP, publish=publish)
+            self.assertTrue(publishing.wait(5))
+            try:
+                stopping = pool.submit(self.runtime.stop)
+                wait_until(lambda: self.runtime._stopping is not None)
+                self.assertFalse(stopping.done())
+                self.assertEqual(process_stop.call_count, 0)
+            finally:
+                continue_publication.set()
+            with self.assertRaises(BasaltError) as context:
+                pending.result(timeout=5)
+            self.assertIs(context.exception.code, ErrorCode.CANCELLED)
+            self.assertIsNone(stopping.result(timeout=5).pid)
+            self.assertEqual(process_stop.call_count, 1)
+            self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions"])
+
+        self.assertTrue(self.generate(policy=MemoryPolicy.KEEP)[0])
+        self.assertEqual(len(self.install.starts()), 2)
+        self.assertFalse(self.runtime.status().external_sleep)
+
+    def test_explicit_unload_and_shutdown_do_not_check_floor(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        self.memory.can_sleep = Mock(side_effect=AssertionError("unexpected Sleep check"))
+        self.assertTrue(self.runtime.memory_control(MemoryControl.UNLOAD).changed)
+        self.assertFalse(self.runtime.memory_control(MemoryControl.UNLOAD).changed)
+        self.assertTrue(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+        self.assertFalse(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+        self.memory.can_sleep.assert_not_called()
+
+    def test_explicit_sleep_failure_distinct_from_recovery(self):
+        self.install.behavior("b2_no_ram")
+        self.generate(policy=MemoryPolicy.KEEP)
+        with self.assertRaisesRegex(BasaltError, "Separate GPU recovery succeeded"):
+            self.runtime.memory_control(MemoryControl.SLEEP)
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/sleep", "/v1/unload"])
+        self.assertIs(self.runtime.status().models[0].phase, ModelPhase.UNLOADED)
+
+    def test_shutdown_race_and_cache(self):
+        with patch("basalt_bridge.runtime._runtime", self.runtime):
+            self.assertFalse(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+            self.assertFalse(self.runtime.memory_control(MemoryControl.SLEEP).changed)
+            self.assertFalse(self.runtime.memory_control(MemoryControl.UNLOAD).changed)
+            self.assertEqual(self.install.starts(), [])
+            self.generate(policy=MemoryPolicy.KEEP)
+            self.assertTrue(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+            self.assertTrue(cache_available(self.runtime.config))
+
+            self.generate(policy=MemoryPolicy.KEEP)
+            invoked = threading.Event()
+            proceed = threading.Event()
+            release = self.runtime._processes.stop
+            calls = []
+
+            def blocked(child, *args):
+                calls.append(child)
+                invoked.set()
+                if not proceed.wait(5):
+                    raise AssertionError("shutdown gate was not released")
+                return release(child, *args)
+
+            with patch.object(self.runtime._processes, "stop", side_effect=blocked):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    explicit = pool.submit(self.runtime.memory_control, MemoryControl.SHUTDOWN)
+                    try:
+                        self.assertTrue(invoked.wait(3))
+                        external = pool.submit(self.runtime.stop)
+                        wait_until(lambda: self.runtime._stopping is not None)
+                    finally:
+                        proceed.set()
+                    with self.assertRaises(BasaltError) as failure:
+                        explicit.result(timeout=6)
+                    self.assertIs(failure.exception.code, ErrorCode.CANCELLED)
+                    self.assertIsNone(external.result(timeout=6).pid)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(cache_available(self.runtime.config))
+
+    def test_shutdown_cancel_and_unverified_recovery(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        pid = self.runtime.status().pid
+
+        def cancel():
+            raise BasaltError(ErrorCode.CANCELLED, "fixture interrupt")
+
+        with self.assertRaisesRegex(BasaltError, "fixture interrupt"):
+            self.runtime.memory_control(MemoryControl.SHUTDOWN, interrupt=cancel)
+        self.assertEqual(self.runtime.status().pid, pid)
+        self.memory.is_released = False
+        try:
+            with patch("basalt_bridge.runtime._runtime", self.runtime):
+                with self.assertRaises(BasaltError) as failure:
+                    self.runtime.memory_control(MemoryControl.SHUTDOWN)
+                self.assertIs(failure.exception.code, ErrorCode.STOP)
+                self.assertFalse(cache_available(self.runtime.config))
+        finally:
+            self.memory.is_released = True
+        self.assertTrue(self.runtime.memory_control(MemoryControl.SHUTDOWN).changed)
+
+    def test_four_policies_share_effective_plan(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        first = self.runtime.status().pid
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions"])
+        self.generate(policy=MemoryPolicy.SLEEP)
+        self.assertFalse(self.runtime.memory_control(MemoryControl.SLEEP).changed)
+        self.generate(policy=MemoryPolicy.UNLOAD)
+        self.assertIs(self.runtime.status().models[0].phase, ModelPhase.UNLOADED)
+        self.generate()
+        self.assertEqual(self.install.starts(), [str(first)])
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/v1/chat/completions", "/sleep",
+                                         "/wake", "/v1/chat/completions", "/v1/unload", "/v1/load",
+                                         "/v1/chat/completions", "/sleep"])
+
+    def test_keep_on_failure_still_recovers(self):
+        self.install.behavior("b2_wrong_model")
+        with self.assertRaises(BasaltError) as failure:
+            self.generate(policy=MemoryPolicy.KEEP)
+        self.assertIs(failure.exception.code, ErrorCode.RESPONSE)
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/sleep"])
+
+    def test_keep_reuse_and_switch_to_each_release_policy(self):
+        for policy, route in [(MemoryPolicy.AUTO, "/sleep"), (MemoryPolicy.SLEEP, "/sleep"),
+                              (MemoryPolicy.UNLOAD, "/v1/unload")]:
+            with self.subTest(policy=policy):
+                self.runtime.stop()
+                start = len(self.routes())
+                prepares = len(self.events)
+                keep = dataclasses.replace(self.install.model, memory_policy=MemoryPolicy.KEEP)
+                self.generate(keep)
+                pid = self.runtime.status().pid
+                self.generate(keep)
+                self.generate(dataclasses.replace(keep, memory_policy=policy))
+                self.assertEqual(self.runtime.status().pid, pid)
+                self.assertEqual(self.events[prepares:], [("prepare", False), ("release", pid)])
+                self.assertEqual(self.routes()[start:], ["/v1/load", *([PostRoute.CHAT.value] * 3), route])
+
+    def test_keep_plan_change_verifies_old_owner_before_preparing(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        pid = self.runtime.status().pid
+        self.generate(dataclasses.replace(self.install.model, max_context=4096), policy=MemoryPolicy.KEEP)
+        self.assertEqual(self.events, [("prepare", False), ("release", pid), ("prepare", False)])
+        self.assertNotEqual(self.runtime.status().pid, pid)
+
+    def test_explicit_release_refusal_never_publishes_recovery_as_success(self):
+        for policy, behavior, code, routes in (
+            (MemoryPolicy.SLEEP, "b2_no_ram", ErrorCode.RAM, ["/sleep", "/v1/unload"]),
+            (MemoryPolicy.UNLOAD, "b2_unload_busy", ErrorCode.CONFLICT, ["/v1/unload", "/sleep"]),
+            (MemoryPolicy.UNLOAD, "b2_stays_awake", ErrorCode.STOP, ["/v1/unload", "/sleep"]),
+        ):
+            with self.subTest(policy=policy, behavior=behavior):
+                self.runtime.stop()
+                self.install.behavior(behavior)
+                start = len(self.routes())
+                publish = Mock()
+                with self.assertRaisesRegex(BasaltError, "Separate GPU recovery succeeded") as error:
+                    self.generate(policy=policy, publish=publish)
+                self.assertIs(error.exception.code, code)
+                publish.assert_not_called()
+                self.assertEqual(self.routes()[start:], ["/v1/load", PostRoute.CHAT.value, *routes])
+                self.assertEqual(self.events[-1][0], "release")
+
+    def test_idle_timeout_before_explicit_release_recovers_only_own_generation(self):
+        observe = self.runtime._release_state
+        timeout = BasaltError(ErrorCode.DEADLINE, "busy")
+        with patch.object(self.runtime, "_release_state", wraps=observe, side_effect=[timeout, DEFAULT, DEFAULT]):
+            with self.assertRaisesRegex(BasaltError, "Separate GPU recovery succeeded"):
+                self.generate(policy=MemoryPolicy.SLEEP)
+        self.assertEqual(self.routes(), ["/v1/load", PostRoute.CHAT.value, "/v1/unload"])
+        self.generate(policy=MemoryPolicy.KEEP)
+        before = self.routes()
+        with patch.object(self.runtime, "_release_state", side_effect=timeout):
+            with self.assertRaisesRegex(BasaltError, "busy"):
+                self.runtime.memory_control(MemoryControl.SLEEP)
+        self.assertEqual(self.routes(), before)
+        self.assertIsNotNone(self.runtime.status().pid)
+
+    def test_explicit_sleep_lost_reply_reconciles_without_retry(self):
+        self.install.behavior("b2_sleep_lost")
+        self.generate(policy=MemoryPolicy.SLEEP)
+        self.assertTrue(self.runtime.status().external_sleep)
+        self.assertEqual(self.routes(), ["/v1/load", PostRoute.CHAT.value, "/sleep"])
+
+    def test_control_on_registered_child_uses_selected_gpu(self):
+        self.runtime.ensure_ready(self.install.model)
+        with patch.object(self.runtime, "_memory_factory", return_value=self.memory) as factory:
+            self.assertFalse(self.runtime.memory_control(MemoryControl.SLEEP).changed)
+        self.assertEqual(factory.call_args.args[0], self.install.model.gpu)
+        self.assertEqual(self.routes(), [])
+        self.assertEqual(self.events[-1][0], "release")
+
+    def test_keep_listener_loss_during_publication_stops_owned_child(self):
+        def publish(answer):
+            self.runtime._child.verify_listener = lambda: False
+            return answer
+
+        with self.assertRaises(BasaltError) as error:
+            self.generate(policy=MemoryPolicy.KEEP, publish=publish)
+        self.assertEqual(error.exception.code, ErrorCode.OWNERSHIP)
+        self.assertEqual(self.routes(), ["/v1/load", PostRoute.CHAT.value])
+        self.assertIsNone(self.runtime.status().pid)
+        self.assertEqual(self.events[-1][0], "release")
+
+    def test_control_interrupt_during_publication_withholds_passthrough(self):
+        self.generate(policy=MemoryPolicy.KEEP)
+        ready = threading.Event()
+
+        def interrupt():
+            if ready.is_set():
+                raise KeyboardInterrupt
+
+        def publish(result):
+            ready.set()
+            return "withheld"
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.runtime.memory_control(MemoryControl.SLEEP, interrupt=interrupt, publish=publish)
+        self.assertTrue(self.runtime.status().external_sleep)
+        self.assertEqual(self.events[-1][0], "release")

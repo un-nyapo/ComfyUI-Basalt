@@ -200,6 +200,8 @@ for _ in range(300):
                     return
                 return self.reply(200, {"status": "asleep"})
             if self.path == "/v1/unload":
+                if behavior == "b2_unload_busy":
+                    return self.reply(409, {"status": "busy"})
                 if behavior == "b2_stays_awake":
                     return self.reply(200, {"status": "unloaded"})
                 phase = "unloaded"

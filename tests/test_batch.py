@@ -14,7 +14,7 @@ from basalt_bridge.generation import MAX_SEED, chat_payload, chat_result
 from basalt_bridge.integration.http import PostRoute, prepare_chat
 from basalt_bridge.integration.images import EncodedImage
 from basalt_bridge.runtime import Runtime
-from basalt_bridge.types import BasaltError, ErrorCode, Mode, ModelSpec, Phase
+from basalt_bridge.types import BasaltError, ErrorCode, MemoryControl, MemoryPolicy, Mode, ModelSpec, Phase
 
 from .fake_basalt import sample_response
 from .support import FAST, Installation, http_server
@@ -58,10 +58,11 @@ class ManagedBatchTests(unittest.TestCase):
                                memory=lambda *args: self.memory)
         self.addCleanup(self.runtime.stop)
 
-    def batch(self, seed=MAX_SEED, images=IMAGES, interrupt=no_interrupt, refresh=None):
-        model = self.install.model
+    def batch(self, seed=MAX_SEED, images=IMAGES, interrupt=no_interrupt, refresh=None, policy=MemoryPolicy.AUTO, publish=None):
+        model = replace(self.install.model, memory_policy=policy)
         return self.runtime.generate_batch(model, payload_for(model, seed), images=images,
-                                           refresh=refresh or (lambda: model), interrupt=interrupt)
+                                           refresh=refresh or (lambda: model), interrupt=interrupt,
+                                           publish=publish)
 
     def records(self):
         path = self.install.root / "operations"
@@ -92,6 +93,39 @@ class ManagedBatchTests(unittest.TestCase):
         self.assertEqual(self.batch(7, IMAGES[:1]), [("frame 7", "thought 7", False)])
         self.assertEqual(self.routes()[5:], ["/wake", CHAT, "/sleep"])
         self.assertEqual(len(self.install.starts()), 1)
+
+    def test_each_policy_applies_once_to_the_complete_batch(self):
+        for policy, after in [(MemoryPolicy.KEEP, []), (MemoryPolicy.SLEEP, ["/sleep"]),
+                              (MemoryPolicy.UNLOAD, ["/v1/unload"]), (MemoryPolicy.AUTO, ["/sleep"])]:
+            with self.subTest(policy=policy):
+                self.runtime.stop()
+                start = len(self.routes())
+                self.assertEqual(len(self.batch(policy=policy)), 3)
+                self.assertEqual(self.routes()[start:], ["/v1/load", CHAT, CHAT, CHAT, *after])
+
+    def test_control_waits_for_keep_batch_publication(self):
+        publishing = threading.Event()
+        resume = threading.Event()
+        waiting = threading.Event()
+
+        def publish(answers):
+            publishing.set()
+            self.assertTrue(resume.wait(5))
+            return answers
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            batch = pool.submit(self.batch, policy=MemoryPolicy.KEEP, publish=publish)
+            self.assertTrue(publishing.wait(8))
+            control = pool.submit(self.runtime.memory_control, MemoryControl.UNLOAD, interrupt=waiting.set)
+            try:
+                self.assertTrue(waiting.wait(3))
+                self.assertFalse(control.done())
+                self.assertEqual(self.routes(), ["/v1/load", CHAT, CHAT, CHAT])
+            finally:
+                resume.set()
+            self.assertEqual(len(batch.result(timeout=5)), 3)
+            self.assertTrue(control.result(timeout=5).changed)
+        self.assertEqual(self.routes(), ["/v1/load", CHAT, CHAT, CHAT, "/v1/unload"])
 
     def test_second_frame_size_rejected_before_base64_process_or_gpu(self):
         large = EncodedImage(b"x" * 100, 1)
