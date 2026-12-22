@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import time
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ class ControlTests(unittest.TestCase):
         plugin = self.root / "base/custom_nodes/ComfyUI-Basalt"
         plugin.parent.mkdir(parents=True)
         plugin.symlink_to(ROOT)
+        (plugin.parent / "b4r3c_fixture.py").symlink_to(ROOT / "tools/b4r3c_fixture.py")
         self.log = self.root / "host.log"
         self.log.write_text(f"B3 acceptance Bridge SHA {SHA}\n  0.1 seconds: {plugin}\n")
         self.e = self.root / "evidence"
@@ -107,6 +109,8 @@ class ControlTests(unittest.TestCase):
             self.state = (dict(STOPPED, generation=gen) if phase == "Stopped" else
                           dict(active, models=[dict(phase=phase)], external_sleep=held))
         values = ["trial-" + case] if seed is None else ["private text"]
+        if self.fault == "different_cache":
+            values = ["different cached text"]
         if case == "G12":
             values = [f"{i}|private text" for i in range(3)]
         lines = []
@@ -207,6 +211,10 @@ class ControlTests(unittest.TestCase):
         first["6"]["inputs"]["label"] = "G10"
         self.assertEqual(first, control.graph("G10", "m", "p"))
 
+    def test_truncated_trace(self):
+        with self.assertRaises(SystemExit):
+            control.trace(self.log, 0, self.log.stat().st_size + 1)
+
     def test_gates_and_exclusive_files(self):
         with self.assertRaises(SystemExit):
             self.stage("G08b")
@@ -255,10 +263,12 @@ class ControlTests(unittest.TestCase):
         final.update(processes=[], listeners=[], compute_by_session=[])
         trial.private_json(self.e / "exit.json", final)
         control.verify_exit(self.e)
+        original = (self.e / "exit.json").read_text()
         final["previous_identities"].pop()
         (self.e / "exit.json").write_text(json.dumps(final))
         with self.assertRaises(SystemExit):
             control.verify_exit(self.e)
+        (self.e / "exit.json").write_text(original)
         (self.e / "exit-code.txt").write_text("143")
         (self.e / "notes.txt").write_text("local checks")
         share = control.prepare_share(self.root)
@@ -269,6 +279,19 @@ class ControlTests(unittest.TestCase):
             self.assertNotIn(private, contents)
         for case in control.CASES:
             self.assertEqual({p.name for p in (share / "evidence" / case).iterdir()}, set(control.FILES))
+
+        doc = (ROOT / "docs/b-4r-3c-gentoo.md").read_text()
+        blocks = [part.split("```")[0] for part in doc.split("```bash\n")[1:]]
+        for block in blocks:
+            subprocess.run(["bash", "-n"], input=block, text=True, check=True)
+        (share / "evidence" / "G13/extra.txt").write_text("never share")
+        subprocess.run(["bash", "-c", 'RUN=$1\n' + blocks[-1], "test", str(self.root)],
+                       check=True, stdout=subprocess.DEVNULL)
+        archive = self.root / (self.root.name + ".tar.gz")
+        with tarfile.open(archive) as stream:
+            self.assertCountEqual(stream.getnames(), [str(p.relative_to(share)) for p in files])
+        checksum = Path(str(archive) + ".sha256").read_text()
+        self.assertEqual(checksum.split()[0], hashlib.sha256(archive.read_bytes()).hexdigest())
 
 
 def rejected(case, fault):
@@ -281,7 +304,7 @@ def rejected(case, fault):
 
 for case, faults in (("G08a", ("host", "gpu", "skip")),
                      ("G09", ("early", "premature", "stale", "extra_post")),
-                     ("G10", ("uncached", "skip", "changed")),
+                     ("G10", ("uncached", "skip", "changed", "different_cache")),
                      ("G12", ("swap", "drop", "repeat", "duplicate"))):
     for fault in faults:
         setattr(ControlTests, f"test_{case}_{fault}", rejected(case, fault))

@@ -50,7 +50,8 @@ def trace(path, start, end):
         log.seek(start)
         while log.tell() < end:
             offset = log.tell()
-            line = log.readline()
+            line = log.readline(end - offset)
+            require(line.endswith(b"\n"), "truncated trace")
             if b"B4R3C " in line:
                 record = json.loads(line.split(b"B4R3C ", 1)[1])
                 records.append(dict(record, offset=offset))
@@ -197,12 +198,14 @@ def checkpoint(report, state, snap):
                 for r in snap["processes"])
             and [r["owners"] for r in snap["listeners"] if r["port"] == identity["port"]] == [[pid]],
             "missing trial host or exclusive listener")
+    require(all(r["identity_still_current"] for r in snap["processes"]), "unverified process identity")
     owner = policy.checkpoint(state, snap, report["gpu"])
     if owner:
         supervisor = next(r["ppid"] for r in snap["processes"] if r["pid"] == owner["pid"])
         require(any(r["pid"] == r["session"] == supervisor and r["ppid"] == pid and r["identity_still_current"]
                     for r in snap["processes"]), "missing Managed supervisor")
         owner["supervisor"] = supervisor
+        owner["supervisor_start_ticks"] = next(r["start_ticks"] for r in snap["processes"] if r["pid"] == supervisor)
         require([r["owners"] for r in snap["listeners"] if r["port"] == state["port"]] == [[owner["pid"]]],
                 "ambiguous Managed listener")
     return owner
@@ -270,6 +273,8 @@ def run(args):
                 and all((directory / c / f).stat().st_size for c in prior_cases for f in FILES),
                 "foreign or incomplete evidence")
         host, log, plugin, env = auto.begin(args, report)
+        require((plugin.parent / "b4r3c_fixture.py").resolve(strict=True) == auto.ROOT / "tools/b4r3c_fixture.py",
+                "verify the isolated 3C fixture")
         require(len(env["gpu"]) == 1 and env["initial"]["phase"] == "Stopped"
                 and not env["initial"]["generation"] and not env["initial"].get("port")
                 and not env["initial"].get("selected") and env["initial"]["external_sleep"] is None,
@@ -277,6 +282,8 @@ def run(args):
         report["gpu"] = env["gpu"][0]["uuid"].lower()
         policy.prior_case(output, report, log, env)
         prior = read(directory / previous / "summary.json") if previous else {}
+        cursor = prior["end"]["offset"] if previous else 0
+        require(not trace(args.log, cursor, report["start"]["offset"]), "unexpected earlier trial activity")
         paths = snapshots(directory, prior_cases)
         before = auto.snapshot(args, output / "before.json", paths)
         report["owner_before"] = checkpoint(report, report["before"], before)
