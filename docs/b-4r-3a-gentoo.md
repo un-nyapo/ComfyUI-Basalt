@@ -1,6 +1,6 @@
 # B-4R-3A　Gentoo での Managed Auto 初回生成と再生成
 
-**実機未実施。** [R-2](b-4r.md) の承認 SHA は `99b9b2fe27a4cd6a50b871cf2a2133f431a78ef4`。試験対象には、この手順を含む [ドラフト PR #6](https://github.com/un-nyapo/ComfyUI-Basalt/pull/6) の準備完了報告にある公開 SHA を固定する。旧 PR #5 は使用しない。実行・目視はユーザーが行う。
+**[G01・G02 段階受入 PASS](b-4r-3a-gentoo-record.md)。** 以下は 3A 実施時の手順。 [R-2](b-4r.md) の承認 SHA は `99b9b2fe27a4cd6a50b871cf2a2133f431a78ef4`。試験対象には、この手順を含む [ドラフト PR #6](https://github.com/un-nyapo/ComfyUI-Basalt/pull/6) の準備完了報告にある公開 SHA を固定する。旧 PR #5 は使用しない。実行・目視はユーザーが行う。
 
 [前回の記録](b-3-gentoo-record.md) の ComfyUI 0.47.0、Basalt 0.7.3 は参考値。想定は Gentoo／XFCE、5950X、RTX 5070 Ti 16 GB、RAM 64 GiB、Swap なし、Qwen4-35B-A3B-Unbound NVFP4、Context 8192、KV int8、Vision off。実測値を別途残す。Firefox、Steam、外部 Graphics はそのまま。他の高負荷 GPU 処理や別ジョブは並行しない。
 

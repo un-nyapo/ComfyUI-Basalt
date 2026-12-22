@@ -45,6 +45,8 @@ Generate、Batch Generate、Control は結果整形、最終中断確認、所�
 - ComfyUI 専用環境で `python -B -m tests.upstream_cpu /path/to/ComfyUI --chromium /path/to/chromium` を実行する。ブラウザー試験には Playwright を使う。固定版の実行器でキャッシュ、部分実行、型と list、Batch、External を確認し、ブラウザーで旧ワークフローと接続の保存・再読込を確認する。
 - Basalt 専用環境で `python -B -m tests.upstream_basalt /path/to/basalt` を実行する。[固定版と検証範囲](upstream-compatibility.md#b-4r-2-の再確認2026-12-22-jst)
 
-## 実機での確認予定
+## 実機での確認状況
+
+[3A の Managed Auto 初回・再生成と終了回収](b-4r-3a-gentoo-record.md) はユーザー承認済みの段階受入 PASS。B-4R 全体の正式受入は未了。
 
 最小空き RAM、空き VRAM、切替時間と概算誤差の記録は R-3。MOSS Image は任意とし、Swap なしで意図的な OOM を起こさない。履歴、全使用量の帰属、ネイティブ計画、後続グラフ解析を前提にしない。
