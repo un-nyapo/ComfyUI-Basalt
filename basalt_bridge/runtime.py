@@ -826,7 +826,7 @@ class Runtime:
     def _control(self, client, route, payload, expected, timeout, check=None):
         self._log_post(route)
         code, response = client.post(route, payload, time.monotonic() + timeout, check=check)
-        _LOG.info("Managed control route=%s http=%d", route.value, code)
+        _LOG.info("Managed Auto control route=%s http=%d", route.value, code)
         statuses = (expected, "not loaded") if route is PostRoute.UNLOAD else (expected,)
         status = response.get("status") if isinstance(response, dict) else None
         if code == 200 and status in statuses:
@@ -839,7 +839,7 @@ class Runtime:
 
     @staticmethod
     def _log_gpu_return(pid, generation, state, external_sleep):
-        _LOG.info("Managed GPU returned generation=%d pid=%d model=%s external_sleep=%s",
+        _LOG.info("Managed Auto returned generation=%d pid=%d model=%s external_sleep=%s",
                   generation, pid, state, external_sleep)
 
     def _release_state(self, client, child, generation, model_id, check=None):

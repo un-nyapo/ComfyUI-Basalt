@@ -161,6 +161,20 @@ class ManagedGenerateTests(unittest.TestCase):
         payload = chat_payload(model, "", "prompt", 128, {"sampling_mode": "model_default"}, 0)
         return self.runtime.generate(model, payload, refresh=lambda: model, interrupt=interrupt, publish=publish)
 
+    def test_acceptance_log_tracks_gpu_return_after_policy_switch(self):
+        from tools.b2_acceptance.operations import OperationLog
+
+        with self.assertLogs("basalt_bridge.runtime", level="INFO") as captured:
+            self.generate(policy=MemoryPolicy.KEEP)
+            self.generate(policy=MemoryPolicy.AUTO)
+        log = OperationLog(self.install.root / "runtime.log")
+        log.path.write_text("\n".join(captured.output) + "\n", encoding="utf-8")
+        self.assertEqual(log.scan(final=True)["issues"], [])
+        self.assertEqual([r["fields"] for r in log.records if r["kind"] == "control"],
+                         [["/v1/load", "200"], ["/sleep", "200"]])
+        self.assertEqual([r["fields"][2:] for r in log.records if r["kind"] == "returned"],
+                         [["Asleep", "True"]])
+
     def test_b06_sleep_before_output_same_config_wake(self):
         self.assertEqual(self.generate(), ("  <tag>本文 ", " thought ", False))
         initial = self.runtime.status()
