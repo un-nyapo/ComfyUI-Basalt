@@ -12,6 +12,7 @@ from server import PromptServer
 
 
 _runtime = None
+_jobs = set()
 
 
 def mark(event, values=None, **extra):
@@ -33,8 +34,10 @@ def mark(event, values=None, **extra):
 
 def install(data):
     global _runtime
-    if _runtime is not None or not any(n.get("class_type") == "B4R3CReceive"
-                                      for n in data.get("prompt", {}).values()):
+    if not any(n.get("class_type") == "B4R3CReceive" for n in data.get("prompt", {}).values()):
+        return data
+    _jobs.add(data["prompt_id"])
+    if _runtime is not None:
         return data
     control = nodes.NODE_CLASS_MAPPINGS["BasaltMemoryControl"]
     package = control.__module__.rsplit(".", 1)[0]
@@ -44,12 +47,17 @@ def install(data):
 
     @classmethod
     def observed(cls, value, operation):
+        if get_executing_context().prompt_id not in _jobs:
+            return execute(cls, value, operation)
         mark("enter", value, operation=operation)
         result = execute(cls, value, operation)
         mark("return", result.result[0])
         return result
 
     def observed_operation(target, **kwargs):
+        context = get_executing_context()
+        if context is None or context.prompt_id not in _jobs:
+            return operate(target, **kwargs)
         mark("call", target=target.value)
         result = operate(target, **kwargs)
         mark("done")

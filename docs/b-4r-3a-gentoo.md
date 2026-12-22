@@ -70,7 +70,7 @@ nvidia-smi
 b4r_prepare() {
   [[ -x $PY && -f $PACK && -d $BASE/custom_nodes && -d $MODELS && -d $OUTPUT ]] || return 1
   local stage=${1:-b4r3a}
-  [[ $stage = b4r3a || $stage = b4r3b ]] || return 1
+  [[ $stage = b4r3a || $stage = b4r3b || $stage = b4r3c ]] || return 1
   RUN=$(mktemp -d "/tmp/$stage-XXXXXXXX") || return 1
   echo "$RUN"
   if [[ $(git -C "$BRIDGE" rev-parse HEAD) != "$TARGET" ]] ||
@@ -235,7 +235,11 @@ Sleep 以外も照合対象。`post` と `control`、`reconcile`（ram、通信�
 ```bash
 b4r_snap() {
   local args=() f
-  for f in "$E"/G0?/{before,tracked,after}.json; do
+  local files=("$E"/G0?/{before,tracked,after}.json)
+  if [[ ${STAGE:-} = b4r3c ]]; then
+    files=("$E"/{G08a,G08b,G08c,G09,G10,G11,G12,G13}/{before,tracked,after}.json)
+  fi
+  for f in "${files[@]}"; do
     [[ -s $f ]] && args+=(--previous "$f")
   done
   "$PY" -B -m tools.b3_acceptance snapshot "$E/$1.json" --expected-sha "$TARGET" \
