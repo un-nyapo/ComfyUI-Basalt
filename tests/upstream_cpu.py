@@ -203,6 +203,7 @@ def run(comfy, directory, chromium=None, frontend_root=None):
     custom.mkdir()
     (custom / "ComfyUI-Basalt").symlink_to(ROOT, target_is_directory=True)
     (custom / "cpu_memory_fixture.py").write_text(_MEM_STUB)
+    (custom / "b4r3c_fixture.py").symlink_to(ROOT / "tools/b4r3c_fixture.py")
     models = directory / "models" / "basalt"
     models.mkdir(parents=True)
     model = models / "test.basalt"
@@ -350,6 +351,8 @@ def run(comfy, directory, chromium=None, frontend_root=None):
         stop()
         from .upstream_memory_control import run_memory_control
         run_memory_control(call, installation)
+        from .test_b4r3c import run_upstream
+        run_upstream(call, log, installation)
         count = chat_count()
         model.unlink()
         assert api.enqueue(call, workflow)[0] == 400
