@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from concurrent.futures import Future, TimeoutError as WaitTimeout
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from .config import ServerConfig, load_server_config
@@ -16,7 +17,10 @@ from .integration.models import external_model_rows, input_modalities
 from .integration.observation import Observation, external_activity, observe
 from .integration.process import LOOPBACK, LaunchPlan, OwnedProcess, ProcessManager
 from .messages import history_images, validate_history
-from .types import BasaltError, ErrorCode, Mode, ModelPhase, ModelSpec, ModelState, Phase, RuntimeState
+from .types import (
+    BasaltError, ErrorCode, MemoryControl, MemoryPolicy, MemoryResult, Mode, ModelPhase, ModelSpec,
+    ModelState, Phase, RuntimeState,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -43,12 +47,13 @@ class _Read:
     plan: LaunchPlan | None
     may_start: bool
     check: object = None
+    thread: int = field(default_factory=threading.get_ident)
     cancelled: threading.Event = field(default_factory=threading.Event)
     result: Future = field(default_factory=Future)
 
 
 @dataclass
-class _Generate:
+class _Operation:
     interrupt: object
     thread: int = field(default_factory=threading.get_ident)
     cancelled: threading.Event = field(default_factory=threading.Event)
@@ -82,7 +87,7 @@ class Runtime:
         self._exiting = False
         self._state = self._new_state(self._idle_phase)
         self._external_observed = False
-        self._generate: _Generate | None = None
+        self._operation: _Operation | None = None
         self._queue = threading.Lock()
         self._stop_epoch = 0
         self._memory_factory = memory
@@ -151,7 +156,7 @@ class Runtime:
         with self._lock:
             if self._exiting or self._stopping is not None:
                 raise self._cancelled()
-            if self._generate is not operation:
+            if self._operation is not operation:
                 raise BasaltError(ErrorCode.CONFLICT, "Basalt Generate is already in progress.")
             if self._cleanup_failed or self._gpu_fault:
                 raise BasaltError(ErrorCode.STOP, "Previous cleanup is incomplete. Verify GPU release and retry stop.")
@@ -163,7 +168,7 @@ class Runtime:
     def status(self) -> RuntimeState:
         """Observe the existing connection. This entry never starts Basalt."""
         with self._lock:
-            if self._stopping is not None or self._cleanup_failed or self._generate is not None:
+            if self._stopping is not None or self._cleanup_failed or self._operation is not None:
                 return self._state
             if self._read is not None:
                 if self._state.phase in (Phase.STARTING, Phase.CONNECTING):
@@ -384,20 +389,76 @@ class Runtime:
         return BasaltClient(f"http://{LOOPBACK}:{child.port}", child.key, self._timing.http,
                             verify_peer=child.verify_listener, verify_connection=getattr(child, "verify_connection", None))
 
-    def generate(self, model, payload, *, refresh, interrupt, images=()):
-        return self._generate_transaction(model, payload, images, refresh, interrupt)[0]
+    def generate(self, model, payload, *, refresh, interrupt, images=(), memory_policy=None,
+                 publish=None):
+        def finish(answers):
+            answer = answers[0]
+            return answer if publish is None else publish(answer)
 
-    def generate_batch(self, model, payload, *, refresh, interrupt, images):
+        return self._generate_transaction(model, payload, images, refresh, interrupt, memory_policy, finish)
+
+    def generate_batch(self, model, payload, *, refresh, interrupt, images, memory_policy=None,
+                       publish=None):
         """Run one independent Chat per image and return all replies together."""
         if not 1 <= len(images) <= MAX_IMAGES:
             raise BasaltError(ErrorCode.CONFIG, "Batch Generate requires between 1 and 16 images.")
         seed = payload.get("seed")
         if type(seed) is not int or not 0 <= seed <= MAX_SEED:
             raise BasaltError(ErrorCode.CONFIG, "seed must be an integer from 0 to 4294967295.")
-        return self._generate_transaction(model, payload, images, refresh, interrupt, batch=True)
+        return self._generate_transaction(model, payload, images, refresh, interrupt, memory_policy, publish,
+                                          batch=True)
 
-    def _generate_transaction(self, model, payload, images, refresh, interrupt, *, batch=False):
+    @contextmanager
+    def _transaction(self, interrupt, epoch, *, recover=False):
+        thread = threading.get_ident()
+        with self._lock:
+            if self._operation is not None and self._operation.thread == thread:
+                raise BasaltError(ErrorCode.CONFLICT, "A Basalt operation cannot wait for itself.")
+            if self._read is not None and self._read.thread == thread:
+                raise BasaltError(ErrorCode.CONFLICT, "A Basalt read cannot wait for itself.")
+        deadline = time.monotonic() + self._timing.generate
+        while not self._queue.acquire(timeout=min(0.1, max(0, deadline - time.monotonic()))):
+            interrupt()
+            with self._lock:
+                if epoch != self._stop_epoch:
+                    raise self._cancelled()
+            if time.monotonic() >= deadline:
+                raise BasaltError(ErrorCode.DEADLINE, "Waiting for the Basalt operation exceeded its deadline.")
+        try:
+            operation = _Operation(interrupt)
+            with self._lock:
+                if epoch != self._stop_epoch or self._stopping or self._exiting:
+                    raise self._cancelled()
+                if time.monotonic() >= deadline:
+                    raise BasaltError(ErrorCode.DEADLINE, "Waiting for the Basalt operation exceeded its deadline.")
+                if (self._cleanup_failed or self._gpu_fault) and not recover:
+                    raise BasaltError(ErrorCode.STOP, "Previous Managed GPU release is unverified. Verify GPU and retry stop.")
+                if self._read:
+                    raise BasaltError(ErrorCode.CONFLICT, "A Basalt lifecycle operation is already in progress.")
+                self._operation = operation
+            try:
+                operation.check()
+                yield operation
+            finally:
+                with self._lock:
+                    self._operation = None
+                    operation.finished.set()
+        finally:
+            self._queue.release()
+
+    def _check_publication(self, operation, epoch):
+        operation.check()
+        if self._operation is not operation or self._stopping is not None or epoch != self._stop_epoch:
+            raise self._cancelled()
+
+    def _generate_transaction(self, model, payload, images, refresh, interrupt, policy, publish, *, batch=False):
         """Serialize each transaction through the final cancellation and GPU checks."""
+        try:
+            policy = MemoryPolicy(model.memory_policy if policy is None else policy)
+        except (ValueError, TypeError):
+            raise BasaltError(ErrorCode.CONFIG, "Unknown memory policy.") from None
+        if self.config.mode is Mode.EXTERNAL and policy is not MemoryPolicy.AUTO:
+            raise BasaltError(ErrorCode.PERMISSION, "External generation only accepts the Auto memory policy.")
         with self._lock:
             epoch = self._stop_epoch
         interrupt()
@@ -415,53 +476,23 @@ class Runtime:
             request = prepare_chat(payload, images, self._timing.http.max_body, interrupt)
             vision = request.vision
         greedy = "thinking_temperature" in payload
-        until = time.monotonic() + self._timing.generate
-        with self._lock:
-            if self._generate is not None and self._generate.thread == threading.get_ident():
-                raise BasaltError(ErrorCode.CONFLICT, "Basalt Generate cannot wait for itself.")
-        while not self._queue.acquire(timeout=min(0.1, max(0, until - time.monotonic()))):
-            interrupt()
+        with self._transaction(interrupt, epoch) as operation:
+            if model.mode is not self.config.mode:
+                raise BasaltError(ErrorCode.CONFIG, "Basalt mode changed. Re-evaluate the Model Loader.")
+            if batch:
+                requests = (prepare_chat(frame_payload, frame_images, self._timing.http.max_body, operation.check)
+                            for frame_payload, frame_images in frames)
+            else:
+                requests = (request,)
+            if self.config.mode is Mode.MANAGED:
+                return self._managed_generate(model, requests, operation, refresh, vision=vision, greedy=greedy,
+                                              policy=policy, epoch=epoch, publish=publish)
+            answers = self._external_generate(model, requests, operation, greedy=greedy)
+            operation.check()
+            output = publish(answers) if publish is not None else answers
             with self._lock:
-                if epoch != self._stop_epoch:
-                    raise self._cancelled()
-            if time.monotonic() >= until:
-                raise BasaltError(ErrorCode.DEADLINE, "Waiting for the Basalt operation exceeded its deadline.")
-        try:
-            operation = _Generate(interrupt)
-            with self._lock:
-                if epoch != self._stop_epoch or self._stopping or self._exiting:
-                    raise self._cancelled()
-                if time.monotonic() >= until:
-                    raise BasaltError(ErrorCode.DEADLINE, "Waiting for the Basalt operation exceeded its deadline.")
-                if self._cleanup_failed or self._gpu_fault:
-                    raise BasaltError(ErrorCode.STOP, "Previous Managed GPU release is unverified. Verify GPU and retry stop or restart ComfyUI after recovery.")
-                if self._read:
-                    raise BasaltError(ErrorCode.CONFLICT, "A Basalt lifecycle operation is already in progress.")
-                self._generate = operation
-            try:
-                operation.check()
-                if model.mode is not self.config.mode:
-                    raise BasaltError(ErrorCode.CONFIG, "Basalt mode changed. Re-evaluate the Model Loader.")
-                if batch:
-                    requests = (prepare_chat(frame_payload, frame_images, self._timing.http.max_body, operation.check)
-                                for frame_payload, frame_images in frames)
-                else:
-                    requests = (request,)
-                if self.config.mode is Mode.EXTERNAL:
-                    answers = self._external_generate(model, requests, operation, greedy=greedy)
-                else:
-                    answers = self._managed_generate(model, requests, operation, refresh, vision=vision, greedy=greedy)
-                operation.check()
-            finally:
-                with self._lock:
-                    self._generate = None
-                    operation.finished.set()
-                    cancelled = self._stopping is not None or epoch != self._stop_epoch
-            if cancelled:
-                raise self._cancelled()
-            return answers
-        finally:
-            self._queue.release()
+                self._check_publication(operation, epoch)
+                return output
 
     def _external_generate(self, model, requests, operation, *, greedy):
         client = BasaltClient(self.config.external_url, self.config.external_key, self._timing.http)
@@ -548,7 +579,7 @@ class Runtime:
         if not isinstance(fields, dict) or fields.get("type") != "number":
             raise BasaltError(ErrorCode.UNSUPPORTED, "Greedy requires Basalt chat support for both sampling temperatures.")
 
-    def _managed_generate(self, model, requests, operation, refresh, *, vision, greedy):
+    def _managed_generate(self, model, requests, operation, refresh, *, vision, greedy, policy, epoch, publish):
         def check_live():
             operation.check()
             if not child.alive():
@@ -592,7 +623,6 @@ class Runtime:
                   else self._memory_factory(model.gpu, plan.environment))
         client = None
         generation = None
-        attempted = False
         failure = None
         answers = []
         try:
@@ -638,7 +668,6 @@ class Runtime:
                 phase = ModelPhase.UNLOADED
             if phase in (ModelPhase.ASLEEP, ModelPhase.UNLOADED):
                 prepare_memory(phase is ModelPhase.ASLEEP)
-                attempted = True
                 if live.external_sleep and phase is ModelPhase.ASLEEP:
                     self._control(client, PostRoute.WAKE, {}, "awake", self._timing.load, check_live)
                 else:
@@ -647,7 +676,6 @@ class Runtime:
                                   time.monotonic() + self._timing.settle, check=check_live)
             if live.models[0].phase is not ModelPhase.AWAKE or live.external_sleep:
                 raise BasaltError(ErrorCode.INCONSISTENT, "Managed Basalt did not reach the awake state.")
-            attempted = True
             if plan.vision == "dynamic":
                 memory.used(child.pid)
             for request in requests:
@@ -655,8 +683,12 @@ class Runtime:
                 answers.append(self._reply(client, request, model.model_id, check_live))
                 operation.check()
                 del request
-            if plan.vision == "dynamic":
+            if plan.vision == "dynamic" or policy is MemoryPolicy.KEEP:
                 memory.used(child.pid)
+            if policy is MemoryPolicy.KEEP:
+                state = self._release_state(client, child, generation, model.model_id, check_live)
+                if state.models[0].phase is not ModelPhase.AWAKE or state.external_sleep:
+                    raise BasaltError(ErrorCode.INCONSISTENT, "Managed Keep could not confirm an awake model.")
         except BaseException as error:
             failure = operation.interruption or error
             if isinstance(failure, BasaltError) and failure.code is ErrorCode.REGISTRATION:
@@ -667,26 +699,54 @@ class Runtime:
             if child is None and old is not None and old is self._child:
                 self._stop_gpu_owner(old)
 
+        if failure is not None:
+            if child is not None:
+                try:
+                    self._return_gpu(client, child, generation, model.model_id, memory)
+                except BaseException as cleanup_error:
+                    _LOG.warning("Managed cleanup after %s failed: %s.", type(failure).__name__, type(cleanup_error).__name__)
+                    if operation.interruption is None:
+                        raise BasaltError(ErrorCode.STOP, "Generate failed and Managed GPU release is unverified. Verify GPU and retry stop.") from failure
+            raise failure
+
+        if policy is MemoryPolicy.AUTO:
+            self._return_gpu(client, child, generation, model.model_id, memory)
+        elif policy is not MemoryPolicy.KEEP:
+            self._explicit_release(MemoryControl(policy.value), child, generation, model.model_id,
+                                   client, memory, operation)
+
+        try:
+            operation.check()
+            # Auto may have stopped the owned child to complete recovery.
+            with self._lock:
+                expected = self._child if policy is MemoryPolicy.AUTO else child
+            output = publish(answers) if publish is not None else answers
+            check_model()
+            self._confirm_publication(operation, epoch, expected, generation)
+            return output
+        except BaseException:
+            # A concurrent stop invalidates the generation and owns cleanup.
+            if policy is MemoryPolicy.KEEP and child is self._child and generation == self._generation:
+                try:
+                    self._return_gpu(client, child, generation, model.model_id, memory)
+                except BasaltError as recovery:
+                    _LOG.warning("Managed Keep publication recovery failed (%s).", recovery.code.value)
+            raise
+
+    def _confirm_publication(self, operation, epoch, child, generation):
+        operation.check()
         if child is not None:
             try:
-                if attempted or failure:
-                    self._return_gpu(client, child, generation, model.model_id, memory)
-                if answers and failure is None:
-                    check_model()
-                    with self._lock:
-                        current = child is self._child
-                    if current and not child.verify_listener():
-                        self._stop_gpu_owner(child)
-                        raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed before result publication.")
-            except BaseException as cleanup_error:
-                if failure is None:
-                    raise
-                _LOG.warning("Managed Auto cleanup after %s failed: %s.", type(failure).__name__, type(cleanup_error).__name__)
-                if not operation.interruption:
-                    raise BasaltError(ErrorCode.STOP, "Generate failed and Managed GPU release is unverified. Verify GPU and retry stop.") from failure
-        if failure is not None:
-            raise failure
-        return answers
+                if not child.verify_listener():
+                    raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed before result publication.")
+            except BasaltError:
+                if child is self._child and generation == self._generation:
+                    self._stop_gpu_owner(child)
+                raise
+        with self._lock:
+            self._check_publication(operation, epoch)
+            if generation != self._generation or child is not self._child:
+                raise self._cancelled()
 
     def _log_load_configuration(self, model, generation, vision):
         if model.identity is not None:
@@ -696,7 +756,9 @@ class Runtime:
 
     def _stop_gpu_owner(self, child):
         with self._lock:
-            if self._stopping is None and self._child is child:
+            if self._child is not child:
+                raise BasaltError(ErrorCode.OWNERSHIP, "The requested Managed generation changed before recovery.")
+            if self._stopping is None:
                 self._state = self._new_state(Phase.STOPPING)
                 self._log_state()
         try:
@@ -705,7 +767,7 @@ class Runtime:
                 try:
                     memory.used(child.pid)
                 except BasaltError:
-                    # Ownership still permits stopping even if telemetry failed.
+                    # Owned process stop does not depend on GPU telemetry.
                     pass
             else:
                 memory = None
@@ -713,11 +775,13 @@ class Runtime:
             if memory is not None:
                 if not memory.released(child.pid, time.monotonic() + self._timing.settle):
                     raise BasaltError(ErrorCode.STOP, "Owned Managed GPU memory remains after stop.")
-                self._gpu_owner = None
+                with self._lock:
+                    self._gpu_owner = None
                 self._log_gpu_return(child.pid, self._generation, "Stopped", False)
             if self._stopping is None:
                 with self._lock:
                     if self._stopping is None:
+                        self._gpu_fault = False
                         self._state = self._new_state(Phase.STOPPED)
                         self._log_state()
         except BaseException as failure:
@@ -766,46 +830,67 @@ class Runtime:
         self._log_post(route)
         code, response = client.post(route, payload, time.monotonic() + timeout, check=check)
         _LOG.info("Managed Auto control route=%s http=%d", route.value, code)
-        if code != 200 or not response or response.get("status") != expected:
-            raise BasaltError(ErrorCode.UNSUPPORTED, f"Managed {route.value} did not confirm {expected} (HTTP {code}).")
+        statuses = (expected, "not loaded") if route is PostRoute.UNLOAD else (expected,)
+        status = response.get("status") if isinstance(response, dict) else None
+        if code == 200 and status in statuses:
+            return
+        if code == 503 and status == "no ram":
+            raise BasaltError(ErrorCode.RAM, "Basalt refused Managed Sleep due to insufficient RAM.")
+        if code == 409 and status == "busy":
+            raise BasaltError(ErrorCode.CONFLICT, f"Basalt was busy during Managed {route.value}.")
+        raise BasaltError(ErrorCode.UNSUPPORTED, f"Managed {route.value} did not confirm {expected} (HTTP {code}).")
 
     @staticmethod
     def _log_gpu_return(pid, generation, state, external_sleep):
         _LOG.info("Managed Auto returned generation=%d pid=%d model=%s external_sleep=%s",
                   generation, pid, state, external_sleep)
 
-    def _return_gpu(self, client, child, generation, model_id, memory):
-        def idle():
-            return self._idle(client, child, generation, model_id, time.monotonic() + self._timing.settle)
+    def _release_state(self, client, child, generation, model_id, check=None):
+        return self._idle(client, child, generation, model_id, time.monotonic() + self._timing.settle,
+                          check=check)
 
-        def released(state):
-            phase = state.models[0].phase
-            if phase is not ModelPhase.UNLOADED and not (phase is ModelPhase.ASLEEP and state.external_sleep is True):
+    def _verify_release(self, state, child, generation, memory, target=None):
+        phase = state.models[0].phase
+        if phase is not ModelPhase.UNLOADED:
+            if target is MemoryControl.UNLOAD or phase is not ModelPhase.ASLEEP or not state.external_sleep:
                 return False
-            if not memory.released(child.pid, time.monotonic() + self._timing.settle):
-                return False
-            self._log_gpu_return(child.pid, generation, phase.value, state.external_sleep)
-            return True
+        if not memory.released(child.pid, time.monotonic() + self._timing.settle):
+            return False
+        self._log_gpu_return(child.pid, generation, phase.value, state.external_sleep)
+        return True
+
+    def _release_post(self, client, model_id, memory, child, target, check=None):
+        if target is MemoryControl.SLEEP:
+            if not memory.can_sleep(child.pid):
+                raise BasaltError(ErrorCode.RAM, "Managed Sleep lacks confirmed RAM headroom.")
+            self._control(client, PostRoute.SLEEP, {}, "asleep", self._timing.park, check)
+        else:
+            self._control(client, PostRoute.UNLOAD, {"model": model_id}, "unloaded", self._timing.park, check)
+
+    def _return_gpu(self, client, child, generation, model_id, memory, *, skip=None):
+        def returned(state):
+            return self._verify_release(state, child, generation, memory)
 
         try:
-            state = idle()
-            if released(state):
+            state = self._release_state(client, child, generation, model_id)
+            if returned(state):
                 return
-            if state.models[0].phase in (ModelPhase.AWAKE, ModelPhase.ASLEEP):
+            if skip is not MemoryControl.SLEEP and state.models[0].phase in (ModelPhase.AWAKE, ModelPhase.ASLEEP):
+                # An existing hold needs RAM recovery through Unload, not another Sleep.
+                if not (state.models[0].phase is ModelPhase.ASLEEP and state.external_sleep):
+                    try:
+                        self._release_post(client, model_id, memory, child, MemoryControl.SLEEP)
+                    except BasaltError as error:
+                        _LOG.info("Managed Auto sleep requires reconciliation (%s).", error.code.value)
+                    state = self._release_state(client, child, generation, model_id)
+                    if returned(state):
+                        return
+            if skip is not MemoryControl.UNLOAD and state.models[0].phase is not ModelPhase.UNLOADED:
                 try:
-                    if memory.can_sleep(child.pid):
-                        self._control(client, PostRoute.SLEEP, {}, "asleep", self._timing.park)
-                except BasaltError as error:
-                    _LOG.info("Managed Auto sleep requires reconciliation (%s).", error.code.value)
-                state = idle()
-                if released(state):
-                    return
-            if state.models[0].phase is not ModelPhase.UNLOADED:
-                try:
-                    self._control(client, PostRoute.UNLOAD, {"model": model_id}, "unloaded", self._timing.park)
+                    self._release_post(client, model_id, memory, child, MemoryControl.UNLOAD)
                 except BasaltError as error:
                     _LOG.info("Managed Auto unload requires reconciliation (%s).", error.code.value)
-                if released(idle()):
+                if returned(self._release_state(client, child, generation, model_id)):
                     return
         except BasaltError as error:
             _LOG.warning("Managed Auto could not verify HTTP recovery (%s).", error.code.value)
@@ -814,20 +899,128 @@ class Runtime:
             raise
         self._stop_gpu_owner(child)
 
+    def _explicit_release(self, target, child, generation, model_id, client, memory, operation):
+        def check():
+            operation.check()
+            if not child.alive():
+                raise BasaltError(ErrorCode.OWNERSHIP, "Lost the Managed child during memory control.")
+
+        def observe_idle():
+            return self._release_state(client, child, generation, model_id, check)
+
+        def verify(state, *, posted):
+            # A Sleep request is a no-op on an unloaded model only before dispatch.
+            if posted and target is MemoryControl.SLEEP and state.models[0].phase is not ModelPhase.ASLEEP:
+                return False
+            if not self._verify_release(state, child, generation, memory, target):
+                return False
+            check()
+            return True
+
+        attempted = False
+        try:
+            state = observe_idle()
+            if verify(state, posted=False):
+                return MemoryResult(target, False)
+            if (state.models[0].phase is ModelPhase.UNLOADED
+                    or (target is MemoryControl.SLEEP and state.external_sleep)):
+                raise BasaltError(ErrorCode.STOP, "Existing Managed memory release could not be verified.")
+            attempted = True
+            try:
+                self._release_post(client, model_id, memory, child, target, check)
+            except BasaltError as error:
+                if error.code not in (ErrorCode.DEADLINE, ErrorCode.UNREACHABLE, ErrorCode.RESPONSE):
+                    raise
+                # A lost reply can succeed only if the requested terminal state is proven.
+                if not verify(observe_idle(), posted=True):
+                    raise error
+                return MemoryResult(target, True)
+            if not verify(observe_idle(), posted=True):
+                raise BasaltError(ErrorCode.STOP, f"Managed {target.value} terminal state or GPU release is unverified.")
+            return MemoryResult(target, True)
+        except Exception as error:
+            # An idle timeout before dispatch may reflect legitimate busy work.
+            if not attempted and isinstance(error, BasaltError) and error.code is ErrorCode.DEADLINE:
+                raise
+            try:
+                self._return_gpu(client, child, generation, model_id, memory, skip=target)
+            except BasaltError as recovery:
+                if operation.interruption is not None:
+                    raise operation.interruption from recovery
+                raise BasaltError(ErrorCode.STOP, f"Managed {target.value} failed; GPU recovery is unverified.") from recovery
+            if operation.interruption is not None:
+                raise operation.interruption
+            if isinstance(error, BasaltError):
+                raise BasaltError(error.code, f"{error.message} Separate GPU recovery succeeded.") from error
+            raise
+        except BaseException:
+            self._return_gpu(client, child, generation, model_id, memory, skip=target)
+            raise
+
+    def memory_control(self, target, *, interrupt=lambda: None, publish=None):
+        """Operate on the current Managed generation without starting a server."""
+        if self.config.mode is Mode.EXTERNAL:
+            raise BasaltError(ErrorCode.PERMISSION, "External mode does not allow memory control.")
+        try:
+            target = MemoryControl(target)
+        except (ValueError, TypeError):
+            raise BasaltError(ErrorCode.CONFIG, "Unknown Managed memory operation.") from None
+        with self._lock:
+            epoch = self._stop_epoch
+        with self._transaction(interrupt, epoch, recover=target is MemoryControl.SHUTDOWN) as operation:
+            with self._lock:
+                child, plan, generation = self._child, self._plan, self._generation
+            if target is MemoryControl.SHUTDOWN:
+                changed = child is not None or self._gpu_owner is not None
+                self._recover_owned()
+                result = MemoryResult(target, changed)
+            elif child is None:
+                result = MemoryResult(target, False)
+            else:
+                # An ensure_ready-only child has only been registered under strict lazy startup.
+                memory = self._gpu_owner[1] if self._gpu_owner else self._memory_factory(plan.gpu, plan.environment)
+                self._gpu_owner = (child, memory)
+                result = self._explicit_release(target, child, generation, plan.model_id,
+                                                self._managed_client(child), memory, operation)
+            operation.check()
+            output = publish(result) if publish is not None else result
+            expected = None if target is MemoryControl.SHUTDOWN else child
+            self._confirm_publication(operation, epoch, expected, generation)
+            return output
+
+    def _recover_owned(self):
+        with self._lock:
+            child, owner = self._child, self._gpu_owner
+        if child is not None:
+            self._stop_gpu_owner(child)
+        elif owner is not None:
+            owned_child, memory = owner
+            if not memory.released(owned_child.pid, time.monotonic() + self._timing.settle):
+                raise BasaltError(ErrorCode.STOP, "Cannot confirm Managed GPU release after stop.")
+            with self._lock:
+                self._gpu_owner = None
+                self._gpu_fault = self._cleanup_failed = False
+                if self._stopping is None:
+                    self._state = self._new_state(Phase.STOPPED)
+
     def stop(self) -> RuntimeState:
         """Invalidate outstanding reads and stop only the child held by this Runtime."""
         if self.config.mode is Mode.EXTERNAL:
             raise BasaltError(ErrorCode.PERMISSION, "External mode does not allow stopping a server.")
         with self._lock:
+            thread = threading.get_ident()
+            if ((self._operation is not None and self._operation.thread == thread)
+                    or (self._read is not None and self._read.thread == thread)):
+                raise BasaltError(ErrorCode.STOP, "A Managed operation cannot stop and wait for itself.")
             result = self._stopping
             leader = result is None
             if leader:
-                if (self._read is None and self._generate is None and self._child is None
+                if (self._read is None and self._operation is None and self._child is None
                         and self._state.phase is Phase.STOPPED and not self._gpu_fault):
                     return self._state
                 result = self._stopping = Future()
                 request = self._read
-                operation = self._generate
+                operation = self._operation
                 self._stop_epoch += 1
                 self._generation += 1
                 if operation is not None:
@@ -844,7 +1037,7 @@ class Runtime:
             if operation is not None:
                 wait_for_recovery = (2 * self._timing.park + 6 * self._timing.settle + self._timing.observation
                                      + self._timing.terminate + self._timing.kill + self._timing.release + 10)
-                if operation.thread == threading.get_ident() or not operation.finished.wait(wait_for_recovery):
+                if not operation.finished.wait(wait_for_recovery):
                     raise BasaltError(ErrorCode.STOP, "The cancelled generation has not recovered yet. Retry stop.")
             if request is not None:
                 wait = (self._timing.observation + self._timing.http.request_timeout
@@ -855,18 +1048,12 @@ class Runtime:
                     pass
                 except WaitTimeout:
                     raise BasaltError(ErrorCode.STOP, "The cancelled read did not finish. Retry stop.") from None
-            with self._lock:
-                child = self._child
-            if child is not None:
-                if self._gpu_owner:
-                    self._stop_gpu_owner(child)
-                else:
-                    self._end_child(child)
-            elif self._gpu_owner:
-                owned_child, memory = self._gpu_owner
-                if not memory.released(owned_child.pid, time.monotonic() + self._timing.settle):
-                    raise BasaltError(ErrorCode.STOP, "Cannot confirm Managed GPU release after stop.")
-                self._gpu_owner = None
+            if not self._queue.acquire(timeout=self._timing.settle):
+                raise BasaltError(ErrorCode.STOP, "The cancelled operation has not released its gate. Retry stop.")
+            try:
+                self._recover_owned()
+            finally:
+                self._queue.release()
         except BasaltError as failure:
             error = failure
         except BaseException as failure:

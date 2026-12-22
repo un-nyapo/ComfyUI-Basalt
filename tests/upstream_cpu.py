@@ -18,7 +18,7 @@ from tools.b2_acceptance import api
 
 from .support import ROOT, Installation, write_json
 
-_MEM_STUB = '''
+_MEM_STUB = r'''
 import hashlib
 import importlib
 from pathlib import Path
@@ -78,6 +78,58 @@ class BatchSink:
             rows.append([answer, thought, hashlib.sha256(image.png).hexdigest()])
         return {"ui": {"rows": rows}, "result": ()}
 
+CONTROL_VALUES = {}
+
+class ControlSource:
+    RETURN_TYPES = ("STRING", "INT", "BASALT_MESSAGES")
+    OUTPUT_IS_LIST = (True, False, True)
+    FUNCTION = "execute"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"variant": (["text", "mixed", "empty", "operations"],)}}
+
+    def execute(self, variant):
+        generator = nodes.NODE_CLASS_MAPPINGS["BasaltGenerate"]
+        package = generator.__module__.rsplit(".", 1)[0]
+        Message = importlib.import_module(package + ".messages").Message
+        text = {"text": ["alpha", "beta"], "mixed": ["alpha", 3], "empty": [],
+                "operations": ["Sleep", "Unload"]}[variant]
+        messages = [(Message("user", "alpha"),), (Message("user", "beta"),)]
+        CONTROL_VALUES.update(text=text, messages=messages)
+        return text, 42, messages
+
+class ControlSink:
+    OUTPUT_NODE = True
+    INPUT_IS_LIST = True
+    RETURN_TYPES = ()
+    FUNCTION = "execute"
+    kind = "STRING"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"value": (cls.kind, {"forceInput": True}), "label": ("STRING",)}}
+
+    def execute(self, value, label):
+        if self.kind == "IMAGE":
+            assert [tuple(t.shape) for t in value] == [(2, 2, 3, 3), (1, 4, 1, 3)]
+            assert [t[:, 0, 0, :].tolist() for t in value] == [[[1., 0., 0.], [0., 1., 0.]], [[0., 0., 1.]]]
+        elif label == ["interrupt"]:
+            from comfy.model_management import interrupt_current_processing, throw_exception_if_processing_interrupted
+
+            interrupt_current_processing(True)
+            throw_exception_if_processing_interrupted()
+        elif label == ["fixture"]:
+            expected = CONTROL_VALUES["text" if self.kind == "STRING" else "messages"]
+            assert len(value) == len(expected) and all(current is original for current, original in zip(value, expected))
+        return {"ui": {"received": [len(value)]}, "result": ()}
+
+class ImageControlSink(ControlSink):
+    kind = "IMAGE"
+
+class MessageControlSink(ControlSink):
+    kind = "BASALT_MESSAGES"
+
 class Memory:
     def __init__(self, root):
         self.root = Path(root)
@@ -102,14 +154,41 @@ def install_adapter(data):
     package = generator.__module__.rsplit(".", 1)[0]
     runtime = importlib.import_module(package + ".runtime").get_runtime()
     runtime._memory_factory = lambda *args: Memory(runtime.config.basalt_root)
+    if runtime.config.basalt_root and not hasattr(runtime, "_cpu_original_control"):
+        runtime._cpu_original_control = runtime.memory_control
+
+        def record_control(target, **kwargs):
+            with (Path(runtime.config.basalt_root) / "control_attempts").open("a") as log:
+                log.write(target.value + "\n")
+            return runtime._cpu_original_control(target, **kwargs)
+        runtime.memory_control = record_control
+        node_module = importlib.import_module(generator.__module__)
+        original_validate = node_module.validate_history
+        trigger = Path(runtime.config.basalt_root) / "publication_fault"
+
+        def validate_at_publication(history):
+            result = original_validate(history)
+            if result and result[-1].role == "assistant" and trigger.exists():
+                fault = trigger.read_text()
+                trigger.unlink()
+                if fault == "exception":
+                    raise ValueError("synthetic result formatting failure")
+                from comfy.model_management import interrupt_current_processing
+
+                interrupt_current_processing(True)
+            return result
+
+        node_module.validate_history = validate_at_publication
     return data
 
 PromptServer.instance.add_on_prompt_handler(install_adapter)
-NODE_CLASS_MAPPINGS = {"B2CpuNoiseSink": NoiseSink, "B3CpuVisionFixture": VisionFixture, "B3CpuBatchSink": BatchSink}
+NODE_CLASS_MAPPINGS = {"B2CpuNoiseSink": NoiseSink, "B3CpuVisionFixture": VisionFixture, "B3CpuBatchSink": BatchSink,
+                       "B4CpuControlSource": ControlSource, "B4CpuStringSink": ControlSink,
+                       "B4CpuImageSink": ImageControlSink, "B4CpuMessageSink": MessageControlSink}
 '''
 
 
-def run(comfy, directory, chromium=None):
+def run(comfy, directory, chromium=None, frontend_root=None):
     from tools.b3_fixtures import IMAGE_DIR, make_graphs, make_images
 
     cases = directory / "cases"
@@ -142,8 +221,10 @@ def run(comfy, directory, chromium=None):
 
         output.write(f"B3 acceptance Bridge SHA {sha(ROOT)}\n".encode("ascii"))
         output.flush()
+        # Drive the standard cache-hit branch independently of host RAM pressure in CI.
         child = subprocess.Popen([sys.executable, "-B", "main.py", "--cpu", "--disable-auto-launch",
-                                  "--base-directory", str(directory), "--port", str(port)],
+                                  "--cache-ram", "0", "0", "--base-directory", str(directory), "--port", str(port),
+                                  *(["--front-end-root", str(frontend_root)] if frontend_root else [])],
                                  cwd=comfy, env=env, stdout=output, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL)
     try:
@@ -176,6 +257,8 @@ def run(comfy, directory, chromium=None):
         assert batch["is_input_list"] is False
         vision_schema = loader["input"]["optional"]["vision"][1]
         assert vision_schema["options"] == ["auto", "off", "dynamic"] and vision_schema["default"] == "auto"
+        memory_widget = loader["input"]["optional"]["memory_policy"][1]
+        assert memory_widget["options"] == ["Auto", "Keep", "Sleep", "Unload"] and memory_widget["default"] == "Auto"
         assert generate["input"]["optional"]["images"][1]["template"]["min"] == 0
         assert not installation.starts()
         if chromium:
@@ -219,11 +302,13 @@ def run(comfy, directory, chromium=None):
         assert entry["status"]["status_str"] == "success"
         assert chat_count() == 1
         assert api.enqueue(call, api.graph("test.basalt", profile="test.json", seed=True))[0] == 400
-        for node, field, value in (("1", "memory_policy", "keep"), ("2", "n", 2)):
-            unsupported = api.graph("test.basalt", profile="test.json")
-            unsupported[node]["inputs"][field] = value
-            _, job = api.enqueue(call, unsupported)
-            assert not api.result(api.history(call, job, time.monotonic() + 15))["success"]
+        unsupported = api.graph("test.basalt", profile="test.json")
+        unsupported["1"]["inputs"]["memory_policy"] = "Invalid"
+        assert api.enqueue(call, unsupported)[0] == 400
+        unsupported = api.graph("test.basalt", profile="test.json")
+        unsupported["2"]["inputs"]["n"] = 2
+        _, job = api.enqueue(call, unsupported)
+        assert not api.result(api.history(call, job, time.monotonic() + 15))["success"]
         assert chat_count() == 1
         assert "2" not in submit(api.graph("test.basalt", profile="test.json", seed=1))["cached_nodes"]
         assert "2" not in submit(api.graph("test.basalt", profile="test.json", sampling="custom"))["cached_nodes"]
@@ -262,6 +347,9 @@ def run(comfy, directory, chromium=None):
         run_history(call, installation)
         run_evidence_sample(comfy, directory, port, log, child.pid)
         run_vision_fixtures(comfy, cases, directory, port, log, child.pid)
+        stop()
+        from .upstream_memory_control import run_memory_control
+        run_memory_control(call, installation)
         count = chat_count()
         model.unlink()
         assert api.enqueue(call, workflow)[0] == 400
@@ -634,13 +722,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("comfy", type=Path)
     parser.add_argument("--chromium", type=Path, help="Also check the installed frontend using Playwright.")
+    parser.add_argument("--frontend-root", type=Path, help="Use a pinned frontend static build.")
     args = parser.parse_args()
     suite = unittest.defaultTestLoader.loadTestsFromName("tests.vision_cpu")
     if not unittest.TextTestRunner().run(suite).wasSuccessful():
         sys.exit(1)
     with tempfile.TemporaryDirectory(prefix="basalt-upstream-cpu-") as temporary:
         comfy = args.comfy.resolve()
-        run(comfy, Path(temporary), args.chromium)
+        run(comfy, Path(temporary), args.chromium, args.frontend_root)
         real_comfy_contracts(comfy)
         supplements = Path(temporary) / "supplements"
         supplements.mkdir()

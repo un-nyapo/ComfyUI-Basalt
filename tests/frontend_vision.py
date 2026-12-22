@@ -105,5 +105,47 @@ def run_frontend(port, chromium):
                 throw Error("Batch fixture must retain its saved images, seed, and typed links")
             }
         }""", batch_workflow)
+        page.evaluate("""async (workflow) => {
+            const { app } = await import('/scripts/app.js')
+            const check = (value, message) => { if (!value) throw Error(message) }
+            const tick = () => new Promise(resolve => requestAnimationFrame(resolve))
+            await app.loadGraphData(workflow)
+            const loader = app.graph.nodes.find(n => n.type === 'BasaltModelLoader')
+            const policy = loader.widgets.find(w => w.name === 'memory_policy')
+            check(policy?.value === 'Auto', 'Legacy workflow should use Auto memory policy')
+            policy.value = 'Keep'
+            const add = type => {
+                const node = window.LiteGraph.createNode(type)
+                app.graph.add(node)
+                return node
+            }
+            const links = []
+            for (const [type, sourceType, index, sinkType] of [
+                ['STRING', 'B4CpuControlSource', 0, 'B4CpuStringSink'],
+                ['IMAGE', 'B3CpuVisionFixture', 0, 'B4CpuImageSink'],
+                ['BASALT_MESSAGES', 'B4CpuControlSource', 2, 'B4CpuMessageSink'],
+            ]) {
+                const source = add(sourceType)
+                const control = add('BasaltMemoryControl')
+                const sink = add(sinkType)
+                source.connect(index, control, control.findInputSlot('value'))
+                await tick()
+                check(control.outputs[0].type === type, 'MatchType should resolve ' + type)
+                control.connect(0, sink, sink.findInputSlot('value'))
+                control.widgets.find(w => w.name === 'operation').value = 'Unload'
+                links.push([String(source.id), index, String(control.id), String(sink.id)])
+            }
+            await app.loadGraphData(JSON.parse(JSON.stringify(app.graph.serialize())))
+            await tick()
+            const prompt = (await app.graphToPrompt()).output
+            check(prompt[String(loader.id)].inputs.memory_policy === 'Keep', 'Memory Policy should survive save/reload')
+            for (const [source, index, control, sink] of links) {
+                check(JSON.stringify(prompt[control].inputs.value) === JSON.stringify([source, index]),
+                    'Memory Control input should survive save/reload')
+                check(prompt[control].inputs.operation === 'Unload', 'Operation should survive save/reload')
+                check(JSON.stringify(prompt[sink].inputs.value) === JSON.stringify([control, 0]),
+                    'Memory Control output link should survive save/reload')
+            }
+        }""", legacy)
         browser.close()
-    print("Frontend legacy workflow, Autogrow and Batch ports, save/reload and API export passed")
+    print("Frontend legacy workflow, Autogrow, Batch and Memory Control ports, save/reload and API export passed")

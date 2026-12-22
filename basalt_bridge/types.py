@@ -9,6 +9,25 @@ class Mode(str, Enum):
     EXTERNAL = "external"
 
 
+class MemoryPolicy(str, Enum):
+    AUTO = "auto"
+    KEEP = "keep"
+    SLEEP = "sleep"
+    UNLOAD = "unload"
+
+
+class MemoryControl(str, Enum):
+    SLEEP = "sleep"
+    UNLOAD = "unload"
+    SHUTDOWN = "shutdown"
+
+
+@dataclass(frozen=True)
+class MemoryResult:
+    operation: MemoryControl
+    changed: bool
+
+
 class Phase(str, Enum):
     STOPPED = "Stopped"
     STARTING = "Starting"
@@ -47,6 +66,7 @@ class ErrorCode(str, Enum):
     CONFLICT = "configuration_conflict"
     CANCELLED = "cancelled"
     STOP = "stop"
+    RAM = "ram"
 
 
 class BasaltError(Exception):
@@ -71,6 +91,7 @@ class ModelSpec:
     profile_digest: str | None = field(default=None, repr=False)
     profile_identity: tuple[str, tuple[int, int, int, int, int]] | None = field(default=None, repr=False)
     vision: str = "auto"
+    memory_policy: MemoryPolicy = MemoryPolicy.AUTO
 
 
 @dataclass(frozen=True)

@@ -2,20 +2,33 @@
 
 import hashlib
 import logging
+from dataclasses import replace
 
 import folder_paths
 from comfy_api.latest import ComfyExtension, io
 
 from .config import load_server_config
 from .generation import FLOAT_MAX, MAX_SEED, MAX_TOKENS, SAMPLING_DEFAULTS, chat_payload
-from .integration.images import IMAGE_NAMES, encode_batch, encode_images
+from .integration.images import IMAGE_NAMES, encode_batch, encode_images, validate_image_batch
 from .integration.models import KV_FORMATS, MAX_CONTEXT, PROFILE_FOLDER, VISION_OPTIONS, model_choices, model_spec, register_folders
 from .messages import Message, append_message, compose, history_images, validate_history, with_images
-from .types import BasaltError, ErrorCode, Mode, ModelSpec
+from .types import BasaltError, ErrorCode, MemoryControl, MemoryPolicy, Mode, ModelSpec
 
 BasaltModel = io.Custom("BASALT_MODEL")
 MessagesIO = io.Custom("BASALT_MESSAGES")
 _LOG = logging.getLogger(__name__)
+_MEMORY_POLICIES = {policy.value.title(): policy for policy in MemoryPolicy}
+_MEMORY_OPERATIONS = {operation.value.title(): operation for operation in MemoryControl}
+_CONTROL_TYPES = (io.String, io.Image, MessagesIO)
+
+
+def _memory_policy(config, value):
+    if type(value) is not str or value not in _MEMORY_POLICIES:
+        raise BasaltError(ErrorCode.CONFIG, "Select Auto, Keep, Sleep or Unload for Basalt memory policy.")
+    policy = _MEMORY_POLICIES[value]
+    if config.mode is Mode.EXTERNAL and policy is not MemoryPolicy.AUTO:
+        raise BasaltError(ErrorCode.PERMISSION, "External generation only accepts the Auto memory policy.")
+    return policy
 
 
 class BasaltModelLoader(io.ComfyNode):
@@ -39,6 +52,8 @@ class BasaltModelLoader(io.ComfyNode):
                 io.Int.Input("context_length", default=0, min=0, max=MAX_CONTEXT),
                 io.Combo.Input("kv_cache", options=["auto", *KV_FORMATS]),
                 io.Combo.Input("vision", options=list(VISION_OPTIONS), default="auto", optional=True),
+                io.Combo.Input("memory_policy", options=list(_MEMORY_POLICIES), default="Auto", optional=True,
+                               tooltip="Managed memory after generation. Auto hands memory back for other nodes."),
             ])
         return io.Schema(
             node_id="BasaltModelLoader", display_name="Basalt Model Loader", category="Basalt",
@@ -46,15 +61,16 @@ class BasaltModelLoader(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, profile="default", context_length=0, kv_cache="auto", vision="auto", **unsupported):
+    def execute(cls, model, profile="default", context_length=0, kv_cache="auto", vision="auto", memory_policy="Auto", **unsupported):
         if unsupported:
             raise BasaltError(ErrorCode.UNSUPPORTED, "Basalt Model Loader received an unsupported load setting.")
         config = load_server_config()
-        return io.NodeOutput(model_spec(folder_paths, config, model, profile, context_length, kv_cache, vision))
-
+        policy = _memory_policy(config, memory_policy)
+        spec = model_spec(folder_paths, config, model, profile, context_length, kv_cache, vision)
+        return io.NodeOutput(replace(spec, memory_policy=policy))
 
     @classmethod
-    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto", vision="auto", **unsupported):
+    def fingerprint_inputs(cls, model, profile="default", context_length=0, kv_cache="auto", vision="auto", memory_policy="Auto", **unsupported):
         from .integration.process import ProcessManager
         from .runtime import cache_available
 
@@ -62,10 +78,11 @@ class BasaltModelLoader(io.ComfyNode):
             config = load_server_config()
             if unsupported or config.mode is Mode.EXTERNAL or not cache_available(config):
                 return float("nan")
+            _memory_policy(config, memory_policy)
             spec = model_spec(folder_paths, config, model, profile, context_length, kv_cache, vision, report=False)
             plan = ProcessManager(config).prepare(spec)
             inputs = (plan.root, plan.executable, plan.python, plan.port, config.stop_on_exit,
-                      plan.config_json, plan.files, plan.environment, spec.vision, spec.profile_digest, spec.profile_identity)
+                      plan.config_json, plan.files, plan.environment, spec.vision, memory_policy, spec.profile_digest, spec.profile_identity)
             return hashlib.sha256(repr(inputs).encode("utf-8", errors="backslashreplace")).hexdigest()
         except (BasaltError, OSError):
             # Missing or linked selectors cannot authorize an older cached value.
@@ -96,10 +113,17 @@ def _generation_inputs():
     ]
 
 
+def _node_runtime(config):
+    from .runtime import get_runtime
+
+    runtime = get_runtime()
+    if config != runtime.config:
+        raise BasaltError(ErrorCode.CONFIG, "Basalt server settings changed. Restart ComfyUI to apply them.")
+    return runtime
+
+
 def _generation_setup(model, system_prompt, prompt, max_tokens, sampling_mode, seed, extra, display_name):
     from comfy.model_management import throw_exception_if_processing_interrupted
-
-    from .runtime import get_runtime
 
     if extra.keys() - {"sampling_mode." + key for key in SAMPLING_DEFAULTS}:
         raise BasaltError(ErrorCode.UNSUPPORTED, f"{display_name} received an unsupported input.")
@@ -107,12 +131,11 @@ def _generation_setup(model, system_prompt, prompt, max_tokens, sampling_mode, s
         raise BasaltError(ErrorCode.CONFIG, "Connect a Basalt Model Loader output.")
     payload = chat_payload(model, system_prompt, prompt, max_tokens, sampling_mode, seed)
     config = load_server_config()
-    runtime = get_runtime()
-    if config != runtime.config:
-        raise BasaltError(ErrorCode.CONFIG, "Basalt server settings changed. Restart ComfyUI to apply them.")
+    runtime = _node_runtime(config)
 
     def refresh():
-        return model_spec(folder_paths, config, *model.selection, report=False)
+        spec = model_spec(folder_paths, config, *model.selection, report=False)
+        return replace(spec, memory_policy=model.memory_policy)
 
     return payload, runtime, refresh, throw_exception_if_processing_interrupted
 
@@ -171,11 +194,15 @@ class BasaltGenerate(io.ComfyNode):
         history = validate_history(messages)
         encoded = encode_images(images, interrupt, retained=history_images(history))
         history = payload["messages"] = compose(history, system_prompt, prompt, encoded)
-        text, reasoning, limited = runtime.generate(model, payload, refresh=refresh, interrupt=interrupt)
-        if limited:
-            _LOG.warning("Basalt reached the output or context token limit.")
-        interrupt()
-        return io.NodeOutput(text, reasoning, validate_history((*history, Message("assistant", text))))
+
+        def publish(answer):
+            text, reasoning, limited = answer
+            if limited:
+                _LOG.warning("Basalt reached the output or context token limit.")
+            return io.NodeOutput(text, reasoning, validate_history((*history, Message("assistant", text))))
+
+        return runtime.generate(model, payload, refresh=refresh, interrupt=interrupt,
+                                publish=publish)
 
 
 class BasaltBatchGenerate(io.ComfyNode):
@@ -200,17 +227,81 @@ class BasaltBatchGenerate(io.ComfyNode):
         history = compose(messages, system_prompt, prompt, new_user=True)
         encoded = encode_batch(images, interrupt, retained=history_images(history))
         payload["messages"] = history
-        answers = runtime.generate_batch(model, payload, refresh=refresh, interrupt=interrupt, images=encoded)
-        text, reasoning, messages = [], [], []
-        for image, (reply, thought, limited) in zip(encoded, answers, strict=True):
-            if limited:
-                _LOG.warning("Basalt reached the output or context token limit.")
-            text.append(reply)
-            reasoning.append(thought)
-            sent = with_images(history, (image,))
-            messages.append(validate_history((*sent, Message("assistant", reply))))
-        interrupt()
-        return io.NodeOutput(text, reasoning, messages)
+
+        def publish(answers):
+            text, reasoning, histories = [], [], []
+            for image, (reply, thought, limited) in zip(encoded, answers, strict=True):
+                if limited:
+                    _LOG.warning("Basalt reached the output or context token limit.")
+                text.append(reply)
+                reasoning.append(thought)
+                sent = with_images(history, (image,))
+                histories.append(validate_history((*sent, Message("assistant", reply))))
+            return io.NodeOutput(text, reasoning, histories)
+
+        return runtime.generate_batch(model, payload, refresh=refresh, interrupt=interrupt, images=encoded,
+                                      publish=publish)
+
+
+class BasaltMemoryControl(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        template = io.MatchType.Template("value", _CONTROL_TYPES)
+        return io.Schema(
+            node_id="BasaltMemoryControl", display_name="Basalt Memory Control", category="Basalt",
+            is_input_list=True, not_idempotent=True,
+            inputs=[
+                io.MatchType.Input("value", template, extra_dict={"forceInput": True}),
+                io.Combo.Input("operation", options=list(_MEMORY_OPERATIONS)),
+            ],
+            outputs=[io.MatchType.Output(template, id="value", is_output_list=True)],
+        )
+
+    @classmethod
+    def validate_inputs(cls, input_types):
+        from comfy_execution.validation import validate_node_input
+
+        types, = input_types
+        source = types.get("value")
+        if source is None:
+            return "Connect a STRING, IMAGE or BASALT_MESSAGES link to Basalt Memory Control."
+        if not any(validate_node_input(source, kind.io_type) for kind in _CONTROL_TYPES):
+            return "Basalt Memory Control accepts STRING, IMAGE or BASALT_MESSAGES."
+        return True
+
+    @classmethod
+    def fingerprint_inputs(cls, **inputs):
+        return float("nan")
+
+    @classmethod
+    def execute(cls, value, operation):
+        import torch
+        from comfy.model_management import throw_exception_if_processing_interrupted as interrupt
+
+        if (not isinstance(operation, list) or len(operation) != 1 or type(operation[0]) is not str
+                or operation[0] not in _MEMORY_OPERATIONS):
+            raise BasaltError(ErrorCode.CONFIG, "Select one Basalt memory operation (Sleep, Unload or Shutdown).")
+        if not isinstance(value, list) or not value:
+            raise BasaltError(ErrorCode.CONFIG, "Connect a nonempty list to Basalt Memory Control.")
+        kind = None
+        for item in value:
+            interrupt()
+            if type(item) is str:
+                current = io.String
+            elif isinstance(item, torch.Tensor):
+                validate_image_batch(item)
+                current = io.Image
+            elif type(item) is tuple:
+                validate_history(item)
+                current = MessagesIO
+            else:
+                raise BasaltError(ErrorCode.CONFIG, "Basalt Memory Control accepts STRING, IMAGE or BASALT_MESSAGES.")
+            if kind is not None and current is not kind:
+                raise BasaltError(ErrorCode.CONFIG, "Basalt Memory Control requires one type across the whole list.")
+            kind = current
+        runtime = _node_runtime(load_server_config())
+        return runtime.memory_control(_MEMORY_OPERATIONS[operation[0]], interrupt=interrupt,
+                                      publish=lambda _: io.NodeOutput(value))
 
 
 def _validate_prompt_types(data):
@@ -224,7 +315,9 @@ def _validate_prompt_types(data):
         inputs = node["inputs"]
         node_type = node.get("class_type")
         if node_type == "BasaltModelLoader":
-            types = {"context_length": (int,), "vision": (str,)}
+            types = {"context_length": (int,), "vision": (str,), "memory_policy": (str,)}
+        elif node_type == "BasaltMemoryControl":
+            types = {"operation": (str,)}
         elif node_type in ("BasaltGenerate", "BasaltBatchGenerate", "BasaltMessages"):
             types = ({"role": (str,), "content": (str,)} if node_type == "BasaltMessages" else
                      {"seed": (int,), "max_tokens": (int,), "prompt": (str,), "system_prompt": (str,)})
@@ -274,4 +367,4 @@ class BasaltExtension(ComfyExtension):
                 server.add_on_prompt_handler(_validate_prompt_types)
 
     async def get_node_list(self):
-        return [BasaltModelLoader, BasaltGenerate, BasaltBatchGenerate, BasaltMessages]
+        return [BasaltModelLoader, BasaltGenerate, BasaltBatchGenerate, BasaltMessages, BasaltMemoryControl]
