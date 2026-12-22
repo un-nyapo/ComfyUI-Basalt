@@ -36,7 +36,10 @@ class Memory:
     def used(self, pid):
         return 0
 
-    def prepare(self, *, waking):
+    def recheck(self, *, waking, check):
+        check()
+
+    def prepare(self, *, waking, check):
         pass
 
     def can_sleep(self, pid):

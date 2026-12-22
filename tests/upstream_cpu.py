@@ -79,15 +79,16 @@ class BatchSink:
         return {"ui": {"rows": rows}, "result": ()}
 
 class Memory:
-    wake_mib = None
-
     def __init__(self, root):
         self.root = Path(root)
 
     def used(self, pid):
         return 1024
 
-    def prepare(self, *, waking):
+    def recheck(self, *, waking, check):
+        check()
+
+    def prepare(self, *, waking, check):
         pass
 
     def can_sleep(self, pid):

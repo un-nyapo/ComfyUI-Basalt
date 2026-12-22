@@ -278,8 +278,12 @@ class Runtime:
             return child, generation, snapshot
 
         if child is not None:
-            self._end_child(child)
-            if not request.may_start:
+            # A status read must not discard the last GPU owner before release.
+            if self._gpu_owner and self._gpu_owner[0] is child:
+                self._stop_gpu_owner(child)
+            else:
+                self._end_child(child)
+            if not request.may_start or request.check is not None:
                 raise BasaltError(ErrorCode.EXITED, "The owned Basalt child exited. Request a new start.")
         deadline = time.monotonic() + self._timing.startup
         self._processes.validate_python(request.plan, deadline)
@@ -412,7 +416,10 @@ class Runtime:
             vision = request.vision
         greedy = "thinking_temperature" in payload
         until = time.monotonic() + self._timing.generate
-        while not self._queue.acquire(timeout=0.1):
+        with self._lock:
+            if self._generate is not None and self._generate.thread == threading.get_ident():
+                raise BasaltError(ErrorCode.CONFLICT, "Basalt Generate cannot wait for itself.")
+        while not self._queue.acquire(timeout=min(0.1, max(0, until - time.monotonic()))):
             interrupt()
             with self._lock:
                 if epoch != self._stop_epoch:
@@ -424,6 +431,8 @@ class Runtime:
             with self._lock:
                 if epoch != self._stop_epoch or self._stopping or self._exiting:
                     raise self._cancelled()
+                if time.monotonic() >= until:
+                    raise BasaltError(ErrorCode.DEADLINE, "Waiting for the Basalt operation exceeded its deadline.")
                 if self._cleanup_failed or self._gpu_fault:
                     raise BasaltError(ErrorCode.STOP, "Previous Managed GPU release is unverified. Verify GPU and retry stop or restart ComfyUI after recovery.")
                 if self._read:
@@ -439,17 +448,18 @@ class Runtime:
                 else:
                     requests = (request,)
                 if self.config.mode is Mode.EXTERNAL:
-                    return self._external_generate(model, requests, operation, greedy=greedy)
-                answers = self._managed_generate(model, requests, operation, refresh, vision=vision, greedy=greedy)
-                with self._lock:
-                    operation.check()
-                    if self._stopping is not None or epoch != self._stop_epoch:
-                        raise self._cancelled()
-                    return answers
+                    answers = self._external_generate(model, requests, operation, greedy=greedy)
+                else:
+                    answers = self._managed_generate(model, requests, operation, refresh, vision=vision, greedy=greedy)
+                operation.check()
             finally:
                 with self._lock:
                     self._generate = None
                     operation.finished.set()
+                    cancelled = self._stopping is not None or epoch != self._stop_epoch
+            if cancelled:
+                raise self._cancelled()
+            return answers
         finally:
             self._queue.release()
 
@@ -548,8 +558,30 @@ class Runtime:
             if model != refresh() or plan != self._processes.prepare(model, images=vision):
                 raise BasaltError(ErrorCode.CONFLICT, "Model or launch configuration changed. Re-queue the workflow.")
 
+        def check_preparation():
+            operation.check()
+            if time.monotonic() >= deadline:
+                raise BasaltError(ErrorCode.DEADLINE, "Managed Load or Wake preparation exceeded its deadline.")
+            if child is not None and not child.verify_listener():
+                raise BasaltError(ErrorCode.OWNERSHIP, "Managed ownership changed during GPU preparation.")
+
+        def prepare_memory(waking):
+            nonlocal prepared
+            check_preparation()
+            if prepared:
+                memory.recheck(waking=waking, check=check_preparation)
+            else:
+                memory.prepare(waking=waking, check=check_preparation)
+                prepared = True
+            check_model()
+            check_preparation()
+
+        deadline = time.monotonic() + self._timing.load
+        prepared = False
+        child = None
         plan = self._processes.prepare(model, images=vision)
         check_model()
+        check_preparation()
         with self._lock:
             old = self._child
             old_plan = self._plan
@@ -558,19 +590,15 @@ class Runtime:
             old = None
         memory = (self._gpu_owner[1] if self._gpu_owner and self._gpu_owner[0] is old and old is not None
                   else self._memory_factory(model.gpu, plan.environment))
-        child = None
         client = None
         generation = None
-        cold_prepared = old is None
         attempted = False
         failure = None
         answers = []
         try:
             operation.check()
-            if cold_prepared:
-                memory.prepare(waking=False)
-                check_model()
-                operation.check()
+            if old is None:
+                prepare_memory(False)
             state = self._ensure_plan(plan, operation)
             with self._lock:
                 child = self._child
@@ -578,7 +606,7 @@ class Runtime:
             if child is None or generation != state.generation:
                 raise self._cancelled()
             self._gpu_owner = (child, memory)
-            if cold_prepared:
+            if old is None:
                 self._log_load_configuration(model, generation, plan.vision)
             client = self._managed_client(child)
             live = self._idle(client, child, generation, model.model_id, time.monotonic() + self._timing.settle,
@@ -594,10 +622,7 @@ class Runtime:
                 child = old = None
                 operation.check()
                 memory = self._memory_factory(model.gpu, plan.environment)
-                memory.prepare(waking=False)
-                cold_prepared = True
-                check_model()
-                operation.check()
+                prepare_memory(False)
                 state = self._ensure_plan(plan, operation)
                 with self._lock:
                     child, generation = self._child, self._generation
@@ -612,10 +637,7 @@ class Runtime:
                     raise BasaltError(ErrorCode.INCONSISTENT, "Managed restart did not clear the GPU hold.")
                 phase = ModelPhase.UNLOADED
             if phase in (ModelPhase.ASLEEP, ModelPhase.UNLOADED):
-                if not cold_prepared:
-                    memory.prepare(waking=phase is ModelPhase.ASLEEP)
-                operation.check()
-                check_model()
+                prepare_memory(phase is ModelPhase.ASLEEP)
                 attempted = True
                 if live.external_sleep and phase is ModelPhase.ASLEEP:
                     self._control(client, PostRoute.WAKE, {}, "awake", self._timing.load, check_live)

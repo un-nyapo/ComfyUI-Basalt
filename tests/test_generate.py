@@ -6,6 +6,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from basalt_bridge.config import ServerConfig
 from basalt_bridge.generation import chat_payload, chat_result
@@ -97,7 +98,10 @@ class GPUStub:
         self.sleep = sleep
         self.is_released = released
 
-    def prepare(self, *, waking):
+    def recheck(self, *, waking, check):
+        check()
+
+    def prepare(self, *, waking, check):
         self.events.append(("prepare", waking))
 
     def used(self, pid):
@@ -153,6 +157,7 @@ class ManagedGenerateTests(unittest.TestCase):
         self.assertEqual(state.models[0].phase.value, "Unloaded")
         self.generate()
         self.assertEqual(len(self.install.starts()), 2)
+        self.assertEqual(self.events.count(("prepare", False)), 2)
         self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/sleep", "/v1/unload"] * 2)
 
     def test_b08_lost_sleep_response_reconciles_without_resend(self):
@@ -231,7 +236,7 @@ class ManagedGenerateTests(unittest.TestCase):
         previous = self.routes()
         self.assertEqual(previous[-1], "/sleep")
 
-        def shortfall(*, waking):
+        def shortfall(*, waking, check):
             self.assertTrue(waking)
             raise BasaltError(ErrorCode.UNSUPPORTED, "RAM after preparation is insufficient.")
 
@@ -239,3 +244,83 @@ class ManagedGenerateTests(unittest.TestCase):
         with self.assertRaisesRegex(BasaltError, "RAM after preparation"):
             self.generate()
         self.assertEqual(self.routes(), previous)
+
+    def test_cold_start_rechecks_before_load_without_repeating_eviction(self):
+        self.memory.recheck = Mock(side_effect=BasaltError(ErrorCode.UNSUPPORTED, "RAM changed"))
+        with self.assertRaisesRegex(BasaltError, "RAM changed"):
+            self.generate()
+        self.assertEqual(self.events.count(("prepare", False)), 1)
+        self.memory.recheck.assert_called_once()
+        self.assertEqual(self.routes(), [])
+
+    def test_same_plan_awake_reuses_without_prepare_or_load(self):
+        model = self.install.model
+        self.runtime.ensure_ready(model)
+        client = self.runtime._managed_client(self.runtime._child)
+        self.runtime._control(client, PostRoute.LOAD, {"model": model.model_id}, "loaded", 1)
+        self.generate()
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/sleep"])
+        self.assertEqual([name for name, _ in self.events], ["release"])
+
+    def test_wake_internal_reload_and_lost_response_never_redispatch(self):
+        for lost in (False, True):
+            with self.subTest(lost=lost):
+                self.runtime.stop()
+                self.install.behavior("b2_wake_reload_lost" if lost else "b2_wake_reload")
+                self.generate()
+                start = len(self.routes())
+                if lost:
+                    with self.assertRaises(BasaltError):
+                        self.generate()
+                else:
+                    self.generate()
+                expected = ["/wake", "/sleep"] if lost else ["/wake", "/v1/chat/completions", "/sleep"]
+                self.assertEqual(self.routes()[start:], expected)
+        self.assertEqual((self.install.root / "internal_reloads").read_text().splitlines(), ["sample"] * 2)
+
+    def test_insufficient_headroom_unloads_without_sleep(self):
+        self.memory.sleep = False
+        self.generate()
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/v1/unload"])
+        self.assertEqual(self.events[-1][0], "release")
+
+    def test_interrupt_during_return_suppresses_output_after_release(self):
+        def interrupt():
+            if self.events and self.events[-1][0] == "release":
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.generate(interrupt=interrupt)
+        self.assertEqual(self.routes(), ["/v1/load", "/v1/chat/completions", "/sleep"])
+        self.assertTrue(self.runtime.status().external_sleep)
+
+    def test_reentrant_generate_rejected_without_waiting_for_own_lock(self):
+        def prepare(**kwargs):
+            with self.assertRaises(BasaltError) as error:
+                self.generate()
+            self.assertEqual(error.exception.code, ErrorCode.CONFLICT)
+        self.memory.prepare = prepare
+        self.generate()
+        self.assertEqual(len(self.install.starts()), 1)
+
+    def test_expired_preparation_never_starts_child(self):
+        self.runtime._timing = dataclasses.replace(self.runtime._timing, load=0)
+        with self.assertRaises(BasaltError) as error:
+            self.generate()
+        self.assertIs(error.exception.code, ErrorCode.DEADLINE)
+        self.assertFalse(self.events)
+        self.assertFalse(self.install.starts())
+
+    def test_status_after_child_exit_retains_unverified_gpu_owner(self):
+        self.generate()
+        child = self.runtime._child
+        self.memory.is_released = False
+        try:
+            with patch.object(child, "alive", return_value=False):
+                self.runtime.status()
+            with self.assertRaises(BasaltError) as error:
+                self.generate()
+            self.assertEqual(error.exception.code, ErrorCode.STOP)
+            self.assertEqual(len(self.install.starts()), 1)
+        finally:
+            self.memory.is_released = True
