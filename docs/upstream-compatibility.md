@@ -301,3 +301,8 @@ B-2 の正式対応下限は ComfyUI 0.47.0、Frontend 1.61.13、Basalt 0.7.3。
 ## B-3C の会話履歴
 
 2026-12-18 に同じ固定 SHA の 0.7.3／0.8.0 で、OpenAI 変換が `content` と `reasoning_content` を別に扱うことを確認した。Bridge は応答の `content` をそのまま履歴に入れ、構造化された reasoning は別出力に残す。両版は assistant 本文の冒頭にある完全な `<think>…</think>` ブロックをテンプレート向けに保持する。このため本文に含まれるタグを上流が思考として扱う場合がある。固定版試験でも OpenAI 変換とタグ処理を確認する。[0.7.3 のタグ処理](https://github.com/jesdga95/basalt/blob/7bfd9828d1e3884098b591988b09e1d44c4429a0/serve/frontend.py#L498-L539) · [0.8.0 のタグ処理](https://github.com/jesdga95/basalt/blob/bb70ebecd4fa0a0413aceaa42922f36b3fe810b7/serve/frontend.py#L499-L540)
+
+## B-4R-1 の再確認（2026-12-22 JST）
+
+- ComfyUI 0.47.0 (`7f20a415bf002e077efb04698fe8e49bf610a01c`) と 0.49.0 (`48fda4d98b8af6057f294cc2e41f2d1750149455`) の `main.py:342–360`、`execution.py:841–844`、`comfy/memory_management.py:239–251`、`comfy_execution/caching.py:ram_release` を確認。回収目標は ComfyUI の virtual_memory_available 基準。無効時も余裕量に 0 が入る。`comfy/model_management.py:LoadedModel, free_memory` は keep_loaded を等値で照合し、要求量から現在の空きを引いて部分退避を判断する。
+- Basalt 0.7.3 (`7bfd9828d1e3884098b591988b09e1d44c4429a0`) と 0.8.0 (`bb70ebecd4fa0a0413aceaa42922f36b3fe810b7`) の `serve/engine/process_control.py:EngineControl.sleep` と `serve/service_load.py:_wake, _wake_vram_check` を確認。Sleep 直前の総使用量には縮小前の Expert Cache が含まれる。Wake は復元に失敗すると内部で再ロードし得る。ここではソース確認のみ。GPU 実行の受入は R-3。

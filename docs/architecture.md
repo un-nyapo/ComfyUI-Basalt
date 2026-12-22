@@ -50,7 +50,7 @@ Loaderは不変の `ModelSpec` を生成する。ローカルモデルはComfyUI
 
 1. 排他取得後に状態、対象GPU、空きVRAM・RAM、およびBasaltの能力を確認する。
 2. 必要な場合はComfyUIが管理するモデルを既存の手段で解放する。CPUへの退避やピン留め済みRAM、物理GPUと各プロセスのデバイス番号の対応を考慮する。
-3. Managedでは必要な起動、Load、Wake、再利用、切替を行う。Auto は各論理実行の中で GPU を確保する。Generate は一つの Chat、B-3B の Batch Generate は複数の独立 Chat を同じトランザクションで処理する。Externalでは許可された推論経路を利用する。
+3. Managedでは必要な起動、Load、Wake、再利用、切替を行う。[B-4R](b-4r.md) では Runtime が退避を論理実行ごとに一度に制限し、ManagedMemory が対象選択、退避費用、回収と再測定を担当する。Auto は各論理実行の中で GPU を確保する。Generate は一つの Chat、B-3B の Batch Generate は複数の独立 Chat を同じトランザクションで処理する。Externalでは許可された推論経路を利用する。
 4. 初期のManaged Autoでは、Generate全体の推論完了時にGPUを原則として解放する。全体Sleepを優先し、安全に実行できない場合はRAMと観測済みの状態に基づきUnload等を選ぶ。この後処理はGenerate全体に対して一度行う。明示方針は選択どおりに処理し、SleepやUnloadの失敗時はその操作のエラーを返す。[メモリ方針](design.md#b-0c-メモリ方針)
 5. 返却の確認を伴う方針では、操作結果、再照会、必要なOS計測を照合する。解放を確認してから出力を返し、確認できなければ理由付きエラーで終了する。上流のRAM guardとLinuxの `MemAvailable` などを利用できるが、計測は時点情報である。退避後のComfyUI側のRAM使用量も受入で観測する。
 

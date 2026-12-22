@@ -8,7 +8,7 @@
 | B-1 | 接続、能力・状態、サーバー自動起動と終了、所有権 | **正式受入済み。** Gentoo の G01〜G10 と GPU 不要の自動テスト・CI が成功。[正式受入記録](b-1-server-management.md#b-1-正式受入記録) |
 | B-2 | モデル探索・Loader・基本テキストGenerate・基本キャッシュ | **正式受入・統合済み。** Gentoo の累積 G01〜G14 が全件 PASS。共有 GPU は標準の直列実行で確認。[正式受入記録](b-2-acceptance-record.md) |
 | B-3 | Vision、一括画像入力、専用 Batch Generate、Messages | **正式受入済み。** Gentoo の G01〜G18 は18/18 PASS。PR #4 はドラフトで最終レビュー待ち。[B-3 の工程と設計ゲート](#b-3-の工程) |
-| B-4 | Autoメモリ管理の拡張、明示制御、ComfyUI実機連携 | MOSS Imageとの双方向切替を含むVRAM／RAMの受け渡しを実測。 |
+| B-4R | [Managed Auto の再設計](b-4r.md)、明示制御、実機連携 | 通常のデスクトップで画像生成と LLM を双方向に切り替え、RAM と VRAM を実測。 |
 | B-5 | 詳細Sampling／モデル設定、Thinking、統計、キャッシュ拡張 | 上流対応と明示設定の扱い、分離・計測、キャッシュを検証。 |
 | B-6 | 環境設定UI、Profile／モデル管理、エラー表示 | 設定手順と利用者が操作できる回復案を確認。 |
 | B-7 | 最終受入、README、サンプル、リリース準備 | 確認した対応環境と再現可能な手順を公開。 |
@@ -108,6 +108,10 @@ JSON 設定のエラー表示は受入ツールの今後の改善事項として
 | B-3B | 専用 Batch Generate、標準 list、バッチ単位のトランザクション。R01 再レビューを含め段階承認済み。[実装と確認](b-3b-batch.md) |
 | B-3C | Messages と両 Generate の統合、会話・画像履歴。R01 再レビュー PASS、工程承認済み。Gentoo 試験対象は `56f3d0433384285da8c44d6de4d5d8a27847c104`。[実装と受入手順](b-3c-messages.md) |
 | B-3 正式受入 | G15 の最終補足証跡を照合し、ユーザーが保留解除と Gentoo の18/18 PASS を承認。FAIL・保留0件。[正式受入記録](b-3-gentoo-record.md) |
-| B-3 統合と B-4 着手 | PR #4 はドラフトで最終レビュー待ち。B-3 の統合後に B-4 に進む。B-4 は明示的なメモリ制御と MOSS Image の双方向切替を扱う。 |
+| B-3 統合 | PR #4 を統合済み。B-4R は 464685e から開始。旧 B-4 は比較用に保存。 |
+| B-4R-1 | 既存 Auto の内部実装と GPU 不要試験。 |
+| B-4R-2 | Memory Policy と Memory Control、各方針・キャッシュ・実行順と旧ワークフローの検証。 |
+| B-4R-3 | Gentoo で Firefox と通常の拡張を有効にし、Qwen4、Vision、Batch、Keep と明示解放、SD1.5 等との切替を検証。 |
+| B-4R-4 | 実測結果と制約をレビューし、受入後に統合。 |
 
 旧案の Generate 内 Individual／Together 切替は、一括認識の Generate と独立認識の Batch Generate に改めた。同一入力の複数回答は、用途と専用ノードの責務が具体化するまで延期する。
