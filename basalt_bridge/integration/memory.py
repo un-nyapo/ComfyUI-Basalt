@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -272,13 +273,17 @@ class ManagedMemory:
             _LOG.warning("Managed Auto could not reclaim inactive RAM cache. Rechecking available RAM.")
         check()
 
-    def _evict(self, entry, patcher_id):
+    def _current_candidate(self, entry, patcher_ref, entries):
+        if not any(item is entry for item in entries):
+            return False
+        patcher = patcher_ref()
+        return patcher is not None and entry.model is patcher and self._eligible(entry, entries)
+
+    def _evict(self, entry, patcher_ref):
         # Size queries and the last interrupt check can run extension code.
         # Never use a stale keep list or move a replacement patcher.
         entries = self._inventory()
-        if not any(item is entry for item in entries) or not self._eligible(entry, entries):
-            return False
-        if id(entry.model) != patcher_id:
+        if not self._current_candidate(entry, patcher_ref, entries):
             return False
         keep = [other for other in entries if other is not entry]
         try:
@@ -292,18 +297,17 @@ class ManagedMemory:
 
     def _offload_models(self, margin, check):
         entries = self._inventory()
-        candidates = [entry for entry in entries if self._eligible(entry, entries)]
+        # Reclaiming an earlier candidate can switch a later LoadedModel to
+        # its parent. Snapshot all patchers up front without keeping them alive.
+        candidates = [(entry, weakref.ref(entry.model)) for entry in entries if self._eligible(entry, entries)]
         if len(candidates) > 1:
-            candidates.sort(key=_priority)
-        # Keep only the original LoadedModel identities. Holding a strong
-        # reference to a patcher here would prevent cache reclamation.
+            candidates.sort(key=lambda item: _priority(item[0]))
         recovery_goal = 0
-        for entry in candidates:
-            patcher_id = id(entry.model)
+        for entry, patcher_ref in candidates:
             for attempt in range(2):
                 check()
                 entries = self._inventory()
-                if not any(item is entry for item in entries) or not self._eligible(entry, entries):
+                if not self._current_candidate(entry, patcher_ref, entries):
                     break
                 cost = _eviction_cost(entry)
                 if not cost:
@@ -319,7 +323,7 @@ class ManagedMemory:
                     continue
 
                 check()
-                if not self._evict(entry, patcher_id):
+                if not self._evict(entry, patcher_ref):
                     break
                 ram = _ram()
                 card = self._card()

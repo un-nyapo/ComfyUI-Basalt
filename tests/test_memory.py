@@ -1,4 +1,5 @@
 import unittest
+import weakref
 from contextlib import nullcontext
 from dataclasses import replace
 from io import StringIO
@@ -59,10 +60,14 @@ class RAMTests(unittest.TestCase):
                     memory._ram()
 
 
+class Patcher(SimpleNamespace):
+    """Support weak references like ComfyUI's ModelPatcher."""
+
+
 class Entry:
     def __init__(self, loaded=GIB, total=GIB, device="cuda:1", offload="cpu"):
         self.device = device
-        self.model = SimpleNamespace(offload_device=offload, model=object())
+        self.model = Patcher(offload_device=offload, model=object())
         self.model_loaded_memory = Mock(return_value=loaded)
         self.model_memory = Mock(return_value=total)
         self.is_dead = Mock(return_value=False)
@@ -188,6 +193,50 @@ class PrepareTests(unittest.TestCase):
 
         self.release.side_effect = recover
         self.prepare()
+        self.mm.free_memory.assert_not_called()
+
+    def test_first_recovery_replacing_later_patcher_skips_later_candidate(self):
+        first, later = Entry(GIB, 4 * GIB), Entry()
+        self.entries[:] = [first, later]
+        self.ram = replace(self.ram, available=MARGIN)
+        original = later.model
+
+        def recover(*args, **kwargs):
+            self.ram = replace(self.ram, available=32 * GIB)
+            later.model = Patcher(**vars(original))  # Equal values, distinct identity.
+            later.model_loaded_memory.reset_mock()  # Ignore the initial priority query.
+
+        self.release.side_effect = recover
+        self.prepare()
+        self.release.assert_called_once()
+        self.mm.free_memory.assert_called_once()
+        self.assertEqual(self.mm.free_memory.call_args.kwargs["keep_loaded"], [later])
+        later.model_loaded_memory.assert_not_called()
+        self.assertIsNot(later.model, original)
+
+    def test_patcher_disappearing_during_previous_eviction_is_not_retained(self):
+        first, later = Entry(GIB, 4 * GIB), Entry()
+        self.entries[:] = [first, later]
+        original = weakref.ref(later.model)
+        collected = []
+
+        def evict(*args, **kwargs):
+            later.model = None
+            collected.append(original() is None)
+
+        self.mm.free_memory.side_effect = evict
+        self.prepare()
+        self.assertEqual(collected, [True])
+
+    def test_last_check_replacing_patcher_skips_eviction(self):
+        entry = Entry()
+        self.entries.append(entry)
+
+        def check():
+            if entry.model_loaded_memory.called:
+                entry.model = Entry().model
+
+        self.prepare(check=check)
         self.mm.free_memory.assert_not_called()
 
     def test_insufficient_measured_ram_skips_to_smaller_no_progress_once(self):
