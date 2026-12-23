@@ -1,6 +1,6 @@
 # B-4R-3C　Gentoo での Managed Memory Control
 
-**実機試験の準備。実施・受入は未了。** [Draft PR #6](https://github.com/un-nyapo/ComfyUI-Basalt/pull/6) の独立レビュー後、ユーザーが実施する。[3B の記録](b-4r-3b-gentoo-record.md) と同じ通常環境で、試行専用の新規 ComfyUI ホストを1回だけ起動する。G08a から G13 まで同じ Bash、ホスト、ログ、モデル、Profile を使う。
+**[G08a〜G13 段階受入 8/8 PASS](b-4r-3c-gentoo-record.md)。終了回収も PASS。** 以下は[実機対象 SHA に固定した試験時の手順](https://github.com/un-nyapo/ComfyUI-Basalt/blob/687b3c785aabeb6925dffc6a184beafc6d0d83ad/docs/b-4r-3c-gentoo.md)。記録公開後のブランチ先端は試験対象と異なる。[3B の記録](b-4r-3b-gentoo-record.md) と同じ通常環境で、試行専用の新規 ComfyUI ホストを1回だけ起動する。G08a から G13 まで同じ Bash、ホスト、ログ、モデル、Profile を使う。
 
 ## 1　新しい Bash で対象を固定する
 
@@ -290,4 +290,4 @@ notes にケースごとの本文目視結果、キャッシュ、実行順と�
 )
 ```
 
-一覧・件数と SHA-256 検証の成功を確認し、アーカイブと検証ファイルを /tmp 外へ退避する。共有は確認済みの2ファイルに限定する。試験結果の受入判断は別途行う。
+一覧・件数と SHA-256 検証の成功を確認し、アーカイブと検証ファイルを /tmp 外へ退避する。共有は確認済みの2ファイルに限定する。
