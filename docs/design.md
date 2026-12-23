@@ -15,7 +15,7 @@ ComfyUIをワークフローの主体とし、Basaltは独立した外部推論�
 | Basalt Batch Generate | 一つのIMAGEバッチをフレーム順に独立推論する（B-3B） |
 | Basalt Advanced Sampling Settings | 基本Generate以外の専門的推論設定 |
 | Basalt Advanced Model Settings | GPU配置やエンジン固有の専門的ロード設定 |
-| Basalt Memory Control | Sleep、Wake、Unload、Shutdownの明示実行 |
+| Basalt Memory Control | Sleep、Unload、Shutdown の明示実行と値の受け渡し |
 | Basalt Messages | 明示的な会話履歴の組み立て |
 | Basalt Statistics | 取得できた統計の抽出・表示 |
 
@@ -73,7 +73,7 @@ Managedの初期範囲は管理サーバー1つ、同時に常駐するロード
 | Sleep | Sleepを明示指定する。失敗を伝え、別操作には自動で置き換えない。 |
 | Unload | Unloadを明示指定する。失敗を伝え、別操作には自動で置き換えない。 |
 
-Managedでは排他下で必要なメモリを確認し、必要に応じてComfyUI管理モデルを解放してからLoad / Wake / Reuseを行う。AutoなどGPUを返却する方針では、解放を確認してから結果を後続へ渡す。確認できない場合は結果を渡さず、理由付きエラーで実行を終了する。明示操作の候補 `model`、`passthrough`、`action` はグラフ依存で実行順を表し、ShutdownはMemory Controlなどから実行する。キャッシュとの整合はB-4の実装条件とする。
+[B-4R](b-4r.md) では Managed の Load / Wake 前に、排他下で RAM に収まる ComfyUI 管理モデルを順に退避する。同じ実効構成で Awake ならそのまま再利用する。AutoなどGPUを返却する方針では、解放を確認してから結果を後続へ渡す。確認できない場合は結果を渡さず、理由付きエラーで実行を終了する。Memory Control の `value` 接続で実行順を定め、`operation` で操作を指定する。上流の値がキャッシュ済みでも、実行経路上の Control は再評価する。
 
 Externalの場合は非干渉を優先する。共有GPUを解放できるとの表示は管理権限と確認結果を要する。RAMへの退避が後続処理に与える影響と異常時の扱いは[内部アーキテクチャ](architecture.md#実行とメモリの受け渡し)を参照する。
 

@@ -182,7 +182,13 @@ for _ in range(300):
                 phase = "loaded"
                 return self.reply(200, {"status": "loaded"})
             if self.path == "/wake" and payload == {}:
+                if behavior.startswith("b2_wake_reload"):
+                    phase = "unloaded"
+                    with (Path.cwd() / "internal_reloads").open("a") as stream:
+                        print(model, file=stream)
                 phase, hold_gpu = "loaded", False
+                if behavior == "b2_wake_reload_lost":
+                    return
                 return self.reply(200, {"status": "awake"})
             if self.path == "/sleep" and payload == {}:
                 if behavior == "b2_no_ram":
@@ -194,6 +200,8 @@ for _ in range(300):
                     return
                 return self.reply(200, {"status": "asleep"})
             if self.path == "/v1/unload":
+                if behavior == "b2_unload_busy":
+                    return self.reply(409, {"status": "busy"})
                 if behavior == "b2_stays_awake":
                     return self.reply(200, {"status": "unloaded"})
                 phase = "unloaded"

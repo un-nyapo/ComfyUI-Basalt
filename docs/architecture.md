@@ -44,14 +44,14 @@ Loaderは不変の `ModelSpec` を生成する。ローカルモデルはComfyUI
 
 キャッシュはComfyUI標準を利用する。LLM入力、画像、履歴、Seed、Sampling、実効ロード構成、Profileやモデルの変更をキャッシュの判断に反映する。モデルの置換や更新はファイル一覧の変化だけに依存しない。External は同じモデル ID で実体が交換され得るため、B-2 では各要求で再評価する。同一構成のSleep / Wake、再起動、後続画像生成側だけのSeed変更で不要な再推論を起こさない。再現性は実行条件が一致する範囲を対象にする。
 
-キャッシュされたGenerateはRuntimeを通らない。Keepから残ったGPU常駐、GPU返却に必要な副作用、明示操作用ノードの実行の扱いをB-2/B-4の受入項目に含める。Memory Controlは接続による順序と、到達した実行ごとに変化するfingerprintなどの候補で副作用を表す。キャッシュ済み出力・部分実行・複数入力で実際にどう動くかを検証する。
+キャッシュされた Generate は Runtime を通らない。Memory Policy は Loader の fingerprint に含め、起動構成から外す。Memory Control は V3 MatchType と list 入出力で値の依存関係を保つ。非冪等の指定と毎回変化する fingerprint を使い、プロンプトに含まれる事前計算済みの `is_changed` は受け入れない。
 
 ## 実行とメモリの受け渡し
 
 1. 排他取得後に状態、対象GPU、空きVRAM・RAM、およびBasaltの能力を確認する。
 2. 必要な場合はComfyUIが管理するモデルを既存の手段で解放する。CPUへの退避やピン留め済みRAM、物理GPUと各プロセスのデバイス番号の対応を考慮する。
-3. Managedでは必要な起動、Load、Wake、再利用、切替を行う。Auto は各論理実行の中で GPU を確保する。Generate は一つの Chat、B-3B の Batch Generate は複数の独立 Chat を同じトランザクションで処理する。Externalでは許可された推論経路を利用する。
-4. 初期のManaged Autoでは、Generate全体の推論完了時にGPUを原則として解放する。全体Sleepを優先し、安全に実行できない場合はRAMと観測済みの状態に基づきUnload等を選ぶ。この後処理はGenerate全体に対して一度行う。明示方針は選択どおりに処理し、SleepやUnloadの失敗時はその操作のエラーを返す。[メモリ方針](design.md#b-0c-メモリ方針)
+3. Managedでは必要な起動、Load、Wake、再利用、切替を行う。[B-4R](b-4r.md) では Runtime が退避を論理実行ごとに一度に制限し、ManagedMemory が対象選択、退避費用、回収と再測定を担当する。Auto は各論理実行の中で GPU を確保する。Generate は一つの Chat、B-3B の Batch Generate は複数の独立 Chat を同じトランザクションで処理する。Externalでは許可された推論経路を利用する。
+4. Generate と Batch Generate は論理実行の末尾で一度だけ [Memory Policy](b-4r.md) を適用する。Keep は Awake、Auto は GPU 返却、明示 Sleep／Unload は要求した状態と GPU 返却を確認する。明示操作の失敗後に所有資源を回収できても、その操作のエラーを返す。
 5. 返却の確認を伴う方針では、操作結果、再照会、必要なOS計測を照合する。解放を確認してから出力を返し、確認できなければ理由付きエラーで終了する。上流のRAM guardとLinuxの `MemAvailable` などを利用できるが、計測は時点情報である。退避後のComfyUI側のRAM使用量も受入で観測する。
 
 中断時はクライアントの接続を閉じ、結果の採用を止め、稼働・キュー・遷移状態を確認する。切断の通知だけからサーバー側の完了やGPU解放を確定しない。タイムアウトでは、その操作が実行済みの可能性を調べてから再試行や復旧を選ぶ。結果が未確定の生成は自動で再送しない。状態を回復できずGPU返却を確認できない場合、Managedは所有を確認できる範囲で停止し、Externalはオペレーターの対応が必要なエラーとして終了する。中断処理の例外でも排他やプロセス管理状態を一貫して保つ。
@@ -72,9 +72,9 @@ Managed dynamic は認証済みの登録状態、モデルの画像能力、`/he
 
 ## B-3B のバッチトランザクション
 
-共通の Runtime 排他が、Managed の Load／Wake、直列 Chat、最終 GPU 返却を一つの論理実行として扱う。開始前に全フレームの PNG と各 Chat の JSON サイズを検証する。Base64 変換と実送信 JSON の生成は、各フレームを送る直前に行う。モデルと Profile の同一性はフレームごとの送信前と出力公開前に確認する。
+共通の Runtime 排他が、Managed の Load／Wake、直列 Chat、終了時の方針適用、結果公開を一つの論理実行として扱う。開始前に全フレームの PNG と各 Chat の JSON サイズを検証する。Base64 変換と実送信 JSON の生成は、各フレームを送る直前に行う。モデルと Profile の同一性はフレームごとの送信前と出力公開前に確認する。
 
-途中失敗や中断は後続 Chat を止め、Managed は既存の Auto 回復を行う。External は実送信 JSON を組み立てた後、各 Chat の直前に対象 ID・モデルの画像入力対応・Greedy の能力を読み取りで確認する。Chat の送信試行は確認を通過したフレームごとに保持し、送信後の障害をその試行の読み取り結果で診断する。全件成功と必要な資源返却を確認した時点で、Presentation が3出力を組み立てる。標準キャッシュと LIST mapping は ComfyUI が管理する。[B-3B の公開契約と検証](b-3b-batch.md)
+途中失敗や中断は後続 Chat を止め、Managed は既存の Auto 回復を行う。External は実送信 JSON を組み立てた後、各 Chat の直前に対象 ID・モデルの画像入力対応・Greedy の能力を読み取りで確認する。Chat の送信試行は確認を通過したフレームごとに保持し、送信後の障害をその試行の読み取り結果で診断する。全件成功と方針適用を確認した時点で、Runtime の排他内で Presentation が3出力を組み立てる。所有状態と中断を最終確認してから返す。標準キャッシュと LIST mapping は ComfyUI が管理する。[B-3B の公開契約と検証](b-3b-batch.md)
 
 ## B-3C の会話
 

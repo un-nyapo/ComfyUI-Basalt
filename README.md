@@ -8,7 +8,9 @@ BasaltをComfyUIの外部推論エンジンとして利用するカスタムノ�
 
 **B-3B の段階レビューは合格しました。** 画像ごとに独立したキャプションや分類結果が必要な場合は、Basalt Batch Generate の `images` に IMAGE バッチを接続します。フレーム順に生成し、出力を標準 list で返します。[B-3B の使い方と検証](docs/b-3b-batch.md)
 
-**B-3 は Gentoo 正式受入済みです。** G01〜G18 は全18件 PASS で、PR #4 は最終レビュー待ちです。会話を続けるには Generate の `messages` を次の Generate へ接続します。Basalt Messages で System や few-shot の各ターンを組み立てられます。[会話ワークフロー](examples/b-3-conversation-workflow.json) · [API サンプル](examples/b-3-conversation-api.json) · [Gentoo 正式受入記録](docs/b-3-gentoo-record.md)
+**B-3 は Gentoo 正式受入済みです。** G01〜G18 は全18件 PASS で、PR #4 は統合済みです。会話を続けるには Generate の `messages` を次の Generate へ接続します。Basalt Messages で System や few-shot の各ターンを組み立てられます。[会話ワークフロー](examples/b-3-conversation-workflow.json) · [API サンプル](examples/b-3-conversation-api.json) · [Gentoo 正式受入記録](docs/b-3-gentoo-record.md)
+
+**B-4R-2 はレビュー段階です。** Managed の Basalt Model Loader で `memory_policy` を選べます。省略時は Auto です。連続推論で Keep を使い、次の GPU 処理に移る前に解放したい場合は、データの通り道に Basalt Memory Control を接続します。[設定・接続例とキャッシュの動作](docs/b-4r.md#b-4r-2-の使い方)
 
 B-1 のサーバー管理・終了回収は正式受入済みです。2026-12-16 の Gentoo で G01〜G10 がすべて PASS し、PR #2 で `main` に反映されました。[正式受入記録](docs/b-1-server-management.md#b-1-正式受入記録)
 

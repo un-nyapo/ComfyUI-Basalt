@@ -50,6 +50,17 @@ class _PngBuffer(BytesIO):
         return super().write(data)
 
 
+def validate_image_batch(batch):
+    """Validate the ComfyUI IMAGE shape without copying or moving the tensor."""
+    import torch
+
+    if (not isinstance(batch, torch.Tensor) or batch.layout != torch.strided or batch.is_nested
+            or batch.device.type == "meta" or not batch.is_floating_point() or batch.ndim != 4
+            or batch.shape[-1] != 3 or min(batch.shape[:3]) < 1):
+        raise BasaltError(ErrorCode.CONFIG, "Basalt requires nonempty floating-point RGB IMAGE tensors shaped [B,H,W,3].")
+    return batch.shape
+
+
 def encode_images(inputs, check, *, retained=()):
     if inputs is None:
         return ()
@@ -73,11 +84,7 @@ def _encode_batches(batches, check, retained):
     count = 0
     for batch in batches:
         check()
-        if (not isinstance(batch, torch.Tensor) or batch.layout != torch.strided or batch.is_nested
-                or batch.device.type == "meta" or not batch.is_floating_point() or batch.ndim != 4
-                or batch.shape[-1] != 3 or min(batch.shape[:3]) < 1):
-            raise BasaltError(ErrorCode.CONFIG, "Basalt requires nonempty floating-point RGB IMAGE tensors shaped [B,H,W,3].")
-        length, height, width, _ = batch.shape
+        length, height, width, _ = validate_image_batch(batch)
         if height * width > MAX_IMAGE_PIXELS:
             raise BasaltError(ErrorCode.CONFIG, "An image exceeds the Basalt per-image pixel limit.")
         count += length
